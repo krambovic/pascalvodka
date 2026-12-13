@@ -3,6 +3,32 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 half-resolution reflections
+
+**Candidate** against `f984982`. A group votes on surface coverage before staging
+25 RGB coefficient sets. Sky texels stay untouched. Small images use the old kernel,
+and outlying taps on smaller UAV mips read directly. The GTX 1070 test used R11G11B10_FLOAT
+with synthetic light and depth, the same timing protocol as the gather below and seven
+inputs per size. Packed texels matched exactly with sky weights 0, 0.35 and 1.
+Here are the GPU microseconds per pass at sky weight 0, original to tuned.
+
+| Reflection size | Mostly geometry | Half sky | All sky |
+|---|---:|---:|---:|
+| 480x272 | 56.320 to 45.056 | 38.656 to 32.736 | 15.360 to 15.360 |
+| 556x312 | 67.552 to 54.912 | 44.032 to 38.912 | 18.432 to 18.272 |
+| 640x360 | 87.040 to 67.296 | 56.320 to 48.032 | 22.528 to 22.240 |
+| 556x310 | 67.520 to 54.272 | 45.056 to 38.912 | 18.432 to 18.304 |
+| 400x225 | 48.128 to 34.816 | 31.456 to 25.344 | 10.112 to 10.176 |
+| 960x540 | 154.496 to 133.888 | 101.376 to 91.136 | 41.984 to 41.984 |
+
+A version that loaded all tiles before checking sky regressed from 18.432 to 31.552
+microseconds at 556x312 on all sky and was discarded. Only 10 of 74 historical log
+intervals recorded any reflection dispatches. Frequency on this build remains unknown.
+The title was not launched. Release check, workspace suite and the separate eleven-input
+ambient readback passed, including a smaller UAV, odd edges and the small-image fallback.
+Local timing executable SHA-256 `98e91ca0ad128dab4b573363e44162b0336e2377be0a505ad74f73bfd65e8fe4`.
+Rust GPU test SHA-256 `70557c85e43c56cfb4450415faa1b7a098b81dbc4fd5cf3d8ca104ed6ffbe15d`.
+
 ## GTX 1070 ambient resolve and combined lighting
 
 **Candidate** on `fix/1070-ambient-resolve`, based on `89cd404`. The [local build and

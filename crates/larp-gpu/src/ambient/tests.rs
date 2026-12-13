@@ -2,7 +2,7 @@ use super::*;
 use crate::host::transition;
 use crate::hostmem::Pool;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
 };
 
 #[test]
@@ -35,6 +35,14 @@ fn gather_groups_cover_the_grid_and_all_cells() {
 }
 
 #[test]
+fn both_reflection_variants_compile() {
+    for part in ["REFLECT", "REFLECT\n#define REFLECT_1070"] {
+        let source = format!("#define {part}\n{SOURCE}");
+        crate::host::compile(&source, s!("reflect_light"), s!("cs_5_1")).unwrap();
+    }
+}
+
+#[test]
 fn both_ambient_mean_variants_compile() {
     for part in ["KEEP", "KEEP\n#define MEAN_1070"] {
         let source = format!("#define {part}\n{SOURCE}");
@@ -53,6 +61,11 @@ fn ambient_points_match_the_standard_shader() {
     let device = &host.device;
     let passes =
         [false, true].map(|tuned| make(device, tuned, |n| host.uav_buffer(Pool::Bind, n)).unwrap());
+    assert!(passes[0].reflect_tiled.is_none());
+    let tiled = passes[1].reflect_tiled.as_ref().unwrap();
+    assert_eq!(passes[1].reflect_for([400, 225]), tiled);
+    assert_eq!(passes[1].reflect_for([399, 360]), &passes[1].reflect);
+    assert_eq!(passes[1].reflect_for([640, 224]), &passes[1].reflect);
     assert_eq!(passes[0].gather_groups, [20, 12]);
     assert!(!passes[0].staged_mean && passes[1].staged_mean);
     assert!(passes[0].raise_tiled.is_none() && passes[1].raise_tiled.is_some());
@@ -85,13 +98,13 @@ fn ambient_points_match_the_standard_shader() {
     )
     .unwrap();
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    // SAFETY: both descriptors and their textures stay live through readback.
+    // SAFETY: the descriptors and their textures stay live through readback.
     let stride = unsafe { device.GetDescriptorHandleIncrementSize(kind) } as usize;
     let heap: ID3D12DescriptorHeap = unsafe {
         let heap: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: 2,
+                NumDescriptors: 3,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
@@ -110,6 +123,7 @@ fn ambient_points_match_the_standard_shader() {
     let (seed, packed) = host.upload_buffer(Pool::Upload, tex_bytes).unwrap();
     // Copy the entire output including guards, all points and cell history.
     let bytes = tex_bytes + POINT_BYTES + CELL_BYTES;
+    let reflection_back = host.read_back_buffer(Pool::ReadBack, tex_bytes).unwrap();
     let back = host.read_back_buffer(Pool::ReadBack, bytes).unwrap();
     // SAFETY: the resource references outlive the copy commands.
     let texture = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
@@ -136,7 +150,7 @@ fn ambient_points_match_the_standard_shader() {
         },
     };
     for (scene, [w, h]) in [
-        [960, 544],
+        [960u32, 544u32],
         [1112, 624],
         [1280, 720],
         [1111, 621],
@@ -144,10 +158,46 @@ fn ambient_points_match_the_standard_shader() {
         [848, 480],
         [768, 432],
         [769, 433],
+        [800, 450],
+        [801, 451],
+        [1112, 624],
     ]
     .into_iter()
     .enumerate()
     {
+        let [rw, rh] = [w / 2, h.div_ceil(2)];
+        // Exercise a smaller image than the supplied resource dimensions
+        // on one run so the out-of-tile read path is covered as well.
+        let [x, y] = if scene == 10 {
+            [rw / 2, rh / 2]
+        } else {
+            [rw, rh]
+        };
+        let format = DXGI_FORMAT_R11G11B10_FLOAT;
+        let reflection = crate::dlssfg::texture(
+            &D3D12_RESOURCE_DESC {
+                Width: x.into(),
+                Height: y,
+                Format: format,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..desc
+            },
+            DST,
+        )
+        .unwrap();
+        // SAFETY: the previous scene has completed and the heap has three slots.
+        unsafe {
+            let mut uav = heap.GetCPUDescriptorHandleForHeapStart();
+            uav.ptr += stride * 2;
+            device.CreateUnorderedAccessView(&reflection, None::<&ID3D12Resource>, None, uav);
+        }
+        let reflection_buffer = |res: &ID3D12Resource| {
+            let mut location = buffer(res, format);
+            // Keep the original aligned pitch and compare only actual texels.
+            location.Anonymous.PlacedFootprint.Footprint.Width = x;
+            location.Anonymous.PlacedFootprint.Footprint.Height = y;
+            location
+        };
         let init = host.new_list().unwrap();
         // SAFETY: the uploads are fully mapped and any previous run has
         // completed. Row pitch is 5120 bytes. Alternate fresh and warm history.
@@ -155,7 +205,7 @@ fn ambient_points_match_the_standard_shader() {
             for i in 0..W * H {
                 let (x, y) = (i % W, i / W);
                 let key = x * 3 + y * 17 + scene as u32 * 917;
-                let z = if scene == 4 || key % 19 == 0 {
+                let z = if scene == 4 || scene == 8 || (scene == 9 && y < h / 2) || key % 19 == 0 {
                     0.0
                 } else {
                     ((key ^ ((x / 27 + y / 39) * 71)) % 812 + 1) as f32 * 0.00011
@@ -257,6 +307,33 @@ fn ambient_points_match_the_standard_shader() {
                     None,
                 );
                 l.ResourceBarrier(&[transition(&light, src, DST)]);
+
+                l.CopyTextureRegion(
+                    &texture(&reflection),
+                    0,
+                    0,
+                    0,
+                    &reflection_buffer(&seed),
+                    None,
+                );
+                l.ResourceBarrier(&[transition(&reflection, DST, UAV)]);
+                uav.ptr += stride as u64;
+                l.SetComputeRootDescriptorTable(2, uav);
+                words[0] = 0.4f32.to_bits();
+                words[1] = if scene % 2 == 1 { 0.35f32.to_bits() } else { 0 };
+                l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                l.SetPipelineState(pass.reflect_for([rw, rh]));
+                l.Dispatch(rw.div_ceil(8), rh.div_ceil(8), 1);
+                l.ResourceBarrier(&[transition(&reflection, UAV, src)]);
+                l.CopyTextureRegion(
+                    &reflection_buffer(&reflection_back),
+                    0,
+                    0,
+                    0,
+                    &texture(&reflection),
+                    None,
+                );
+                l.ResourceBarrier(&[transition(&reflection, src, DST)]);
                 l.ResourceBarrier(&[transition(
                     &pass.points,
                     UAV,
@@ -281,9 +358,28 @@ fn ambient_points_match_the_standard_shader() {
                 let words =
                     std::slice::from_raw_parts(data.cast::<u32>(), bytes as usize / 4).to_vec();
                 back.Unmap(0, Some(&D3D12_RANGE::default()));
-                words
+                let mut rays = Vec::with_capacity((x * y) as usize);
+                reflection_back.Map(0, None, Some(&mut data)).unwrap();
+                for row in 0..y {
+                    let ptr = data.cast::<u32>().add((row * W) as usize);
+                    rays.extend_from_slice(std::slice::from_raw_parts(ptr, x as usize));
+                }
+                reflection_back.Unmap(0, Some(&D3D12_RANGE::default()));
+                (words, rays)
             }
         });
+        let ((reference, reflected), (candidate, actual)) = (reference, candidate);
+        let mut changed = 0;
+        for (i, (&a, &b)) in reflected.iter().zip(&actual).enumerate() {
+            assert_eq!(a, b, "reflection {x}x{y} texel {i}");
+            let key = i as u32 % x * 3 + i as u32 / x * 17 + scene as u32 * 917;
+            changed += usize::from(a != (0x70000000 | (key * 937)));
+        }
+        assert_eq!(
+            changed == 0,
+            scene == 4 || scene == 8,
+            "sky preservation {scene}"
+        );
         for (i, (&a, &b)) in reference.iter().zip(&candidate).enumerate() {
             assert_eq!(a, b, "{w}x{h} word {i}");
         }

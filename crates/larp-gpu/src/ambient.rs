@@ -842,17 +842,49 @@ RWTexture2D<float3> reflected : register(u0);
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
 // title's sky kept, made no brighter than that.
+#ifdef REFLECT_1070
+groupshared float4 reflect_r[25], reflect_g[25], reflect_b[25];
+groupshared uint has_surface;
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void reflect_light(uint3 at : SV_DispatchThreadID) {
+void reflect_light(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 group : SV_GroupID) {
     uint w, h;
     reflected.GetDimensions(w, h);
+#ifdef REFLECT_1070
+    if (li == 0) has_surface = 0;
+#else
     if (at.x >= w || at.y >= h) return;
+#endif
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
+#ifdef REFLECT_1070
+    // Sky keeps the original texels. Vote before prefetching so an entire
+    // sky group avoids the point reads. Only a group-wide exit is safe here.
+    bool surface = at.x < w && at.y < h && !(c.z >= 999.0);
+    GroupMemoryBarrierWithGroupSync();
+    if (surface) InterlockedMax(has_surface, 1);
+    GroupMemoryBarrierWithGroupSync();
+    if (has_surface == 0) return;
+
+    // Half-resolution rays span more points than the diffuse estimate.
+    // Use the same pixel rounding for the first lane and the current lane.
+    int2 first = int2((float2(group.xy * 8) + 0.5) * size / float2(w, h));
+    int2 origin = int2(floor((float2(first) + 0.5) / size * float2(PX, PY) - 0.5));
+    if (li < 25) {
+        int2 q = clamp(origin + int2(li % 5, li / 5), int2(0, 0), int2(PX, PY) - 1);
+        uint a = (q.y * PX + q.x) * 3;
+        reflect_r[li] = points[a];
+        reflect_g[li] = points[a + 1];
+        reflect_b[li] = points[a + 2];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!surface) return;
+#else
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
+#endif
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -871,10 +903,23 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
-        sr += wgt * points[at0];
-        sg += wgt * points[at0 + 1];
-        sb += wgt * points[at0 + 2];
+#ifdef REFLECT_1070
+        // A smaller UAV mip can have a wider footprint than the resource
+        // dimensions suggest. Keep direct reads for any tap outside the tile.
+        uint2 offset = uint2(g0 + int2(k & 1, k >> 1) - origin);
+        if (all(offset < 5)) {
+            uint slot = offset.y * 5 + offset.x;
+            sr += wgt * reflect_r[slot];
+            sg += wgt * reflect_g[slot];
+            sb += wgt * reflect_b[slot];
+        } else
+#endif
+        {
+            uint at0 = (q.y * PX + q.x) * 3;
+            sr += wgt * points[at0];
+            sg += wgt * points[at0 + 1];
+            sb += wgt * points[at0 + 2];
+        }
         sum += wgt;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
@@ -1125,6 +1170,7 @@ struct Pass {
     raise_tiled: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    reflect_tiled: Option<ID3D12PipelineState>,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
@@ -1144,6 +1190,11 @@ fn can_tile_raise([w, h]: [u32; 2], constant: f32) -> bool {
 }
 
 impl Pass {
+    fn reflect_for(&self, [w, h]: [u32; 2]) -> &ID3D12PipelineState {
+        // At least 2.5 reflection texels per point on each axis.
+        self.reflect_tiled.as_ref().filter(|_| w >= 400 && h >= 225).unwrap_or(&self.reflect)
+    }
+
     fn raise_for(&self, size: [u32; 2], constant: f32) -> &ID3D12PipelineState {
         self.raise_tiled.as_ref().filter(|_| can_tile_raise(size, constant)).unwrap_or(&self.raise)
     }
@@ -1205,10 +1256,21 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
     };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let reflect_tiled = if tuned {
+        pipeline("REFLECT\n#define REFLECT_1070", s!("reflect_light"))
+            .inspect_err(|error| tracing::warn!(%error, "GTX 1070 reflections unavailable, using direct reads"))
+            .ok()
+    } else {
+        None
+    };
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
-    tracing::info!(group = ?layout.group, cells_per_tile = layout.tile, staged_mean, tiled_raise = raise_tiled.is_some(), "ambient lighting passes");
+    tracing::info!(
+        group = ?layout.group, cells_per_tile = layout.tile, staged_mean,
+        tiled_raise = raise_tiled.is_some(), tiled_reflect = reflect_tiled.is_some(),
+        "ambient lighting passes"
+    );
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1223,6 +1285,7 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
         raise_tiled,
         air,
         reflect,
+        reflect_tiled,
         bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -1770,7 +1833,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, gx, gy, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(pass.reflect_for(views.size), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }

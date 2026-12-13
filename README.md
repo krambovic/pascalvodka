@@ -29,10 +29,11 @@ The experimental MVFG shared tile setting reuses a 12 by 12 depth and motion nei
 8 by 8 workgroup. Leave it off for the reference shader.
 
 On a native Windows desktop GTX 1070 (10de:1b81), the ambient workaround automatically
-uses optimized mean, gather and resolve shaders. Resolve keeps direct reads when lighting
+uses optimized mean, gather, resolve and reflection shaders. Reflections share light
+samples from 400 by 225 upward. Resolve keeps direct reads when lighting
 is constant or the depth buffer is smaller than 768 by 432 on either axis. To compare the
 standard shaders, set `LARP_AMBIENT_1070=0` before launch. The setting leaves lighting
-controls and the pipeline cache intact. [Offline GPU measurements](ISSUES.md#gtx-1070-ambient-resolve-and-combined-lighting)
+controls and the pipeline cache intact. [Offline GPU measurements](ISSUES.md#gtx-1070-half-resolution-reflections)
 cover these passes only.
 
 ## Measuring a change
