@@ -12,7 +12,7 @@ fn tiled_raise_needs_gathered_points_and_enough_pixels() {
     assert!(!can_tile_raise([1280, 431], 0.0));
     assert!(!can_tile_raise([1280, 720], 1.0));
     for (n, pixels) in POINTS.into_iter().zip([768, 432]) {
-        assert!(7.0 * n as f32 / pixels as f32 + 0.501 < 2.0);
+        assert!(15.0 * n as f32 / pixels as f32 + 0.501 < 4.0);
     }
     for part in ["RAISE", "RAISE\n#define RAISE_1070"] {
         let source = format!("#define {part}\n{SOURCE}");
@@ -336,8 +336,9 @@ fn ambient_points_match_the_standard_shader() {
                 l.SetPipelineState(&pass.gather);
                 l.Dispatch(gx, gy, 1);
                 uav_barrier(l);
-                l.SetPipelineState(pass.raise_for([w, h], 0.0));
-                l.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+                let (raise, [rx, ry]) = pass.raise_for([w, h], 0.0);
+                l.SetPipelineState(raise);
+                l.Dispatch(w.div_ceil(rx), h.div_ceil(ry), 1);
                 let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
                 l.ResourceBarrier(&[transition(&light, UAV, src)]);
                 l.CopyTextureRegion(
