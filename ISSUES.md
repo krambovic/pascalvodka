@@ -3,6 +3,18 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 input pool under queue delay
+
+**Candidate** on `fix/1070-input-pool-test`, based on `4f0e92b`. This addition is test-only.
+The ignored `input_pool_survives_delayed_completion_and_format_change` test passed twice on
+the host below. The graphics queue gate delayed 24 texture copies while the test requested
+another input pair and a format change. Both requests returned no slot at capacity.
+After completion and list release, eleven idle pairs accepted R32G32_FLOAT vectors.
+The pair held for history retained R16G16_FLOAT and was reused once released.
+The ordinary MVFG history test also passed with fast preparation off and on.
+Test executable SHA-256 `9421d26aca6904f36c03e7c75c784bbb3a6bf8ecc7b9ded9714299e33709d706`.
+A live swap chain and presentation pacing remain outside this fixture.
+
 ## GTX 1070 mesh profiling
 
 **Candidate** on `fix/1070-mesh-profile`, based on `7930546`. The four-source fixture passed

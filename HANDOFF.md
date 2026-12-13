@@ -2,7 +2,7 @@
 
 ## Resume here
 
-Continue from `fix/1070-diagnostics` on the maintainer's fork. This branch includes
+Continue from `fix/1070-input-pool-test` on the maintainer's fork. This branch includes
 the compact job table (`c15eab9`), buffer barrier (`7930546`) and optional profiling (`7a9d33d`). The local package
 still uses [`7a8a3ba`](https://github.com/krambovic/pascalvodka/tree/7a8a3baa574ebd9c496d8cf636e18a6c28cc6b47)
 on `fix/1070-candidate-notes`. Check the checkout before editing. The isolated packaging
@@ -72,6 +72,15 @@ the number of unique jobs. In the last 500 hitch entries the median GPU wait was
 44.35 ms and PSO wait was reported as 0.0 ms throughout. This was an older run with
 FSR 2x generation and a 960x544 render size. It is not a baseline for Balanced.
 
+## Input pool stress test
+
+The test-only branch on `4f0e92b` adds `input_pool_survives_delayed_completion_and_format_change`.
+Run it in a fresh process. With the graphics queue held behind a fence, all twelve pairs
+remained busy through input reset. After completion, eleven pairs could switch vector format.
+The twelfth remained pinned until history was released, then became reusable without allocation.
+Two runs passed. The separate MVFG reset readback passed in both preparation modes.
+Presentation pacing, real motion and repeated display changes remain open.
+
 ## Diagnostic build
 
 A supplemental check exposed an unresolved `larp_core` import in `askwhy.rs` (E0433).
@@ -130,8 +139,8 @@ Check the packaged shader selector with `LARP_SHADER_REPLACE` pointing to the ex
 ## Next work
 
 Prioritize the base render path with frame generation off. Profile indirect conversion batch
-occupancy and pipeline waits before changing image quality. Stress the 12-slot input pool with
-delayed fences, changing formats and resets. Verify live shader exclusions while recording.
+occupancy and pipeline waits before changing image quality. Verify live shader exclusions
+while recording. Test the MVFG output with moving edges and camera cuts.
 Keep the existing Balanced profile until there is comparable evidence. The next in-game
 validation requires the maintainer to change the current no-launch instruction. Use the same
 route, settings, driver and cache state on both builds. See README.md for the comparison protocol.

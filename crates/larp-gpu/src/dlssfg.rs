@@ -2369,6 +2369,83 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an isolated D3D12 graphics queue and frame generation input pool"]
+    fn input_pool_survives_delayed_completion_and_format_change() {
+        use super::*;
+        use crate::host::wait_test_support::{QueueGate, wait_for_marker};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+        };
+
+        let host = crate::host::host().unwrap();
+        let source = |format| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 17,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            texture(&desc, D3D12_RESOURCE_STATE_COPY_SOURCE).unwrap()
+        };
+        let depth = source(DXGI_FORMAT_R32_FLOAT);
+        let motion = source(DXGI_FORMAT_R16G16_FLOAT);
+        let wider = source(DXGI_FORMAT_R32G32_FLOAT);
+        let list = host.new_list().unwrap();
+        assert!(held(&COPIES).is_empty(), "run this test in a fresh process");
+        let mut history = None;
+        for i in 0..COPY_SLOTS {
+            let pair = input_copies(&depth, &motion).unwrap();
+            if i == 0 {
+                history = Some(pair.clone());
+            }
+            // SAFETY: matching single-mip textures. Each destination is held
+            // by the recording and both sources live until the fence signals.
+            unsafe {
+                for (dst, src) in [(&pair.depth, &depth), (&pair.vectors, &motion)] {
+                    list.list.ResourceBarrier(&[transition(dst, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.list.CopyResource(dst, src);
+                    list.list.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST)]);
+                }
+            }
+            list.hold(Box::new(pair));
+        }
+        list.note_gpu_work();
+        list.close();
+        // SAFETY: a private completion fence on the host device.
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let gate = QueueGate::new(host, crate::queues::GRAPHICS, Duration::from_secs(5));
+        host.run_own(&list.list, &fence, 1).unwrap();
+        forget_inputs();
+        let full = held(&COPIES).len();
+        let busy = input_copies(&depth, &motion);
+        let changed = input_copies(&depth, &wider);
+        let delayed = gate.is_closed();
+        drop(gate);
+        wait_for_marker(&fence, 1);
+        list.release();
+        assert!(delayed);
+        assert_eq!(full, COPY_SLOTS);
+        assert!(busy.is_none() && changed.is_none());
+
+        // The extra history reference still pins one old-format pair.
+        let replacements: Vec<_> = (1..COPY_SLOTS).map(|_| input_copies(&depth, &wider).unwrap()).collect();
+        assert!(replacements.iter().all(|p| p.made_for[1].Format == DXGI_FORMAT_R32G32_FLOAT));
+        assert!(input_copies(&depth, &motion).is_none());
+        let first = Arc::downgrade(history.as_ref().unwrap());
+        drop(history);
+        let reused = input_copies(&depth, &motion).unwrap();
+        assert!(Arc::ptr_eq(&reused, &first.upgrade().unwrap()));
+        assert_eq!(held(&COPIES).len(), COPY_SLOTS);
+        drop((reused, replacements));
+        forget_inputs();
+        assert!(held(&COPIES).is_empty());
+    }
+
+    #[test]
     fn input_copy_pool_uses_only_idle_slots() {
         let pool: Vec<_> = (0..COPY_SLOTS).map(Arc::new).collect();
         let mut in_flight = pool.clone();

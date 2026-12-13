@@ -109,7 +109,7 @@ fn sparse_unmap_waits_for_pending_copies() {
     assert!(unsafe { host.copy_fence.GetCompletedValue() } >= pending);
 }
 
-fn wait_for_marker(fence: &ID3D12Fence, value: u64) {
+pub(crate) fn wait_for_marker(fence: &ID3D12Fence, value: u64) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let completed = unsafe { fence.GetCompletedValue() };
