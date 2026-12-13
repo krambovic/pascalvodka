@@ -3,6 +3,21 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 MeshEmu upload table
+
+**Candidate** on `fix/1070-mesh-batches`, based on `89ce721`. The expanded D3D12 test
+`corner_batch_uses_fresh_records_after_list_reset` passed on both layouts using the host and
+settings below. The first recording filled 256 slots, reused a duplicate and rejected a new
+job at capacity. The second returned 23 groups after reset. All 258 readback records matched
+their expected values. Test executables used the same fixture and Agility SDK 620 exports.
+
+| Layout | GPU test executable SHA-256 |
+|---|---|
+| Original with expanded test | `81a8ebe584ab9304d5ceae34a63aea1be1dbbb4a2cc5631732541a30248e3c5b` |
+| Compact | `4487be1cd7c60a600c6e56740da562f30bdff0e1d9120ef35ad505a4fe2b5f67` |
+
+The package still uses the original layout. Timing and multi-source coverage remain open.
+
 ## GTX 1070 candidate after Preview 1
 
 **Candidate** at `ae78cbe`, based on Preview 1 (`9711703`). The source comparison covers VODKA

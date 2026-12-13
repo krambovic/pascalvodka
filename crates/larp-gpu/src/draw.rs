@@ -333,8 +333,9 @@ fn corner_batch_uses_fresh_records_after_list_reset() {
     let mut state = Box::<State>::default();
     let (buffer, data) = host.upload_buffer(Pool::Upload, 24).unwrap();
     let source = std::sync::Arc::new(crate::shadow::Shadow::pieces(buffer, 0x10000, 24));
-    let back = host.read_back_buffer(Pool::ReadBack, 32).unwrap();
-    for groups in [7u32, 23] {
+    const CAPACITY: usize = 256;
+    let back = host.read_back_buffer(Pool::ReadBack, (CAPACITY * 16) as u64).unwrap();
+    for (groups, count) in [(7u32, CAPACITY), (23, 2)] {
         if state.corner.is_some() {
             list.reset();
             assert_ne!(state.corner.as_ref().unwrap().list_id, list.id());
@@ -344,27 +345,39 @@ fn corner_batch_uses_fresh_records_after_list_reset() {
         let at = state.corner_place(&list, &source, 0, 96).unwrap();
         assert_eq!(state.corner_place(&list, &source, 0, 96), Some(at));
         assert_eq!(state.corner_place(&list, &source, 12, 96), Some(at + 16));
-        let batch = state.corner.as_ref().unwrap();
+        // Fill the first batch through the final slot, then reuse a short table after reset.
+        for i in 2..count {
+            let slot = state.corner_place(&list, &source, 0, 96 + i as u32);
+            assert_eq!(slot, Some(at + 16 * i as u64));
+        }
+        let batch = state.corner.as_mut().unwrap();
         assert_eq!(batch.list_id, list.id());
+        assert_eq!(batch.place(source.id(), 0, 96), Some(at));
+        if count == CAPACITY {
+            assert_eq!(batch.place(source.id(), 0, 97), None);
+        }
         list.note_gpu_work();
         list.close();
         host.execute(&[&list]);
         let copy = host.new_list().unwrap();
-        // SAFETY: two complete records in the live scratch buffer, after conversion.
-        unsafe { copy.list.CopyBufferRegion(&back, 0, &batch.scratch, at, 32) };
+        // SAFETY: both buffers cover all populated slots and conversion has completed.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &batch.scratch, at, (count * 16) as u64) };
         copy.note_gpu_work();
         copy.close();
         host.execute(&[&copy]);
         copy.release();
-        // SAFETY: the readback has finished. Copy all eight words before unmapping.
-        let words = unsafe {
+        // SAFETY: the completed copy populated exactly count four-word draw records.
+        let records = unsafe {
             let mut mapped = std::ptr::null_mut();
             back.Map(0, None, Some(&mut mapped)).unwrap();
-            let words = mapped.cast::<[u32; 8]>().read_unaligned();
+            let records = std::slice::from_raw_parts(mapped.cast::<[u32; 4]>(), count).to_vec();
             back.Unmap(0, Some(&D3D12_RANGE::default()));
-            words
+            records
         };
-        assert_eq!(words, [96, groups, 0, 0, 0, 0, 0, 0]);
+        for (i, record) in records.iter().enumerate() {
+            let expected = if i == 1 { [0; 4] } else { [96 + i as u32, groups, 0, 0] };
+            assert_eq!(*record, expected, "slot {i}");
+        }
     }
     list.release();
 }

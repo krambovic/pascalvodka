@@ -135,16 +135,16 @@ pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
 
 /// The jobs of one pass.
 const JOBS: u32 = 256;
-/// The bytes of its table in upload memory: the count, 12 bytes of
-/// nothing, then 16 a job.
-const TABLE: u64 = 16 + 16 * JOBS as u64;
+/// The upload table starts with a count padded to 16 bytes.
+const JOB_WORDS: usize = 3;
+const TABLE: u64 = 16 + 4 * JOB_WORDS as u64 * JOBS as u64;
 /// The bytes of a converted record's place: one draw record.
 pub(crate) const SLOT: u32 = 16;
 /// The host copies one pass can read.
 const SOURCES: usize = 4;
 
-/// The conversion pass. Per job: the source (0-3), the record's word in
-/// it, the word of its place in the pass's output, the vertices a group.
+/// Each job supplies the source index, input word offset and vertices per group.
+/// Thread i writes draw record i, including when that record draws nothing.
 /// A record over the most a dispatch runs is a slot the title has not
 /// filled (it leaves all ones there): it draws nothing, as the argument
 /// clamp makes it (`crate::indirect`). Mesh dispatches of the console's are
@@ -169,11 +169,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= count) {
         return;
     }
-    uint at = 4u + id.x * 4u;
+    uint at = 4u + id.x * 3u;
     uint source = jobs[at];
     uint word = jobs[at + 1u];
-    uint place = jobs[at + 2u];
-    uint vertices = jobs[at + 3u];
+    uint vertices = jobs[at + 2u];
+    uint place = id.x * 4u;
     uint x = load(source, word);
     uint y = load(source, word + 1u);
     uint z = load(source, word + 2u);
@@ -410,16 +410,14 @@ impl Batch {
         if !fresh {
             return Some(place(i));
         }
-        let out_word = i as u32 * (SLOT / 4);
         let table = self.table as *mut u32;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it
         // ([`Batch::open`]).
         unsafe {
-            let to = table.add(4 + 4 * i);
+            let to = table.add(4 + JOB_WORDS * i);
             to.write_volatile(source);
             to.add(1).write_volatile(word);
-            to.add(2).write_volatile(out_word);
-            to.add(3).write_volatile(vertices);
+            to.add(2).write_volatile(vertices);
             table.write_volatile(i as u32 + 1);
         }
         Some(place(i))
@@ -472,7 +470,7 @@ mod tests {
     #[test]
     fn a_pass_covers_its_table() {
         assert_eq!(JOBS % 64, 0);
-        assert_eq!(TABLE, 16 + 16 * u64::from(JOBS));
+        assert_eq!(TABLE, 16 + 12 * u64::from(JOBS));
         assert_eq!(SLOT, 16);
     }
 }
