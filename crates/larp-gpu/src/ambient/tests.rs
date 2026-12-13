@@ -43,7 +43,11 @@ fn both_reflection_variants_compile() {
 }
 
 #[test]
-fn both_ambient_mean_variants_compile() {
+fn radiance_capture_and_mean_variants_compile() {
+    for part in ["KEEP", "KEEP\n#define KEEP_1070"] {
+        let source = format!("#define {part}\n{SOURCE}");
+        crate::host::compile(&source, s!("keep"), s!("cs_5_1")).unwrap();
+    }
     for part in ["KEEP", "KEEP\n#define MEAN_1070"] {
         let source = format!("#define {part}\n{SOURCE}");
         crate::host::compile(&source, s!("mean"), s!("cs_5_1")).unwrap();
@@ -67,6 +71,7 @@ fn ambient_points_match_the_standard_shader() {
     assert_eq!(passes[1].reflect_for([399, 360]), &passes[1].reflect);
     assert_eq!(passes[1].reflect_for([640, 224]), &passes[1].reflect);
     assert_eq!(passes[0].gather_groups, [20, 12]);
+    assert!(!passes[0].staged_keep && passes[1].staged_keep);
     assert!(!passes[0].staged_mean && passes[1].staged_mean);
     assert!(passes[0].raise_tiled.is_none() && passes[1].raise_tiled.is_some());
     assert_eq!(
@@ -224,7 +229,23 @@ fn ambient_points_match_the_standard_shader() {
                     .add(i)
                     .write_unaligned(if i % 173 == 0 { v * 100.0 } else { v });
             }
+            if scene == 0 {
+                values.write_bytes(0, CELLS as usize * 16);
+            }
             if scene % 2 == 1 {
+                for i in 0..CELLS as usize {
+                    values
+                        .cast::<[f32; 4]>()
+                        .add(i)
+                        .write_unaligned([0.3, 0.2, 0.1, 1.0]);
+                }
+                for i in (2 * CELLS + 1) as usize..CELL_BYTES as usize / 16 {
+                    let share = (i % 127) as f32 / 126.0;
+                    values
+                        .cast::<[f32; 4]>()
+                        .add(i)
+                        .write_unaligned([share, 0.02, 0.01, 0.05]);
+                }
                 values
                     .cast::<[f32; 4]>()
                     .add(CELLS as usize)
@@ -251,7 +272,10 @@ fn ambient_points_match_the_standard_shader() {
             words[2] = 1.0f32.to_bits();
             words[3] = 0.6f32.to_bits();
             words[MOST] = 12.0f32.to_bits();
+            words[11] = if scene % 2 == 1 { 1.0f32.to_bits() } else { 0 };
             words[12] = 1;
+            words[15] = 0.8f32.to_bits();
+            words[16] = 0.9f32.to_bits();
             words[LEAST] = 1.0f32.to_bits();
             words[14] = 1.6f32.to_bits();
             words[4..9].copy_from_slice(&[
@@ -285,6 +309,24 @@ fn ambient_points_match_the_standard_shader() {
                 l.SetComputeRootDescriptorTable(2, uav);
                 l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                // The seeded R11G11B10 texture doubles as the radiance input.
+                // Keep only reads it, so it remains the reflection input below.
+                l.CopyTextureRegion(
+                    &texture(&reflection),
+                    0,
+                    0,
+                    0,
+                    &reflection_buffer(&seed),
+                    None,
+                );
+                l.ResourceBarrier(&[transition(&reflection, DST, UAV)]);
+                uav.ptr += stride as u64;
+                l.SetComputeRootDescriptorTable(2, uav);
+                l.SetPipelineState(&pass.keep);
+                l.Dispatch(8, 9, 1);
+                uav_barrier(l);
+                uav.ptr -= stride as u64;
+                l.SetComputeRootDescriptorTable(2, uav);
                 l.SetPipelineState(&pass.mean);
                 l.Dispatch(1, 1, 1);
                 uav_barrier(l);
@@ -308,15 +350,6 @@ fn ambient_points_match_the_standard_shader() {
                 );
                 l.ResourceBarrier(&[transition(&light, src, DST)]);
 
-                l.CopyTextureRegion(
-                    &texture(&reflection),
-                    0,
-                    0,
-                    0,
-                    &reflection_buffer(&seed),
-                    None,
-                );
-                l.ResourceBarrier(&[transition(&reflection, DST, UAV)]);
                 uav.ptr += stride as u64;
                 l.SetComputeRootDescriptorTable(2, uav);
                 words[0] = 0.4f32.to_bits();
@@ -390,6 +423,12 @@ fn ambient_points_match_the_standard_shader() {
             assert_eq!(output.last(), Some(&(0x70000000 | (key * 937))));
         }
         let (points, history) = floats.split_at(POINT_BYTES as usize / 4);
+        assert!(
+            history[..CELLS as usize * 4]
+                .chunks_exact(4)
+                .all(|c| c[3] == 1.0f32.to_bits()
+                    && c[..3].iter().all(|&v| f32::from_bits(v).is_finite()))
+        );
         assert_eq!(history[CELLS as usize * 4 + 3], 1.0f32.to_bits());
         assert!(points.iter().all(|&x| f32::from_bits(x).is_finite()));
         assert!(points.chunks_exact(4).all(|p| f32::from_bits(p[3]) > 0.0));

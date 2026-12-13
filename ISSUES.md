@@ -3,6 +3,29 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 screen radiance capture
+
+**Candidate** against `3147d40`. Five lanes per cell read the 5 by 5 grid in columns.
+All 160 lanes populate a 9,600-byte shared array. The first 32 sum the samples in
+row-major order. Cell counts, temporal weights and dispatch dimensions stay the same.
+
+| R11G11B10 input | Original keep (us) | Parallel keep (us) |
+|---|---:|---:|
+| 960x544 | 24.576 | 14.240 |
+| 1112x624 | 26.624 | 15.360 |
+| 1280x720 | 29.440 | 16.384 |
+| 1111x621 | 27.584 | 15.360 |
+| 800x450 | 22.528 | 13.120 |
+| 1920x1080 | 32.768 | 18.336 |
+
+Same protocol as gather, with a synthetic radiance input and zero share history in
+the table. The timing harness checked seven input patterns per size, including existing
+history and share filtering. All cell words matched. The ignored Rust fixture also
+ran capture before mean, placement, gather, diffuse resolve and reflections on eleven
+synthetic inputs. Release check and workspace suite passed. No title launch.
+Timing executable SHA-256 `6e6454f8df985b9f595aafa3884f0cf8bd00a952455555644982526b11f4f592`.
+Rust GPU test SHA-256 `53379a98e8e4b912eb63861c8d1ac8c627ac07e99e83ee66cee8ec9477cf0993`.
+
 ## GTX 1070 half-resolution reflections
 
 **Candidate** against `f984982`. A group votes on surface coverage before staging

@@ -695,13 +695,31 @@ float3 seen(int2 p, float2 size) {
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
+#ifdef KEEP_1070
+// Five adjacent lanes read the five columns of a cell. Store one
+// plane per sample so the 32 summing lanes read consecutive values.
+groupshared float3 taps[25 * 32];
+#endif
 [RootSignature(RS)]
+#ifdef KEEP_1070
+[numthreads(40, 4, 1)]
+void keep(uint li : SV_GroupIndex, uint3 group : SV_GroupID) {
+#else
 [numthreads(8, 4, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
+#endif
     uint w, h;
     radiance.GetDimensions(w, h);
+#ifdef KEEP_1070
+    uint2 base = group.xy * uint2(8, 4);
+    uint lane = li / 5;
+    uint2 at = base + uint2(lane % 8, lane / 8);
+    uint x = li % 5;
+    [loop] for (uint y = 0; y < 5; y++) {
+#else
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
+#endif
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
@@ -714,8 +732,21 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
-        sum += once > 0.0 && dot(own, float3(1.0, 1.0, 1.0)) > 0.0 ? c * saturate(share.x) : c;
+        float3 value = once > 0.0 && dot(own, float3(1.0, 1.0, 1.0)) > 0.0 ? c * saturate(share.x) : c;
+#ifdef KEEP_1070
+        taps[(y * 5 + x) * 32 + lane] = value;
+#else
+        sum += value;
+#endif
     }
+#ifdef KEEP_1070
+    GroupMemoryBarrierWithGroupSync();
+    if (li >= 32) return;
+    at = base + uint2(li % 8, li / 8);
+    float3 sum = 0;
+    // Keep the original row-major addition order for temporal feedback.
+    [unroll] for (uint j = 0; j < 25; j++) sum += taps[j * 32 + li];
+#endif
     // Part of it kept from the frames before (`calm`): the light does not
     // jump with each step.
     float3 now = sum / 25.0;
@@ -1160,6 +1191,8 @@ mod tests;
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
+    #[cfg(test)]
+    staged_keep: bool,
     mean: ID3D12PipelineState,
     #[cfg(test)]
     staged_mean: bool,
@@ -1217,7 +1250,18 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
             device.CreateComputePipelineState(&desc)
         }
     };
-    let keep = pipeline("KEEP", s!("keep"))?;
+    let staged = if tuned {
+        pipeline("KEEP\n#define KEEP_1070", s!("keep"))
+            .inspect_err(|error| tracing::warn!(%error, "GTX 1070 radiance capture unavailable, using serial reads"))
+            .ok()
+    } else {
+        None
+    };
+    let staged_keep = staged.is_some();
+    let keep = match staged {
+        Some(pso) => pso,
+        None => pipeline("KEEP", s!("keep"))?,
+    };
     let staged = if tuned {
         pipeline("KEEP\n#define MEAN_1070", s!("mean"))
             .inspect_err(|error| tracing::warn!(%error, "GTX 1070 mean unavailable, using serial reads"))
@@ -1267,7 +1311,7 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
     tracing::info!(
-        group = ?layout.group, cells_per_tile = layout.tile, staged_mean,
+        group = ?layout.group, cells_per_tile = layout.tile, staged_keep, staged_mean,
         tiled_raise = raise_tiled.is_some(), tiled_reflect = reflect_tiled.is_some(),
         "ambient lighting passes"
     );
@@ -1275,6 +1319,8 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
+        #[cfg(test)]
+        staged_keep,
         mean,
         #[cfg(test)]
         staged_mean,
