@@ -284,6 +284,8 @@ fn recent<T>(copies: &mut [Weak<T>; SOURCES], first: &Arc<T>) -> [Option<Arc<T>>
 /// the table, its threads past the count do nothing), and where the
 /// converted records are.
 pub(crate) struct Batch {
+    /// Only this recording owns the upload pointer and the scratch slots.
+    pub(crate) list_id: u64,
     /// The table (CPU address, [`TABLE`] bytes, alive until the list's
     /// reset).
     table: usize,
@@ -391,7 +393,7 @@ impl Batch {
                 "corner draws: indirect mesh records converted on the card, one wait a pass"
             );
         }
-        Some(Batch { table: jobs as usize, scratch, base, sources: ids, known: Jobs::new() })
+        Some(Batch { list_id: list.id(), table: jobs as usize, scratch, base, sources: ids, known: Jobs::new() })
     }
 
     /// Where, in [`Batch::scratch`], the draw record of the mesh record at

@@ -3233,13 +3233,10 @@ impl State {
         offset: u64,
         vertices: u32,
     ) -> Option<u64> {
-        // Another host list (a part after a cut, or this one after its
-        // reset): the batch's table and places are the other one's.
-        const CORNER_USE: usize = usize::MAX - 0x79;
-        if list.first_use(CORNER_USE) {
-            self.corner = None;
-        }
+        // A cut changes lists and a reset gives the same list a fresh ID.
+        // Check before touching the previous recording's upload pointer.
         if let Some(b) = &mut self.corner
+            && b.list_id == list.id()
             && let Some(at) = b.place(args.id(), offset, vertices)
         {
             return Some(at);
