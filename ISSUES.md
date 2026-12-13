@@ -3,6 +3,28 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## Combined lighting comparison with the previous portable build
+
+**Candidate** `ef854f1` against `da3724b`. The two isolated source checkouts supplied
+the embedded shaders. The D3D12 fixture ran capture, mean, placement, gather, one
+half-resolution reflection and diffuse resolve in sequence. It used the same protocol
+as the gather test below with synthetic inputs, five scenes and three depth sizes.
+The table reports the mostly-geometry case with zero sky weight. All 15 readbacks
+matched for diffuse texels, reflected texels, point coefficients and cell history.
+
+| Depth size | Previous (us) | Candidate (us) |
+|---|---:|---:|
+| 960x544 | 729.312 | 708.256 |
+| 1112x624 | 846.176 | 823.424 |
+| 1280x720 | 1051.460 | 1021.410 |
+
+Process medians at 1112x624 ranged from 845.952 to 894.592 microseconds before
+and 822.752 to 867.712 after. The ranges overlap. The synthetic sequence includes a
+single reflection and a single gather. In a real frame the passes may be interleaved,
+repeated or skipped. The older four-pass comparison below has a different baseline
+and scope. No in-title run or frame rate is reported.
+Harness SHA-256 `d8709d3984690647a80a91ae6e87f65db8ac15781148b53bb090de3c2f65b5c9`.
+
 ## Ambient descriptor scan
 
 **Candidate** against `fe646d4`. Resolve and reflection fallbacks now walk the shader

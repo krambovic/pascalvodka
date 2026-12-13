@@ -2,14 +2,15 @@
 
 ## Resume here
 
-Continue from `fix/1070-lighting-notes` on the maintainer's fork. The latest local build
-uses [`da3724b`](https://github.com/krambovic/pascalvodka/tree/da3724bf54673feae6eb3cdeb829d035c497960f)
-on `fix/1070-ambient-resolve`. All three lighting optimizations are included.
+Continue on `main` tracking the maintainer's `origin/main`. The fork integrated the 26
+existing commits through `f984982` by fast-forward, preserving their hashes. The local
+build uses [`ef854f1`](https://github.com/krambovic/pascalvodka/tree/ef854f10986ceb3b39998a9f21b59267f52f9dc6).
+The old preview branch can still appear as the default in GitHub.
 
 Check the checkout before editing. The isolated packaging clone points to the local workspace.
 Use the verified fork remote for pushes.
 
-The build is an experimental 0.8.2 candidate. Use `4f0e92b` for direct comparison. Preview 1 (`9711703`) remains available.
+The build is an experimental 0.8.2 candidate. Use `da3724b` for direct comparison. Preview 1 (`9711703`) remains available.
 No in-game run was requested or performed. Do not start the title. No overall FPS, visual quality
 or long-session stability gain has been established.
 
@@ -26,15 +27,24 @@ the benchmark. No full-frame measurement is available.
 
 The gather commit is `e444f96`. The follow-up mean pass uses one group of 256 lanes
 to stage the 2,304 RGB cells in 27 KiB of shared memory. Only lane zero sums them in the
-original order, preserving the temporal average. The same runtime switch controls all three
+original order, preserving the temporal average. The same runtime switch controls all five
 optimizations. The startup line `ambient lighting passes` shows the selected group, tile,
-`staged_mean` and `tiled_raise`. The latter reports availability. The resolve still
+`staged_keep`, `staged_mean`, `tiled_raise` and `tiled_reflect`. Tile flags report availability. The resolve still
 uses direct reads below 768x432 on either axis and for constant lighting.
 
 The mean commit is `89cd404`. The resolve shares a 4 by 4 region across 64 pixels.
 The shader must synchronize before any out-of-bounds lanes return. Preserve the dither
 bounds when changing group size or point resolution. The ignored readback now covers
-eight inputs with and without temporal history, packed output and the entire cell buffer.
+eleven synthetic inputs with fresh and existing history. It compares all cells, point
+coefficients, diffuse pixels and reflection texels.
+
+On a GTX 1070, reflection groups vote on sky coverage before staging 25 RGB coefficient
+sets. Individual taps can fall back to direct reads on small UAV mips. The shader keeps
+the full sky blend. At 556x312 the mostly-geometry case went from 67.552 to 54.912
+microseconds per pass. The all-sky case was effectively unchanged. Only 10 of 74 old
+log intervals reported reflection work. Radiance capture distributes the 25 samples
+per cell among five lanes. At 1112x624 it went from 26.624 to 15.360 microseconds.
+See ISSUES.md for settings, timing spread and coverage.
 
 On synthetic 1112x624 inputs the combined mean, placement, gather and resolve sequence took
 801.120 microseconds versus 973.184 before these changes. The neutral replacement can skip
@@ -43,18 +53,18 @@ other GPU work remain unknown. Do not extrapolate a frame rate from these timing
 
 ## Local candidate and rollback
 
-Use `Desktop/vodka-1070-da3724b/vodka-launcher.exe`. Its portable config selects the matching
-executable and `D:\Pascal1070-Data-da3724b`. All 15 data files matched `4f0e92b` at copy time.
+Use `Desktop/vodka-1070-ef854f1/vodka-launcher.exe`. Its portable config selects the matching
+executable and `D:\Pascal1070-Data-ef854f1`. All 15 data files matched `da3724b` at copy time.
 The copies can diverge after use. The previous installations remain intact. The shader and
 MeshEmu caches on D: are shared. Only the executable path and data path changed in the config.
 Balanced is still 1080p with FSR, sharpening 0.4, a 30 FPS cap and frame generation off.
 GPU timing log is off by default.
 
-The isolated source and ZIP are under `D:\Pascal1070-build\source-da3724b` and its `dist` folder.
+The isolated source and ZIP are under `D:\Pascal1070-build\source-ef854f1` and its `dist` folder.
 The original workspace's `dist` still contains Preview 1. Both executables carry build ID
-`da3724bf5467-20261213171538`. The low-memory build ran from a clean clone with no installer.
+`ef854f10986c-20261213174638`. The low-memory build ran from a clean clone with no installer.
 The new HLSL is embedded in the executable. The external replacement sources and build logic
-were unchanged. All 169 replacement files match the verified `4f0e92b` ZIP. Only the two
+were unchanged. All 169 replacement files match the verified `da3724b` ZIP. Only the two
 executables, README and changelog differ between the candidate ZIPs.
 
 All 214 extracted entries matched the new archive. The packaged shadow selection test passed.
@@ -63,10 +73,10 @@ The clean ZIP excludes private settings, data, caches and those optional runtime
 
 | Artifact | SHA-256 |
 |---|---|
-| vodka.exe | `3e3f731aec0a4bf001c9f2b8ae62b55036df37f560dbe8163631068dd185cea9` |
-| vodka-launcher.exe | `c1e64a8e79a8b3f5514315e7103820507d16de27cef37d5b04b2dde232d7151f` |
-| Candidate ZIP (`da3724b`) | `cbeabf1a68ce3876a479b1f3ff03be6131096864e0f9f236e5cf6d66831ed7d2` |
-| Previous ZIP (`4f0e92b`) | `d31a08d90b9facbdd36498733e0c254c7f643f8b8e9ad87ba32abb547dfda5e7` |
+| vodka.exe | `305f2f2ca278c2179a7bf76821b9f61079c13cdbd5d94242db73eb76dfe044a1` |
+| vodka-launcher.exe | `d673c3cd4f6d1c9893b38f41d3dc92a6659f3c8fdc0d46e83852e3644e575483` |
+| Candidate ZIP (`ef854f1`) | `5f4d5e6ff12bc1c77f90d6dde08d3bd5a7c4d73d43087e546e45c18fd0150733` |
+| Previous ZIP (`da3724b`) | `cbeabf1a68ce3876a479b1f3ff03be6131096864e0f9f236e5cf6d66831ed7d2` |
 | Preview 1 ZIP | `2662bb3717bcd208f31563b57ffc6cf224c771ae08b3b33bf1c1da78bb748a17` |
 
 ## Changes since Preview 1
@@ -82,6 +92,8 @@ The clean ZIP excludes private settings, data, caches and those optional runtime
 | `7a9d33d`, `4f0e92b` | Added optional mesh profiling and fixed the diagnostics dependency. |
 | `1374cfc` | Tested frame generation pool saturation with a delayed queue. Test-only follow-up. |
 | `e444f96`, `89cd404`, `da3724b` | Shared light samples in the gather, mean and resolve kernels on desktop GTX 1070. |
+| `3147d40`, `eee015e` | Shared half-resolution reflection samples and parallelized screen radiance capture. |
+| `fe646d4`, `ef854f1` | Sharded the mesh and shadow counters and removed nested descriptor searches. |
 
 ## MeshEmu changes in the current package
 
@@ -130,8 +142,8 @@ The launcher GPU timing option works in a normal build.
 
 The machine has an i5-9400F with AVX2, 16 GiB RAM, a GTX 1070 8 GiB on adapter 0,
 driver 582.78 and Windows 11 Pro build 26300. Builds and tests used an SSD.
-The release check and workspace suite passed at the lighting candidate. The GPU crate
-reported 601 passed and 25 ignored. Separate reruns covered the full lighting readback,
+Release checks with and without diagnostics and the workspace suite passed at `ef854f1`. The GPU crate
+reported 604 passed and 25 ignored. Separate reruns covered the full lighting readback,
 both MeshEmu tests, delayed input pool and both MVFG modes. All four CSV tests passed. The unchanged launcher previously passed all 44 tests. The workspace summary includes a nested
 subprocess test. Hardware checks below ran separately from the normal suite.
 
@@ -177,16 +189,17 @@ For the lighting fixture, use the test binary built with those exports and run
 tuned PSOs are created explicitly. The automatic PCI ID gate is outside this fixture.
 The local timestamp harnesses and extracted shader text stay under
 `D:\Pascal1070-build\ambient-9f14cff`. The six workloads use alternating dispatch order.
+The new capture, reflection, combined timing and CPU comparison harnesses are in
+`D:\Pascal1070-build\reflect-f984982`. Keep synthetic test inputs separate from the title.
 Check the packaged shader selector with `LARP_SHADER_REPLACE` pointing to the extracted
 `shader-replace` directory and the ignored test `packaged_shadow_variant_for_blackwell_616_92`.
 
 ## Next work
 
-Prioritize the base render path with frame generation off. Check whether reflection
-work can reuse point samples at half resolution. Verify the different sampling bounds
-before borrowing the diffuse tile. Keep the sky contribution and occlusion samples intact. Profile indirect conversion batch
-occupancy and pipeline waits before changing image quality. Verify live shader exclusions
-while recording. Test the MVFG output with moving edges and camera cuts.
+Prioritize the base render path with frame generation off. Investigate the missing depth
+cases in the historical reflection counters using synthetic descriptor tables. Avoid guessing
+a texture when the expected view is missing. Measure indirect conversion batch occupancy
+and pipeline waits before changing image quality. Check live shader exclusions while recording.
 Keep the existing Balanced profile until there is comparable evidence. The next in-game
 validation requires the maintainer to change the current no-launch instruction. Use the same
 route, settings, driver and cache state on both builds. See README.md for the comparison protocol.
