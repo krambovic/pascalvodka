@@ -1,5 +1,14 @@
 ## 0.8.2 - GTX 1070 experimental build
 
+### Candidate changes after Preview 1
+
+- Reuse MeshEmu source slots, GPU addresses and the corner draw signature. Check recording IDs before reusing scratch data.
+- Cache stage access flags and startup shader exclusions. Live exclusions still apply on each draw.
+- Keep pooled depth and motion inputs through the next MVFG fence. Combine motion preparation with the first clear and reuse pyramid bindings.
+- Add hardware readback tests for mesh conversion, MVFG history and texture layout. In-game validation remains pending.
+
+### Preview 1
+
 - Added 1080p profiles for the GTX 1070 and optional GPU sampling with offline CSV analysis.
 - Indexed MeshEmu batch records and cached shadow decisions at viewport and target changes.
 - Added optional shared-memory MVFG preparation and loading-time pipeline creation.

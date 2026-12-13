@@ -3,6 +3,30 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 candidate after Preview 1
+
+**Candidate** at `ae78cbe`, based on Preview 1 (`9711703`). The source comparison covers VODKA
+`ad61e457`, PascalVODKA `38f857f` and this fork. All tests below use synthetic data.
+The title was never started. No in-game FPS, visual parity, cache or stability claim follows from these checks.
+
+The test host has a Core i5-9400F with AVX2, 16 GiB RAM, a GTX 1070 8 GiB (adapter 0, driver 582.78)
+and Windows 11 Pro build 26300. The D3D12 tests used an SSD and `LARP_DEFER_LISTS=0`.
+The GPU test executable had SHA-256 `066a660869a9d8930bfd2a30b80e51eba44920effbc8b35dfb25076ca1ce4a69`.
+
+| Area | Offline evidence | Remaining coverage |
+|---|---|---|
+| MeshEmu | A reused list returned 7 then 23 groups, with duplicate slots shared and invalid records zeroed. | Indirect draws under the proxy, cache warmup and a sustained drive. |
+| Pipelines | Draw and pipeline tests passed, including the culling exception to startup exclusions. | Live changes, shader fallback and compilation stalls in a fixed scene. |
+| MVFG | Four 64×17 solid inputs produced three correct outputs per step, including reset, with `LARP_MVFG_FAST=0` and `1`. | Moving silhouettes, camera cuts, HUD edges and saturation of the 12-slot input pool. |
+| Texture layout | Eight compressed texture cases matched the CPU byte for byte. | The separate debug-layer test stopped at `D3D12GetDebugInterface` with `0x887A002D`. |
+
+Use the ignored tests `corner_batch_uses_fresh_records_after_list_reset`,
+`pooled_history_survives_until_completion_and_resets` and `detile_readback_without_debug_layer`
+in separate processes. Run the MVFG test once per setting. The reference executable for rollback is
+Preview 1, SHA-256 `3d838059b0691d21b6a4a679974dfaffacd9d33da98e3b83ee1d9551adc21800`.
+
+AI assistance: Codex · GPT-6 · implementation, source comparison and offline D3D12 checks
+
 ## Tracks
 
 | Track | Issue | Starting point | What counts as verified |
