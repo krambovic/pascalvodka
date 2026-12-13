@@ -9557,7 +9557,7 @@ impl Host {
     /// from the buffer's start; `total` its bytes), on the graphics queue
     /// behind everything sent to it so far, with a list, a fence and an
     /// event of the layer's own (one such read at a time), and waits for it:
-    /// the buffer's bytes. The layer's fences and submission numbers are
+    /// the level's tightly packed rows. The layer's fences and submission numbers are
     /// not touched; the card's clock hears of the list as of any of ours.
     /// For `crate::mips::level_image`, on the thread that asks.
     pub(crate) fn read_now(
@@ -9565,7 +9565,9 @@ impl Host {
         texture: &ID3D12Resource,
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
-    ) -> Option<Vec<u8>> {
+        rows: u32,
+        row_bytes: u32,
+    ) -> Option<std::sync::Arc<[u8]>> {
         struct Own {
             list: Prelude,
             fence: ID3D12Fence,
@@ -9635,14 +9637,13 @@ impl Host {
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
         let written = D3D12_RANGE::default();
-        // SAFETY: a read-back buffer of `total` bytes the card has written
-        // and finished with; mapped for reading, copied, unmapped with
-        // nothing written.
+        // SAFETY: the GPU finished writing the requested rows. Only the
+        // rows are initialized, not the gaps between them.
         unsafe {
             buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
+            let bytes = crate::mips::tight(data.cast(), total, parts, rows, row_bytes);
             buffer.Unmap(0, Some(&raw const written));
-            Some(bytes)
+            bytes
         }
     }
 

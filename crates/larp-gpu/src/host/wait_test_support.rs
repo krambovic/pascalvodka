@@ -68,6 +68,81 @@ pub(crate) fn adapter_name(host: &Host) -> String {
 }
 
 #[test]
+#[ignore = "requires a D3D12 device and synthetic texture readback"]
+fn mip_readback_matches_upload_across_reused_lists() {
+    let host = host().expect("a D3D12 device");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    for (width, height, slices) in [(63u32, 7u32, 3u16), (64, 5, 2), (1, 1, 1), (257, 17, 2)] {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width.into(),
+            Height: height,
+            DepthOrArraySize: slices,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let texture = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        let mut parts = Vec::new();
+        let mut total = 0u64;
+        let mut expected = Vec::new();
+        let row_bytes = width * 4;
+        for sub in 0..u32::from(slices) {
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut size = 0;
+            total = total.next_multiple_of(512);
+            // SAFETY: a single valid subresource with one output footprint.
+            unsafe {
+                host.device.GetCopyableFootprints(&desc, sub, 1, total, Some(&mut fp), None, None, Some(&mut size));
+            }
+            assert_ne!(size, u64::MAX);
+            total += size;
+            parts.push((sub, fp));
+        }
+        let (upload, ptr) = host.upload_buffer(Pool::Upload, total).unwrap();
+        let (allocator, list) = host.own_pair().unwrap();
+        // SAFETY: all footprints come from the device. Both resources and
+        // the list stay alive until the upload fence signals.
+        unsafe {
+            list.Reset(&allocator, None).unwrap();
+            for &(sub, fp) in &parts {
+                for y in 0..height {
+                    let offset = fp.Offset as usize + (y * fp.Footprint.RowPitch) as usize;
+                    for x in 0..row_bytes {
+                        let byte = ((sub * 37 + y * 13 + x) % 251) as u8;
+                        ptr.add(offset + x as usize).write(byte);
+                        expected.push(byte);
+                    }
+                }
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.Close().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.run_own(&list, &fence, 1).unwrap();
+            wait_for_marker(&fence, 1);
+        }
+        for _ in 0..3 {
+            let got = host.read_now(&texture, &parts, total, height, row_bytes).unwrap();
+            assert_eq!(got.len(), expected.len());
+            assert!(got.as_ref() == expected, "mismatch for {width} x {height} x {slices}");
+        }
+        println!("{width} x {height} x {slices}: {total} mapped, {} packed", expected.len());
+    }
+}
+
+#[test]
 #[ignore = "requires a D3D12 adapter with graphics and copy queues"]
 fn sparse_unmap_waits_for_pending_copies() {
     let host = host().expect("a D3D12 device with enhanced barriers");

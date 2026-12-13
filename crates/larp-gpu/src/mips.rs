@@ -2489,7 +2489,7 @@ impl Landing {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -2737,7 +2737,7 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
     }
     let unsent = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
         made_ahead(hosted);
-        Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() })
+        Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() })
     } else {
         None
     };
@@ -3045,7 +3045,8 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
                 }
                 // SAFETY: the upload memory's mapping holds each footprint
                 // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
+                let bytes = unsafe { tight(u.base, u.buffer.GetDesc().Width, &at, plan.rows, plan.row_bytes) }
+                    .ok_or_else(|| unread(NOT_READ, detail, || format!("invalid upload footprint for level {level}")))?;
                 add(IMAGES_UPLOAD, 1);
                 Ok(Got::Image(plan.image(bytes)))
             }
@@ -3067,7 +3068,9 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
     let began = std::time::Instant::now();
     let host = crate::host::host();
     let texture = hosted.made();
-    let read = host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    let read = host.zip(texture).and_then(|(host, texture)| {
+        host.read_now(texture, &plan.parts, plan.total, plan.rows, plan.row_bytes)
+    });
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         let cause = if host.is_none() {
@@ -3084,8 +3087,6 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
         }));
     };
     add(IMAGES_CARD, 1);
-    // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Ok(plan.image(bytes))
 }
 
@@ -3178,9 +3179,9 @@ struct Plan {
 }
 
 impl Plan {
-    fn image(&self, bytes: Vec<u8>) -> CpuImage {
+    fn image(&self, bytes: Arc<[u8]>) -> CpuImage {
         CpuImage {
-            bytes: bytes.into(),
+            bytes,
             width: self.width,
             height: self.height,
             depth: self.depth,
@@ -3203,7 +3204,7 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
         let sub = subresource(shape, hosted, level, slice)?;
         let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut bytes = 0u64;
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         // SAFETY: outputs for one subresource.
         unsafe {
             host.device.GetCopyableFootprints(d, sub, 1, total, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes));
@@ -3211,7 +3212,7 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
         if bytes == u64::MAX || bytes == 0 {
             return None;
         }
-        total += bytes;
+        total = total.checked_add(bytes)?;
         parts.push((sub, f));
     }
     let host_level = level.checked_sub(base)?;
@@ -3231,19 +3232,52 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
 /// # Safety
-/// `base` holds every footprint.
-unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
+/// `base` maps `size` bytes. Each requested row is initialized and stable
+/// during the copy. Row padding and alignment gaps need not be initialized.
+pub(crate) unsafe fn tight(
+    base: *const u8,
+    size: u64,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Option<Arc<[u8]>> {
+    let size = usize::try_from(size).ok()?;
+    if base.is_null() || size > isize::MAX as usize || parts.is_empty() || rows == 0 || row_bytes == 0 {
+        return None;
+    }
     let (rows, row_bytes) = (rows as usize, row_bytes as usize);
-    let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
+    let mut len = 0usize;
     for (_, f) in parts {
         let pitch = f.Footprint.RowPitch as usize;
-        for row in 0..f.Footprint.Depth as usize * rows {
-            // SAFETY: the caller's.
-            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
-            out.extend_from_slice(from);
+        let count = rows.checked_mul(f.Footprint.Depth as usize)?;
+        let last = usize::try_from(f.Offset).ok()?.checked_add(count.checked_sub(1)?.checked_mul(pitch)?)?;
+        if pitch < row_bytes || last.checked_add(row_bytes)? > size {
+            return None;
+        }
+        len = len.checked_add(count.checked_mul(row_bytes)?)?;
+    }
+    if len > size {
+        return None;
+    }
+    // Allocate the final shared image once. Do not copy padding into a
+    // temporary Vec or copy the tight image again to convert it to an Arc.
+    let mut image = Arc::<[u8]>::new_uninit_slice(len);
+    let mut dst = Arc::get_mut(&mut image)?.as_mut_ptr().cast::<u8>();
+    for (_, f) in parts {
+        let pitch = f.Footprint.RowPitch as usize;
+        let count = rows * f.Footprint.Depth as usize;
+        let (copies, bytes) = if pitch == row_bytes { (1, count * row_bytes) } else { (count, row_bytes) };
+        for i in 0..copies {
+            // SAFETY: bounds were checked above. Each row is initialized
+            // by the caller and the fresh image cannot alias the mapping.
+            unsafe {
+                std::ptr::copy_nonoverlapping(base.add(f.Offset as usize + i * pitch), dst, bytes);
+                dst = dst.add(bytes);
+            }
         }
     }
-    out
+    // SAFETY: both paths wrote exactly count * row_bytes for every part.
+    Some(unsafe { image.assume_init() })
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
@@ -3605,6 +3639,41 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    fn part(offset: u64, pitch: u32, depth: u32) -> (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+        (0, D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: depth, ..Default::default() },
+        })
+    }
+
+    #[test]
+    fn packed_rows_preserve_volume_and_array_order_without_padding() {
+        let data: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        for bytes in [1, 16, 252, 256] {
+            let parts = [part(2048, 256, 2), part(512, 256, 1)];
+            let expected: Vec<u8> = [2048, 2304, 2560, 2816, 512, 768].into_iter()
+                .flat_map(|i| data[i..i + bytes].iter().copied()).collect();
+            // SAFETY: all rows in the test vector are initialized.
+            let packed = unsafe { tight(data.as_ptr(), data.len() as u64, &parts, 2, bytes as u32) }.unwrap();
+            assert_eq!(packed.as_ref(), expected);
+        }
+    }
+
+    #[test]
+    fn packed_rows_check_the_last_byte_and_reject_invalid_footprints() {
+        let data = [1u8; 513];
+        let read = |f, rows, bytes| {
+            // SAFETY: the whole test mapping is initialized.
+            unsafe { tight(data.as_ptr(), data.len() as u64, &[f], rows, bytes) }
+        };
+        assert_eq!(read(part(0, 256, 1), 3, 1).unwrap().len(), 3);
+        assert!(read(part(0, 256, 1), 3, 2).is_none());
+        assert!(read(part(0, 256, 1), 1, 257).is_none());
+        assert!(read(part(0, 256, 0), 1, 1).is_none());
+        assert!(read(part(u64::MAX, 256, 1), 2, 1).is_none());
+        assert!(read(part(0, u32::MAX, u32::MAX), u32::MAX, 1).is_none());
+    }
 
     #[test]
     fn an_object_invalidates_saved_bytes_even_after_release() {
