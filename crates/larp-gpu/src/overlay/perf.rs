@@ -85,6 +85,10 @@ pub fn toggle() {
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn present_count() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -164,7 +168,7 @@ type CpuPercentages = (f32, f32, Option<f32>);
 /// this process, in percent of one processor (near 100% that thread is what
 /// holds the frame rate back). `None` until two readings a second apart.
 /// The thread percentage needs at least one thread common to both readings.
-fn cpu_percent() -> Option<CpuPercentages> {
+pub(crate) fn cpu_percent() -> Option<CpuPercentages> {
     use std::sync::Mutex;
     use std::time::Instant;
 

@@ -15077,6 +15077,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    shown_at_start: Option<u64>,
     /// [`hitch_read`]'s counters at the present before (`LARP_HITCH_MS`).
     hitch: [u64; HITCH_COUNTERS],
     /// Copy counters for the once-a-second line's carried remainder.
@@ -15099,12 +15100,40 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            shown_at_start: None,
             hitch: hitch_read(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
             plots: Plots::new(),
         }
+    }
+
+    /// Record the unrounded samples before sorting, so a report can compute
+    /// lows across multiple windows even below 20 rendered FPS.
+    fn profile_window(&mut self, gpu_busy: f64) {
+        use crate::overlay::perf;
+        let shown = perf::present_count();
+        let Some(before) = self.shown_at_start.replace(shown) else { return };
+        if self.intervals.is_empty() {
+            return;
+        }
+        let cpu = perf::cpu_percent();
+        let video = host().and_then(|h| h.video_memory_groups());
+        tracing::info!(
+            shown = shown.saturating_sub(before),
+            gpu_busy = format_args!("{gpu_busy:.1}"),
+            cpu = ?cpu.map(|v| v.0),
+            system_cpu = ?cpu.map(|v| v.1),
+            thread = ?cpu.and_then(|v| v.2),
+            resident_mb = private_resident() >> 20,
+            free_mb = ?available_physical_ram().map(|n| n >> 20),
+            commit_mb = ?available_commit_headroom().map(|n| n >> 20),
+            vram_mb = ?video.map(|v| v[0][1] >> 20),
+            budget_mb = ?video.map(|v| v[0][0] >> 20),
+            intervals_us = ?self.intervals,
+            "frame sample"
+        );
     }
 
     /// The line of the times between the title's presents since the last
@@ -15157,6 +15186,9 @@ impl Meter {
         } else {
             [[0; 2]; 2]
         };
+        if self.presented.is_none() && crate::cardzones::times() {
+            self.shown_at_start = Some(crate::overlay::perf::present_count());
+        }
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
@@ -15315,7 +15347,8 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let gpu_busy = card_clock_line(frames, ms);
+        crate::overlay::perf::second(gpu_busy, copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
@@ -15381,6 +15414,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            if crate::cardzones::times() {
+                self.profile_window(gpu_busy);
+            }
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
