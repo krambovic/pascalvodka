@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+pub(crate) mod pace;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.

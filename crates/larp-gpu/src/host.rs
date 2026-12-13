@@ -15111,6 +15111,7 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    pace: Option<crate::frame::pace::Pacer>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -15891,6 +15892,9 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            if let Some(pace) = &mut p.pace {
+                pace.reset();
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // Advance the target-view epoch strictly before `ResizeBuffers`
@@ -15945,6 +15949,9 @@ impl Host {
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, hudless);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
+            if let Some(pace) = &mut p.pace {
+                pace.reset();
+            }
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -16106,6 +16113,16 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            if let Some(pace) = &mut p.pace {
+                // A readback or synchronous fallback has no slot. Streamline
+                // also reaches this Present; generated_each covers it and
+                // plain fallbacks while FSR or MVFG owns the cadence.
+                let plain = slot.is_some()
+                    && !xefg
+                    && crate::dlssfg::generated_each() == 0
+                    && !crate::framewarp::active();
+                pace.before_present(plain);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -16273,6 +16290,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                pace: crate::frame::pace::Pacer::from_env(),
             })
         }
     }
