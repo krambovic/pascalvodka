@@ -791,6 +791,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Startup exclusions only. The live file can change between draws.
+    skip_at_start: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -905,7 +907,7 @@ pub(crate) fn set_live_skips(value: &str) {
     tracing::info!(n, "pipelines skipped live (skip= in LARP_AMBIENT_LIVE): updated");
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+fn startup_skip(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
@@ -920,6 +922,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         }
         hashes
     });
+    startup_skip_for(shaders, hashes)
+}
+
+fn startup_skip_for<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
     if !hashes.is_empty()
         && !shaders.iter().any(|shader| shader.cull)
         && let Some(shader) = shaders.iter().find(|shader| hashes.contains(&shader.hash))
@@ -928,9 +934,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     }
     // Pack GTX10: the compute programs that hang a GTX 10 card under the mesh
     // shader patch (TEX LAYOUT, DEVICE_HUNG); `LARP_PASCAL_HANGS=1` keeps them.
-    if let Some(shader) = shaders.iter().find(|shader| crate::meshemu::pascal_left_out(&shader.hash)) {
-        return Some(shader.hash.as_str());
-    }
+    shaders.iter().find(|shader| crate::meshemu::pascal_left_out(&shader.hash)).map(|shader| shader.hash.as_str())
+}
+
+fn live_skip(shaders: &[Arc<Shader>]) -> Option<&str> {
     if LIVE_SKIPS_ON.load(std::sync::atomic::Ordering::Relaxed) {
         let live = LIVE_SKIPS.read().unwrap_or_else(|e| e.into_inner());
         return shaders.iter().find(|shader| live.contains(&shader.hash)).map(|shader| shader.hash.as_str());
@@ -938,8 +945,16 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     None
 }
 
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    startup_skip(shaders).or_else(|| live_skip(shaders))
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    p.skip_at_start || live_skip(&p.shaders).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1043,6 +1058,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        skip_at_start: startup_skip(&shaders).is_some(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1462,6 +1478,18 @@ mod shed_tests {
         let _ = quad_lock.set(quad);
         Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, ambient: None }
     }
+    #[test]
+    fn startup_skip_honors_the_cull_exception_across_stages() {
+        let pixel = Arc::new(shader("pixel", &[], None, None));
+        let hashes = parse_skip_hashes("0123456789ABCDEF");
+        let mut mesh = shader("mesh", &[], None, None);
+        mesh.hash = "2222222222222222".to_owned();
+        assert_eq!(startup_skip_for(std::slice::from_ref(&pixel), &[]), None);
+        assert_eq!(startup_skip_for(std::slice::from_ref(&pixel), &hashes), Some(pixel.hash.as_str()));
+        mesh.cull = true;
+        assert_eq!(startup_skip_for(&[Arc::new(mesh), pixel], &hashes), None);
+    }
+
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
             KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
