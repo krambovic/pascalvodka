@@ -723,6 +723,29 @@ fn ambient_slots(used: &[UsedResource], kind: ResourceType) -> impl Iterator<Ite
         .map(|u| (u.slot, u.table_offset_dwords))
 }
 
+/// Only complete view slots in the table's own heap may be mirrored. Heap::index
+/// rounds down, but the stage's built table uses one word per eight dwords.
+fn ambient_location(heap: &crate::descriptor::Heap, table: u64, offset: u32) -> Option<(u64, u32)> {
+    if heap.samplers() || offset & 7 != 0 {
+        return None;
+    }
+    let handle = table.checked_add(u64::from(offset) * 4)?;
+    let index = heap.index(handle)?;
+    (heap.handle(index)? == handle).then_some((handle, index))
+}
+
+/// Check the actual view used for the binding, not a second read of its record.
+/// Stencil and depth views can refer to the very same resource.
+fn ambient_resource(kind: ResourceType, view: &View) -> Option<usize> {
+    let resource = match (kind, view) {
+        (ResourceType::Srv, View::Shader(_, Some(d)))
+            if matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1) => return None,
+        (ResourceType::Srv, View::Shader(r, _)) | (ResourceType::Uav, View::Unordered(r, ..)) => *r,
+        _ => return None,
+    };
+    (resource != 0).then_some(resource)
+}
+
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 /// Inline MRU span entries in a [`Memo`], matching any `[address, end)` inside
@@ -5492,10 +5515,9 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
             };
-            let handle = table + u64::from(offset) * 4;
-            let heap = self.heap_of(handle).filter(|h| !h.samplers())?;
+            let heap = self.heap_of(table)?;
+            let (handle, index) = ambient_location(heap, table, offset)?;
             let host = heap.host()?;
-            let index = heap.index(handle)?;
             if index < host.count()
                 && let Some(view) = host.mirror(index, handle, true)
             {
@@ -5517,37 +5539,20 @@ impl State {
             if word == host.title_null() || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
                 return None;
             }
-            let view = crate::descriptor::view(table + u64::from(offset / 8) * 32)?;
+            let view = crate::descriptor::view(handle)?;
             Some((view, word, host))
         };
-        let resolve_slot = |(slot, offset): (u8, u32)| {
+        let resolve_slot = |kind, (slot, offset): (u8, u32)| {
             let (view, index, host) = at_slot(slot, offset)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-            let resource = match view {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
-                _ => return None,
-            };
+            let resource = ambient_resource(kind, &view)?;
             let res = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { res.GetDesc() };
             Some((desc, host.gpu_handle(index)))
         };
         // A fixed slot still needs its declaration checked before access.
-        let entry = |kind, at| ambient_slots(&t.used, kind).find(|&slot| slot == at).and_then(resolve_slot);
-        // A depth-stencil texture's view of its stencil plane is no depth.
-        let stencil_at = |(slot, offset): (u8, u32)| {
-            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
-                return false;
-            };
-            let view = crate::descriptor::view(table + u64::from(offset) * 4);
-            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
-            match view {
-                Some(View::Shader(_, Some(d))) => {
-                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
-                }
-                _ => false,
-            }
-        };
+        let entry = |kind, at| ambient_slots(&t.used, kind).find(|&slot| slot == at).and_then(|at| resolve_slot(kind, at));
         let depth_like = |d: &D3D12_RESOURCE_DESC| {
             use windows::Win32::Graphics::Dxgi::Common::{
                 DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
@@ -5573,8 +5578,7 @@ impl State {
         // The first entry of `kind` the program reads whose resource fits.
         let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
             ambient_slots(&t.used, kind)
-                .filter(|&at| kind != ResourceType::Srv || !stencil_at(at))
-                .filter_map(resolve_slot)
+                .filter_map(|at| resolve_slot(kind, at))
                 .find(|(d, _)| fits(d))
         };
         // Variants of the miss program bind the rays' image elsewhere than
@@ -5614,22 +5618,16 @@ impl State {
         {
             return true;
         }
-        let depth = match role {
-            Role::Resolve => (if stencil_at(DEPTH) { None } else { entry(ResourceType::Srv, DEPTH) }).or_else(|| {
-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
-                scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
+        // No depth can match a missing image. Keep the one-time table diagnostics below.
+        let depth = image.and_then(|(of, handle)| match role {
+            Role::Resolve => entry(ResourceType::Srv, DEPTH).or_else(|| {
+                scan(ResourceType::Srv, &|d| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
             }),
-            Role::Miss => {
-                let of = image.as_ref().map(|(d, _)| *d);
-                (if stencil_at(MISS_DEPTH) { None } else { entry(ResourceType::Srv, MISS_DEPTH) })
-                    .filter(|(d, _)| of.as_ref().is_some_and(|of| picture_depth(d, of)))
-                    .or_else(|| {
-                        let of = of?;
-                        scan(ResourceType::Srv, &|d| picture_depth(d, &of))
-                    })
-            }
-            _ => image,
-        };
+            Role::Miss => entry(ResourceType::Srv, MISS_DEPTH)
+                .filter(|(d, _)| picture_depth(d, &of))
+                .or_else(|| scan(ResourceType::Srv, &|d| picture_depth(d, &of))),
+            _ => Some((of, handle)),
+        });
         // The rays' image alone, for a miss program whose tables hold no
         // depth of the picture (`crate::ambient::without_depth`, only with
         // LARP_AMBIENT_SPECULAR_BOUND=1).
@@ -5660,7 +5658,7 @@ impl State {
                         .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
                         .map(|u| {
                             let at = (u.slot, u.table_offset_dwords);
-                            match resolve_slot(at) {
+                            match resolve_slot(u.kind, at) {
                                 Some((d, _)) => format!("{:?}{:?} {}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.Format.0, d.Dimension.0),
                                 None => format!("{:?}{:?} -", u.kind, at),
                             }
@@ -5683,7 +5681,7 @@ impl State {
                     .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
                     .map(|u| {
                         let at = (u.slot, u.table_offset_dwords);
-                        match resolve_slot(at) {
+                        match resolve_slot(u.kind, at) {
                             Some((d, _)) => {
                                 format!("{:?}{:?} {}x{}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Dimension.0)
                             }
@@ -9714,6 +9712,41 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_location_requires_a_whole_slot_in_the_table_heap() {
+        let heap = crate::descriptor::test_view_heap();
+        let table = heap.handle(30).unwrap();
+        let last = heap.handle(31).unwrap();
+        assert_eq!(ambient_location(&heap, table, 0), Some((table, 30)));
+        assert_eq!(ambient_location(&heap, table, 8), Some((last, 31)));
+        assert_eq!(ambient_location(&heap, table, 16), None);
+        assert_eq!(ambient_location(&heap, table, 4), None);
+        assert_eq!(ambient_location(&heap, table + 4, 8), None);
+    }
+
+    #[test]
+    fn ambient_resource_checks_view_kind_and_stencil_plane() {
+        use ResourceType::{Srv, Uav};
+        let srv = View::Shader(17, None);
+        let uav = View::Unordered(19, 0, None);
+        assert_eq!(ambient_resource(Srv, &srv), Some(17));
+        assert_eq!(ambient_resource(Uav, &uav), Some(19));
+        assert_eq!(ambient_resource(Srv, &uav), None);
+        assert_eq!(ambient_resource(Uav, &srv), None);
+        assert_eq!(ambient_resource(Srv, &View::Shader(0, None)), None);
+        let mut words = [0; 10];
+        words[1] = 4;
+        for format in [22, 47, 120] {
+            words[0] = format;
+            assert_eq!(ambient_resource(Srv, &View::Shader(17, Some(words))), None);
+        }
+        words[0] = 46;
+        words[6] = 1;
+        assert_eq!(ambient_resource(Srv, &View::Shader(17, Some(words))), None);
+        words[6] = 0;
+        assert_eq!(ambient_resource(Srv, &View::Shader(17, Some(words))), Some(17));
+    }
 
     #[test]
     fn ambient_scan_keeps_table_kind_order_and_live_values() {
