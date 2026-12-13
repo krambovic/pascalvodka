@@ -375,7 +375,9 @@ impl Batch {
     /// pass, or without room.
     pub(crate) fn open(list: &HostList, first: &std::sync::Arc<crate::shadow::Shadow>) -> Option<Batch> {
         let p = pass()?;
-        let (jobs_gpu, jobs) = list.scratch(TABLE)?;
+        // t4 is a StructuredBuffer<uint> root SRV, not a 256-byte-aligned CBV.
+        const { assert!(TABLE.is_multiple_of(16)) };
+        let (_, _, jobs_gpu, jobs) = list.scratch_words((TABLE / 4) as usize)?;
         let (scratch, base) = list.indirect_slot(u64::from(JOBS) * u64::from(SLOT))?;
         // Shadow captures the buffer's GPU base at creation.
         let aligned = |at: u64| at.is_multiple_of(4).then_some(at);

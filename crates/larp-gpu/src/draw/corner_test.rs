@@ -14,8 +14,25 @@ use windows::core::s;
 #[test]
 #[ignore = "requires D3D12 pipeline statistics and timestamps, run in isolation"]
 fn corner_indirect_consumes_four_sources() {
+    if std::env::var("LARP_TEST_MESH_SWEEP").as_deref() == Ok("1") {
+        // Vary only the number of distinct input offsets, not the work drawn.
+        for records in [1, 16, 20, 64] {
+            run_corner_batches(Some(records));
+        }
+    } else {
+        run_corner_batches(None);
+    }
+}
+
+fn run_corner_batches(valid_per_source: Option<usize>) {
     const PASSES: usize = 32;
-    const DRAWS: usize = 80;
+    // Each pass ends with a distinct invalid record. At capacity it
+    // replaces the last valid job instead of opening another batch.
+    let (draws, jobs) = match valid_per_source {
+        Some(n) => (256, (4 * n + 1).min(256)),
+        None => (80, 80),
+    };
+    let records = valid_per_source.unwrap_or(1);
     type Stats = D3D12_QUERY_DATA_PIPELINE_STATISTICS;
     let host = host().unwrap();
     let device = &host.device;
@@ -69,13 +86,14 @@ fn corner_indirect_consumes_four_sources() {
         .read_back_buffer(Pool::ReadBack, 16 + size_of::<Stats>() as u64)
         .unwrap();
     let sources = [1u32, 2, 3, 4].map(|groups| {
-        let (buffer, data) = host.upload_buffer(Pool::Upload, 24).unwrap();
-        // SAFETY: two complete dispatch records, filled before submission.
-        unsafe {
-            data.cast::<[u32; 6]>()
-                .write_unaligned([groups, 1, 1, u32::MAX, 1, 1])
-        };
-        Arc::new(Shadow::pieces(buffer, u64::from(groups) << 16, 24))
+        let bytes = (records + 1) as u64 * 12;
+        let (buffer, data) = host.upload_buffer(Pool::Upload, bytes).unwrap();
+        for i in 0..=records {
+            let x = if i == records { u32::MAX } else { groups };
+            // SAFETY: records + 1 complete dispatch records, filled before submission.
+            unsafe { data.cast::<[u32; 3]>().add(i).write_unaligned([x, 1, 1]) };
+        }
+        Arc::new(Shadow::pieces(buffer, u64::from(groups) << 16, bytes))
     });
     let sig = corner_signature().unwrap();
     let list = host.new_list().unwrap();
@@ -104,14 +122,19 @@ fn corner_indirect_consumes_four_sources() {
         let mut expected = 0u64;
         for pass in 0..PASSES {
             state.corner_close();
-            for i in 0..DRAWS {
+            let mut first = None;
+            for i in 0..draws {
                 let src = (pass + i) % 4;
-                let vertices = (i / 4 + run + pass + 1) as u32;
-                let invalid = i == DRAWS - 1;
-                let offset = if invalid { 12 } else { 0 };
+                let variation = if valid_per_source.is_some() { 0 } else { i / 4 };
+                let vertices = (variation + run + pass + 1) as u32;
+                let invalid = i == draws - 1;
+                let record = if invalid { records } else { (i / 4) % records };
+                let offset = record as u64 * 12;
                 let at = state
                     .corner_place(&list, &sources[src], offset, vertices)
                     .unwrap();
+                let slot = if invalid { jobs - 1 } else { i % (jobs - 1) };
+                assert_eq!(at, *first.get_or_insert(at) + slot as u64 * 16);
                 let batch = state.corner.as_ref().unwrap();
                 if !invalid {
                     expected += u64::from(vertices) * (src as u64 + 1);
@@ -136,9 +159,9 @@ fn corner_indirect_consumes_four_sources() {
                 metrics,
                 [
                     PASSES as u64,
-                    (PASSES * DRAWS) as u64,
+                    (PASSES * jobs) as u64,
                     (PASSES * 256) as u64,
-                    0
+                    if jobs == 256 { PASSES as u64 } else { 0 }
                 ]
             );
         } else {
@@ -191,13 +214,13 @@ fn corner_indirect_consumes_four_sources() {
     if !conversion_samples.is_empty() {
         conversion_samples.sort_by(f64::total_cmp);
         eprintln!(
-            "Conversion zones median {:.2} us",
+            "Conversion zones median {:.2} us ({jobs} unique jobs per batch)",
             conversion_samples[conversion_samples.len() / 2]
         );
     }
     samples.sort_by(f64::total_cmp);
     eprintln!(
-        "{PASSES} conversions x {DRAWS} draws, GPU median {:.2} us",
+        "{PASSES} conversions x {draws} draws, GPU median {:.2} us ({jobs} unique jobs per batch)",
         samples[samples.len() / 2]
     );
 }
