@@ -68,6 +68,23 @@ pub(crate) fn adapter_name(host: &Host) -> String {
 }
 
 #[test]
+fn readback_faults_stop_before_wait_or_publication() {
+    let injected = || Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "injected"));
+    let result = finish_mip_readback(7, injected(), || panic!("registered after signal failure"), || panic!());
+    assert_eq!(result.unwrap_err().0, "fence signal");
+    let result = finish_mip_readback(7, Ok(()), injected, || panic!("waited on an unregistered event"));
+    assert_eq!(result.unwrap_err().0, "event registration");
+    for completed in [0, 6, 7, 8, u64::MAX] {
+        let result = finish_mip_readback(7, Ok(()), || Ok(()), || completed);
+        match completed {
+            u64::MAX => assert_eq!(result.unwrap_err().1.code(), DXGI_ERROR_DEVICE_REMOVED),
+            0..=6 => assert_eq!(result.unwrap_err().0, "completion"),
+            _ => result.unwrap(),
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a D3D12 device and synthetic texture readback"]
 fn mip_readback_matches_upload_across_reused_lists() {
     let host = host().expect("a D3D12 device");

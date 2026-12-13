@@ -9624,16 +9624,23 @@ impl Host {
         unsafe {
             let graphics = &self.queues[crate::queues::GRAPHICS];
             crate::residency::execute(graphics, &[Some(commands)]);
-            graphics.Signal(fence, sent)
-                .unwrap_or_else(|e| fail(format_args!("mip readback fence signal failed ({e})")));
-            self.card_sent(crate::queues::GRAPHICS);
-            fence.SetEventOnCompletion(sent, event)
-                .unwrap_or_else(|e| fail(format_args!("mip readback fence event registration failed ({e})")));
+            finish_mip_readback(
+                sent,
+                graphics.Signal(fence, sent),
+                || {
+                    self.card_sent(crate::queues::GRAPHICS);
+                    fence.SetEventOnCompletion(sent, event)
+                },
+                || {
+                    let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+                    wait_card(event, "a mip level read back");
+                    fence.GetCompletedValue()
+                },
+            ).unwrap_or_else(|(stage, e)| fail(format_args!("mip readback {stage} failed ({e})")));
         }
-        {
-            let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-            wait_card(event, "a mip level read back");
-        }
+        // The private list and event can now be reused. Packing only borrows
+        // this call's own readback resource.
+        drop(own);
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
         let written = D3D12_RANGE::default();
@@ -9782,6 +9789,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
                 wait_card(event, "card copies fetched");
+                check_readback_fence(sent, fence.GetCompletedValue())?;
                 drop(waiting);
                 Ok(after)
             })()
@@ -10191,6 +10199,7 @@ impl Host {
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
                     wait_card(self.event, "a submission waited for at once");
+                    check_readback_fence(value, self.fences[crate::queues::GRAPHICS].GetCompletedValue())?;
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -14483,6 +14492,32 @@ fn unfinished_flights() {
         return;
     }
     say_flights(&flights, "unfinished", 1, false);
+}
+
+/// An event can also wake on device removal. Never consume a mapped
+/// readback or publish bytes to title memory in that case.
+fn check_readback_fence(target: u64, completed: u64) -> windows::core::Result<()> {
+    if completed == u64::MAX {
+        return Err(windows::core::Error::new(DXGI_ERROR_DEVICE_REMOVED, "device removed during readback"));
+    }
+    if completed < target {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            format!("readback fence at {completed}, expected at least {target}"),
+        ));
+    }
+    Ok(())
+}
+
+fn finish_mip_readback(
+    target: u64,
+    signal: windows::core::Result<()>,
+    register: impl FnOnce() -> windows::core::Result<()>,
+    wait_and_query: impl FnOnce() -> u64,
+) -> Result<(), (&'static str, windows::core::Error)> {
+    signal.map_err(|e| ("fence signal", e))?;
+    register().map_err(|e| ("event registration", e))?;
+    check_readback_fence(target, wait_and_query()).map_err(|e| ("completion", e))
 }
 
 /// Even with the watchdog off, a failed wait must not release resources
