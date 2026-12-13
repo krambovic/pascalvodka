@@ -90,7 +90,13 @@ if (-not (Test-Path $import)) {
 # 4. preflight
 Step 4 'Preflight'
 $check = Join-Path $root 'scripts\check-install.ps1'
-if (Test-Path $check) { & $check } else { Write-Host '  MISS scripts\check-install.ps1' -ForegroundColor Red; $fail++ }
+if (Test-Path -LiteralPath $check -PathType Leaf) {
+    & $check
+    if ($LASTEXITCODE -ne 0) { $fail++ }
+} else {
+    Write-Host '  MISS scripts\check-install.ps1' -ForegroundColor Red
+    $fail++
+}
 
 if ($fail) {
     Write-Host ''

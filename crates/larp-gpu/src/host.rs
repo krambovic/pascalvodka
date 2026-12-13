@@ -11563,13 +11563,13 @@ impl Host {
                             cardwait::wait(self.event, "a synchronous submission", on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
-                            if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                            if !card_event_ready(self.event, 5000, "a host submission") {
                                 on_slow();
                                 wait_long(self.event, "a host submission");
                                 tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                             }
                             #[cfg(not(feature = "diagnostics"))]
-                            WaitForSingleObject(self.event, INFINITE);
+                            card_event_ready(self.event, INFINITE, "a host submission");
                         }
                         stood(started);
                         working(true);
@@ -14480,6 +14480,36 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
+/// Even with the watchdog off, a failed wait must not release resources
+/// still in use by the GPU. Only a finite wait can return a retryable timeout.
+fn card_event_result(result: windows::Win32::Foundation::WAIT_EVENT, timeout: u32) -> Result<bool, u32> {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    match result {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT if timeout != INFINITE => Ok(false),
+        _ => Err(result.0),
+    }
+}
+
+fn card_event_ready(event: HANDLE, timeout: u32, what: &str) -> bool {
+    // SAFETY: the caller keeps its fence event live throughout the wait.
+    let result = unsafe { WaitForSingleObject(event, timeout) };
+    card_event_result(result, timeout)
+        .unwrap_or_else(|code| fail(format_args!("card wait for {what} failed ({code:#x})")))
+}
+
+#[cfg(test)]
+#[test]
+fn card_event_failure_never_counts_as_gpu_completion() {
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    for timeout in [0, 1000, 5000, 10_000, INFINITE] {
+        assert_eq!(card_event_result(WAIT_OBJECT_0, timeout), Ok(true));
+        assert_eq!(card_event_result(WAIT_FAILED, timeout), Err(WAIT_FAILED.0));
+        let expected = if timeout == INFINITE { Err(WAIT_TIMEOUT.0) } else { Ok(false) };
+        assert_eq!(card_event_result(WAIT_TIMEOUT, timeout), expected);
+    }
+}
+
 /// Diagnostics: the rest of a wait for the card that already took long, in
 /// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
@@ -14488,8 +14518,7 @@ fn unfinished_flights() {
 #[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if card_event_ready(event, 1000, what) {
             return;
         }
         // SAFETY: a plain query.
@@ -14519,8 +14548,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if card_event_ready(event, 10_000, what) {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
@@ -14530,9 +14558,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        card_event_ready(event, INFINITE, what);
     }
 }
 

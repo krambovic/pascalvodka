@@ -358,8 +358,18 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
 /// Keep the text lists streaming too. Repeated lines after a failed
 /// append are harmless because the reader collects them into a set.
 fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    // An interrupted append may leave even a complete key without its newline.
+    // Keep that tail separate from the first new key, including on a retry.
+    let mut last = [b'\n'];
+    if !keys.is_empty() && file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
     let mut out = BufWriter::new(file);
+    if last != [b'\n'] {
+        out.write_all(b"\n")?;
+    }
     for key in keys {
         writeln!(out, "{key}")?;
     }
@@ -1196,6 +1206,28 @@ mod tests {
         append_keys(&path, &["one".to_owned()])?;
         assert_eq!(std::fs::read(&path)?, b"one\ntwo\none\n");
         assert_eq!(read_keys(&path), HashSet::from(["one".to_owned(), "two".to_owned()]));
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn interrupted_text_key_never_swallows_the_next_preload() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-keys-tail-{}-{nonce}", std::process::id()));
+        let prior = "a".repeat(32);
+        let interrupted = "b".repeat(32);
+        let line = format!("{interrupted}\n");
+        let next = "c".repeat(32);
+        for cut in 0..=line.len() {
+            let prefix = format!("{prior}\n{}", &line[..cut]);
+            std::fs::write(&path, &prefix)?;
+            append_keys(&path, std::slice::from_ref(&next))?;
+            let saved = std::fs::read_to_string(&path)?;
+            let separator = if cut == 0 || cut == line.len() { "" } else { "\n" };
+            assert_eq!(saved, format!("{prefix}{separator}{next}\n"), "cut {cut}");
+            let keys = read_keys(&path);
+            assert!(keys.contains(&prior) && keys.contains(&next), "cut {cut}");
+            assert_eq!(keys.contains(&interrupted), cut >= interrupted.len(), "cut {cut}");
+        }
         std::fs::remove_file(path)
     }
 

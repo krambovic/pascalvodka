@@ -276,6 +276,7 @@ fn ambient_points_match_the_standard_shader() {
             words[12] = 1;
             words[15] = 0.8f32.to_bits();
             words[16] = 0.9f32.to_bits();
+            words[17] = if scene % 2 == 1 { 0.7f32.to_bits() } else { 0 };
             words[LEAST] = 1.0f32.to_bits();
             words[14] = 1.6f32.to_bits();
             words[4..9].copy_from_slice(&[

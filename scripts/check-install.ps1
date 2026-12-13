@@ -1,6 +1,11 @@
 # Checks a PascalVodka install and says exactly what is missing.
-# Run it from the extracted folder:  powershell -ExecutionPolicy Bypass -File .\scripts\check-install.ps1
-param([string]$GameExe = '')
+# Use -PortableOnly on a freshly extracted ZIP. The default checks the FSR
+# install used by Run-Pascal.cmd. Neither mode downloads or starts anything.
+[CmdletBinding(DefaultParameterSetName = 'Install')]
+param(
+    [Parameter(ParameterSetName = 'Install', Position = 0)][string]$GameExe = '',
+    [Parameter(ParameterSetName = 'Portable', Mandatory)][switch]$PortableOnly
+)
 
 $ErrorActionPreference = 'SilentlyContinue'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -15,12 +20,12 @@ Write-Host "PascalVodka install check - $root" -ForegroundColor White
 Write-Host ""
 
 # 1. the layer
-if (Test-Path (Join-Path $root 'vodka.exe')) { Pass 'vodka.exe' } else { Fail 'vodka.exe' 'extract the release ZIP again' }
+if (Test-Path -LiteralPath (Join-Path $root 'vodka.exe') -PathType Leaf) { Pass 'vodka.exe' } else { Fail 'vodka.exe' 'extract the release ZIP again' }
 
 # 2. the mesh proxy: it must be BESIDE vodka.exe - the layer loads it by that path
 $proxy = Join-Path $root 'd3d12.dll'
-if (Test-Path $proxy) {
-    $len = (Get-Item $proxy).Length
+if (Test-Path -LiteralPath $proxy -PathType Leaf) {
+    $len = (Get-Item -LiteralPath $proxy).Length
     if ($len -eq 698880) { Pass ("d3d12.dll (mesh proxy, " + $len + " bytes)") }
     else { Info ("d3d12.dll is " + $len + " bytes, expected 698880 - probably a different pack version") }
 } else {
@@ -36,13 +41,31 @@ if (Test-Path -LiteralPath (Join-Path $root $converter) -PathType Leaf) {
 }
 
 # 4. the indirect-light stand-in: without it interiors are dark
-if (Test-Path (Join-Path $root 'ambient-live.txt')) { Pass 'ambient-live.txt (indirect light)' }
+if (Test-Path -LiteralPath (Join-Path $root 'ambient-live.txt') -PathType Leaf) { Pass 'ambient-live.txt (indirect light)' }
 else { Fail 'ambient-live.txt' 're-extract the release ZIP, or copy ambient-live-defaut.txt to ambient-live.txt' }
 
-# 5. FSR
-$fsr = Join-Path $root 'fsr\amd_fidelityfx_loader_dx12.dll'
-if (Test-Path $fsr) { Pass 'fsr\ (FidelityFX loader)' }
-else { Fail 'fsr\amd_fidelityfx_loader_dx12.dll' '.\scripts\get-runtimes.ps1 -Components FSR' }
+# The portable files must stand on their own, regardless of this PC's
+# system runtime, environment overrides or imported game folder.
+if ($PortableOnly) {
+    foreach ($file in 'vodka-launcher.exe', 'D3D12\D3D12Core.dll', 'tools\dxcompiler.dll',
+        'Run-Pascal.cmd', 'Install.cmd', 'scripts\install.ps1', 'scripts\get-runtimes.ps1', 'scripts\import-game.ps1') {
+        if (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf) { Pass $file }
+        else { Fail $file 're-extract the release ZIP' }
+    }
+    Info 'FSR is installed separately. Run without -PortableOnly to check the FSR installation.'
+    if ($bad) {
+        Write-Host "$bad portable file(s) missing." -ForegroundColor Yellow
+        exit 1
+    }
+    Write-Host 'Portable file checks passed. Launch readiness was not checked.' -ForegroundColor White
+    exit 0
+}
+
+# 5. The Balanced preset uses the FSR upscaler, not frame generation.
+foreach ($file in 'fsr\amd_fidelityfx_loader_dx12.dll', 'fsr\amd_fidelityfx_upscaler_dx12.dll') {
+    if (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf) { Pass $file }
+    else { Fail $file '.\scripts\get-runtimes.ps1 -Components FSR' }
+}
 
 # 6. the D3D12 runtime. The layer needs enhanced barriers (D3D12_OPTIONS12); the
 #    shipped Agility runtime provides them on Windows 10 1909+, the system runtime
@@ -51,13 +74,13 @@ $osBuild = [Environment]::OSVersion.Version.Build
 $agility = Join-Path $root 'D3D12\D3D12Core.dll'
 $system = Join-Path $env:SystemRoot 'System32\D3D12Core.dll'
 $agilityOff = ($env:LARP_AGILITY -eq '0')
-if ((Test-Path $agility) -and -not $agilityOff) {
-    $v = (Get-Item $agility).VersionInfo.FileVersion
+if ((Test-Path -LiteralPath $agility -PathType Leaf) -and -not $agilityOff) {
+    $v = (Get-Item -LiteralPath $agility).VersionInfo.FileVersion
     Pass ("D3D12 runtime: Agility " + $v + " (Windows build " + $osBuild + ")")
 } elseif ($osBuild -ge 26100) {
     $v = if (Test-Path $system) { (Get-Item $system).VersionInfo.FileVersion } else { '?' }
     Pass ("D3D12 runtime: Windows' own, " + $v + " (build " + $osBuild + ")")
-} elseif (Test-Path $agility) {
+} elseif (Test-Path -LiteralPath $agility -PathType Leaf) {
     Fail 'D3D12 runtime: LARP_AGILITY=0 on a Windows build without enhanced barriers' 'unset LARP_AGILITY so the shipped Agility runtime is used, or move to Windows 11 24H2+'
 } else {
     Fail ("D3D12 runtime: Windows build " + $osBuild + " has no enhanced barriers") 're-extract the ZIP so D3D12\ ships, or move to Windows 11 24H2+'
@@ -67,10 +90,10 @@ if ((Test-Path $agility) -and -not $agilityOff) {
 if (-not $GameExe) { $GameExe = $env:PASCALVODKA_GAME }
 if (-not $GameExe) {
     $remember = Join-Path $root 'game-path.txt'
-    if (Test-Path $remember) { $GameExe = (Get-Content $remember -Raw | ConvertFrom-Json).exe }
+    if (Test-Path -LiteralPath $remember -PathType Leaf) { $GameExe = (Get-Content -LiteralPath $remember -Raw | ConvertFrom-Json).exe }
 }
 if ($GameExe) {
-    if (Test-Path $GameExe) { Pass ("game: " + $GameExe) }
+    if (Test-Path -LiteralPath $GameExe -PathType Leaf) { Pass ("game: " + $GameExe) }
     else { Fail ("game not found: " + $GameExe) 'pass the full path to game_scarlett_master.exe' }
 } else {
     Info 'game path not given - pass it as the first argument to check it too'
@@ -84,5 +107,7 @@ if ($bad -eq 0) {
     Write-Host "  .\Install.cmd             (does everything, then starts it)"
 } else {
     Write-Host ("$bad thing(s) missing. Fix those above, then run this again.") -ForegroundColor Yellow
+    exit 1
 }
 Write-Host ""
+exit 0

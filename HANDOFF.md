@@ -1,5 +1,121 @@
 # GTX 1070 handoff · 2026-12-13
 
+## Latest checkpoint (2026-12-13, 20:34 UTC)
+
+**Work is paused at the maintainer's request.** All six Codex subagents have
+finished or been stopped; no further Codex work or recurring checks were started.
+Resume only on the maintainer's next instruction. This section supersedes older
+build pointers below; keep those sections as history.
+
+### Where to resume and boundaries
+
+- On the attached Windows workstation, use
+  `C:\Users\krambovic\Documents\ChatGPT\vodka-1070`, branch `main`.
+  Run `git status -sb`, `git log -10 --oneline`, `git remote -v`, and
+  `git worktree list` before editing. The checkpoint containing this section
+  follows `3a482c4`; use Git for the current HEAD. Nothing from this round was
+  pushed or published. The verified fork remote is
+  `https://github.com/krambovic/pascalvodka.git`; do not push or publish unless
+  the maintainer explicitly authorizes it. Do not modify upstream.
+- Read `AGENTS.md`, `COORDINATION.md`, this section, and `ISSUES.md`.
+  Read `D:\Pascal1070-build\parallel\status\codex.md` and `gemini.md`
+  for current ownership and ready SHAs; check those notes against Git.
+  Codex integrates on `main`; Gemini owns HLSL in the separate `gemini/shaders`
+  worktree. Do not edit that checkout or its status file. Coordinate shared
+  interfaces first; do not revert concurrent changes. Use English for project
+  files and commits; report to the maintainer in Russian.
+- Do not launch the title, launcher, installer, or launch scripts. Use offline
+  tests and isolated synthetic D3D12 checks only. Keep Balanced defaults and
+  frame generation off by default. Keep the existing installation, saves,
+  imported files, personal settings, old builds, and caches untouched.
+  On the 16 GiB workstation, source `D:\Pascal1070-build\parallel\env.ps1`
+  in every build shell, use `Invoke-VodkaExclusive { ... }` for heavy builds
+  and GPU tests, keep one Cargo job and separate target caches, and never
+  remove the lock or run multiple GPU benchmarks at once.
+
+### What changed in this checkpoint
+
+- **Lighting:** exact ambient source and fixture from Gemini `dcaa8f9` are
+  integrated together (range `bf31ceb..dcaa8f9`). Reflection caches point
+  depths, retains `InterlockedMax` and both group barriers, and adds
+  `knee=0.7` coverage. Do not integrate `b2f44d8` alone: it removes the
+  atomic write. The untuned shader path stays as the reference.
+- **View compatibility:** Resolve rejects the already selected incompatible
+  mip/plane before the full-resource dispatch; it does not guess another
+  texture. Reflection keeps its separate smaller-mip behavior. RT-miss
+  selection now recognizes explicit PSV0 ray-tracing structure bindings
+  even without `.views`, while retaining existing malformed-file validation.
+- **Stability:** when the GPU watchdog is disabled, a failed Windows event
+  wait is not treated as GPU completion. A partial PSO cache record no longer
+  consumes the next key; the append preserves existing bytes.
+- **CPU and memory:** the held-queue traversal uses inline storage for up to
+  eight entries and reuses overflow capacity per drain call. MeshEmu's CPU
+  lookup record shrank from 16 to 12 bytes; its GPU layout and fallbacks are
+  unchanged. These are structural optimizations, not measured FPS gains.
+- **Preflight:** `scripts/check-install.ps1 -PortableOnly` checks the stock
+  archive without optional FSR or imported game state. Default mode still
+  checks FSR readiness. The installer now stops if preflight fails, before
+  precompilation or launch. The installer itself was not run.
+
+### Verification and artifacts
+
+- This checkpoint's library run: **620 passed, 0 failed, 27 ignored**.
+  The separately run D3D12 fixtures for lighting, MeshEmu list reset, and
+  four-source MeshEmu across four batch densities all passed. Linked test
+  binary SHA-256:
+  `88affdba75f9a901c3503540b5add65887ac84c48db4131f150b6fa9758b3fab`.
+  The offline release check with `diagnostics` passed. The portable checker
+  passed eight synthetic cases in both PowerShell 7 and Windows PowerShell.
+  Installer failure propagation was checked with four isolated control-flow
+  cases, not by running the installer.
+- Typical repeat commands: `cargo test --offline --locked -p larp-gpu --lib -- --test-threads=1`
+  and `cargo check --release --offline --locked -p larp --features diagnostics`.
+  Run under the shared lock. For isolated GPU fixtures, link the test binary
+  with SDK 620 using the authorized local `D:\Pascal1070-build\agility.obj`
+  and matching `D3D12\D3D12Core.dll`, set `LARP_DEFER_LISTS=0`, and run each
+  named ignored test with `--ignored --exact --nocapture --test-threads=1`:
+  `ambient::tests::ambient_points_match_the_standard_shader`,
+  `draw::corner_batch_uses_fresh_records_after_list_reset`, and
+  `draw::corner_test::corner_indirect_consumes_four_sources`
+  (set `LARP_CARD_TIMES=1` and `LARP_TEST_MESH_SWEEP=1` for the density sweep).
+  The script fixture is `scripts/tests/test_check_install.ps1`.
+- **The existing portable build is older than this checkpoint.** Snapshot
+  `de53ea2`, build ID `de53ea2450c2-20261213191752`.
+  ZIP: `D:\Pascal1070-build\source-de53ea2\dist\vodka-win64.zip`.
+  SHA-256: `99528d1fcf83d966579aae74c384d0ffe5a5dbd9bc601dba536dc8f9819aa62c`.
+  The ZIP carries 168 shader files, not FSR. The separate local folder
+  `D:\Pascal1070-build\vodka-1070-de53ea2-ready` includes the previously
+  installed FSR files and passed file preflight. It has not been launched.
+  Do not overwrite either artifact. The build-path fix `3a482c4` prevents
+  shared Cargo cache reuse from pinning the previous source directory's
+  shader outputs; it was checked with a two-root fixture. A later portable
+  should use a fresh isolated clone, pinned local dependencies, offline
+  Cargo, and `-LowMemory -SkipInstaller`, with both Build IDs and the ZIP
+  digest independently checked. No new portable was made this round.
+
+### Next work, only after the maintainer resumes
+
+1. Correct `neutral_uav` in `ambient.rs`: its explicit Texture2D UAV
+   predicate still reads inactive union words `[4]/[5]`. The real mip/plane
+   are `[2]/[3]`. Resolve's new guard prevents a false acceptance, but
+   nonzero inactive words can still cause a conservative false rejection.
+   Coordinate with Gemini; add a focused test with nonzero inactive words,
+   base/nonbase mip, plane, and format. No patch for this was made.
+2. Keep GPU wait and lifetime correctness ahead of small wins. In the
+   current wait fallback, `WAIT_FAILED` is handled safely but logs only the
+   wait status. Capture the underlying Windows error immediately if improving
+   diagnostics. The separate readback-after-submit failure/lifetime path
+   still needs review. No actual driver problem was reproduced here.
+3. Recheck Gemini's branch and status before any later integration. At
+   handoff, `dcaa8f9` was the last reviewed shader SHA. Prototype GATHER and
+   SFU variants are not ready; reject quality changes without independent
+   GPU timing and output comparisons. Do not promote the test-only PSO
+   discovery cache without optimized data for both repeated and unique
+   streams. Historical synthetic timings do not establish frame-rate gains.
+4. User-level FPS, game compatibility, and long-session stability remain
+   unverified. Do not infer them from an individual pass or launch anything
+   without new instructions from the maintainer.
+
 ## Resume here
 
 Read [COORDINATION.md](COORDINATION.md) for ownership and the shared local status notes.

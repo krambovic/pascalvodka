@@ -489,14 +489,18 @@ fn release_held_flagged(all: bool, by: Releaser) {
 
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
 fn drain_held(all: bool) {
+    // Take a fresh snapshot on each pass, but keep small snapshots inline
+    // and reuse any overflow capacity while one queue unblocks another.
+    let mut queues = smallvec::SmallVec::<[usize; 8]>::new();
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        queues.clear();
+        queues.extend_from_slice(&lock(&WAITING));
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -1319,31 +1323,59 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 mod tests {
     use super::*;
 
+    fn make_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+            S_OK
+        );
+        out
+    }
+
+    fn make_queue() -> This {
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        q
+    }
+
+    fn release_com(obj: This) -> u32 {
+        // SAFETY: a live object of ours; slot 2 of its table is Release.
+        let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+        rel(obj)
+    }
+
+    #[test]
+    fn reverse_fence_chain_drains_inline_and_overflow_snapshots() {
+        let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        for count in [2u64, 10] {
+            let gate = make_fence(0);
+            let mut queues = Vec::new();
+            // Only the last queue in each snapshot can advance the fence.
+            for value in (1..=count).rev() {
+                let q = make_queue();
+                assert_eq!(wait(q, gate, value), S_OK);
+                assert_eq!(signal(q, gate, value + 1), S_OK);
+                queues.push(q);
+            }
+            assert_eq!(crate::fence::value(gate), 0);
+            assert_eq!(crate::fence::signal(gate, 1), S_OK);
+            assert_eq!(crate::fence::value(gate), count + 1);
+            for q in queues {
+                assert!(lock(&queue(q).held).is_empty());
+                assert!(!lock(&WAITING).contains(&(q as usize)));
+                assert_eq!(release_com(q), 0);
+            }
+            assert_eq!(release_com(gate), 0);
+        }
+    }
+
     /// A held wait and a held signal keep a reference of their own to their
     /// fence (#3033): the title may release its last one first. Draining
     /// drops it; so does releasing the queue that still holds them.
     #[test]
     fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
         let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let make_fence = |initial: u64| -> This {
-            let mut out: This = std::ptr::null();
-            assert_eq!(
-                crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
-                S_OK
-            );
-            out
-        };
-        let make_queue = || -> This {
-            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
-            let mut q: This = std::ptr::null();
-            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
-            q
-        };
-        let release_com = |obj: This| -> u32 {
-            // SAFETY: a live object of ours; slot 2 of its table is Release.
-            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
-            rel(obj)
-        };
         let refs = |obj: This| -> u32 {
             object::add_ref(obj);
             release_com(obj)

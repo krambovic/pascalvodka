@@ -746,6 +746,37 @@ fn ambient_resource(kind: ResourceType, view: &View) -> Option<usize> {
     (resource != 0).then_some(resource)
 }
 
+/// Resolve dispatches over the resource dimensions, unlike reflections which
+/// query the bound UAV mip. Inspect the same view that supplied the handle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResolveView {
+    Ordinary,
+    Neutral,
+    Incompatible,
+}
+
+fn ambient_resolve_view(role: crate::ambient::Role, view: &View) -> ResolveView {
+    use ResolveView::*;
+    if role != crate::ambient::Role::Resolve {
+        return Ordinary;
+    }
+    // The D3D12 Texture2D union starts at word 2 for UAVs and 4 for SRVs.
+    match view {
+        View::Unordered(_, _, words) => {
+            if let Some(d) = words
+                && (d[1] != D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 || d[2] != 0 || d[3] != 0)
+            {
+                return Incompatible;
+            }
+            if crate::ambient::neutral_uav(words.as_ref()) { Neutral } else { Ordinary }
+        }
+        View::Shader(_, Some(d))
+            if d[1] != D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 || d[4] != 0 || d[6] != 0 => Incompatible,
+        View::Shader(..) => Ordinary,
+        _ => Incompatible,
+    }
+}
+
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 /// Inline MRU span entries in a [`Memo`], matching any `[address, end)` inside
@@ -5549,7 +5580,7 @@ impl State {
             let res = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { res.GetDesc() };
-            Some((desc, host.gpu_handle(index)))
+            Some((desc, host.gpu_handle(index), ambient_resolve_view(role, &view)))
         };
         // A fixed slot still needs its declaration checked before access.
         let entry = |kind, at| ambient_slots(&t.used, kind).find(|&slot| slot == at).and_then(|at| resolve_slot(kind, at));
@@ -5579,7 +5610,7 @@ impl State {
         let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
             ambient_slots(&t.used, kind)
                 .filter_map(|at| resolve_slot(kind, at))
-                .find(|(d, _)| fits(d))
+                .find(|(d, ..)| fits(d))
         };
         // Variants of the miss program bind the rays' image elsewhere than
         // the usual place: the first 2D R11G11B10 image they write (Hydra).
@@ -5607,27 +5638,29 @@ impl State {
                 && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
         };
         // The optional neutral probe pass (`LARP_PROBE_NEUTRAL`).
-        if role == Role::Resolve
-            && crate::ambient::neutral_level().is_some()
-            && let Some((desc, handle)) = image.as_ref()
-            && at_slot(at.0, at.1).is_some_and(|(v, ..)| match crate::descriptor::host::placed_texture(&v).unwrap_or(v) {
-                View::Unordered(_, _, words) => crate::ambient::neutral_uav(words.as_ref()),
-                _ => false,
-            })
+        if let Some((desc, handle, ResolveView::Neutral)) = image.as_ref()
             && crate::ambient::neutral_after(list, role, desc, *handle)
         {
             return true;
         }
+        // Reject after selection: an incompatible view must not redirect
+        // the pass to some other texture of the same size.
+        if matches!(image, Some((_, _, ResolveView::Incompatible))) {
+            return false;
+        }
         // No depth can match a missing image. Keep the one-time table diagnostics below.
-        let depth = image.and_then(|(of, handle)| match role {
+        let depth = image.and_then(|(of, ..)| match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH).or_else(|| {
                 scan(ResourceType::Srv, &|d| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
             }),
             Role::Miss => entry(ResourceType::Srv, MISS_DEPTH)
-                .filter(|(d, _)| picture_depth(d, &of))
+                .filter(|(d, ..)| picture_depth(d, &of))
                 .or_else(|| scan(ResourceType::Srv, &|d| picture_depth(d, &of))),
-            _ => Some((of, handle)),
+            _ => image,
         });
+        if matches!(depth, Some((_, _, ResolveView::Incompatible))) {
+            return false;
+        }
         // The rays' image alone, for a miss program whose tables hold no
         // depth of the picture (`crate::ambient::without_depth`, only with
         // LARP_AMBIENT_SPECULAR_BOUND=1).
@@ -5644,7 +5677,7 @@ impl State {
                 })
         };
         if role == Role::Miss && (image.is_none() || depth.is_none()) {
-            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
+            let bound = image.is_some_and(|(of, image, _)| without_depth(&of, image));
             crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
             if !bound {
                 // Once per program (16 at most): what its tables hold.
@@ -5659,7 +5692,7 @@ impl State {
                         .map(|u| {
                             let at = (u.slot, u.table_offset_dwords);
                             match resolve_slot(u.kind, at) {
-                                Some((d, _)) => format!("{:?}{:?} {}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.Format.0, d.Dimension.0),
+                                Some((d, ..)) => format!("{:?}{:?} {}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.Format.0, d.Dimension.0),
                                 None => format!("{:?}{:?} -", u.kind, at),
                             }
                         })
@@ -5669,7 +5702,7 @@ impl State {
             }
             return bound;
         }
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let (Some((of, image, _)), Some((seen, depth, _))) = (image, depth) else {
             // Once per role: what the program's tables hold, to find its image.
             static SEEN: std::sync::Mutex<Vec<Role>> = std::sync::Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -5682,7 +5715,7 @@ impl State {
                     .map(|u| {
                         let at = (u.slot, u.table_offset_dwords);
                         match resolve_slot(u.kind, at) {
-                            Some((d, _)) => {
+                            Some((d, ..)) => {
                                 format!("{:?}{:?} {}x{}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Dimension.0)
                             }
                             None => format!("{:?}{:?} -", u.kind, at),
@@ -9746,6 +9779,42 @@ mod tests {
         assert_eq!(ambient_resource(Srv, &View::Shader(17, Some(words))), None);
         words[6] = 0;
         assert_eq!(ambient_resource(Srv, &View::Shader(17, Some(words))), Some(17));
+    }
+
+    #[test]
+    fn ambient_resolve_requires_base_uav_but_reflections_keep_their_mip() {
+        use crate::ambient::Role::{Miss, Resolve};
+        use ResolveView::*;
+        assert_eq!(std::mem::offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), 8);
+        let uav = |mip, plane| {
+            let mut d = [0; 10];
+            d[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32;
+            d[1] = D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32;
+            d[2..4].copy_from_slice(&[mip, plane]);
+            View::Unordered(1, 0, Some(d))
+        };
+        assert_eq!(ambient_resolve_view(Resolve, &View::Unordered(1, 0, None)), Neutral);
+        assert_eq!(ambient_resolve_view(Resolve, &uav(0, 0)), Neutral);
+        assert_eq!(ambient_resolve_view(Resolve, &uav(1, 0)), Incompatible);
+        assert_eq!(ambient_resolve_view(Resolve, &uav(0, 1)), Incompatible);
+        assert_eq!(ambient_resolve_view(Miss, &uav(1, 0)), Ordinary);
+    }
+
+    #[test]
+    fn ambient_resolve_checks_the_depth_view_mip_and_plane() {
+        use crate::ambient::Role::Resolve;
+        use ResolveView::*;
+        assert_eq!(std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 16);
+        let depth = |mip, plane| {
+            let mut d = [0; 10];
+            d[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+            d[4..7].copy_from_slice(&[mip, 1, plane]);
+            ambient_resolve_view(Resolve, &View::Shader(2, Some(d)))
+        };
+        assert_eq!(ambient_resolve_view(Resolve, &View::Shader(2, None)), Ordinary);
+        assert_eq!(depth(0, 0), Ordinary);
+        assert_eq!(depth(1, 0), Incompatible);
+        assert_eq!(depth(0, 1), Incompatible);
     }
 
     #[test]

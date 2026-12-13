@@ -331,7 +331,17 @@ pub(crate) struct Batch {
 // with one-based indices so zero means empty even when slot 255 is used.
 struct Jobs {
     heads: [u16; 64],
-    entries: Vec<((u32, u32, u32), u16)>,
+    entries: Vec<Job>,
+}
+
+// CPU lookup only. The source slot and chain link share four bytes;
+// the input offset and vertex count retain their full range.
+#[derive(Clone, Copy)]
+struct Job {
+    word: u32,
+    vertices: u32,
+    source: u16,
+    next: u16,
 }
 
 impl Jobs {
@@ -343,21 +353,22 @@ impl Jobs {
     fn slot(&mut self, key: (u32, u32, u32)) -> Option<(usize, bool)> {
         let (source, word, vertices) = key;
         let hash = (word ^ vertices.rotate_left(13) ^ source).wrapping_mul(0x9e3779b9);
+        let source = u16::try_from(source).ok()?;
         let head = &mut self.heads[(hash >> 26) as usize];
         let mut link = *head;
         while link != 0 {
             let index = usize::from(link - 1);
-            let (existing, next) = self.entries[index];
-            if existing == key {
+            let job = self.entries[index];
+            if job.word == word && job.vertices == vertices && job.source == source {
                 return Some((index, false));
             }
-            link = next;
+            link = job.next;
         }
         let index = self.entries.len();
         if index == JOBS as usize {
             return None;
         }
-        self.entries.push((key, *head));
+        self.entries.push(Job { word, vertices, source, next: *head });
         *head = (index + 1) as u16;
         Some((index, true))
     }
@@ -499,6 +510,23 @@ mod tests {
         for h in PASCAL_HANGS {
             assert_eq!(h.len(), 16);
             assert!(h.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn compact_jobs_preserve_source_and_full_width_fields() {
+        assert_eq!(size_of::<super::Job>(), 12);
+        let mut jobs = super::Jobs::new();
+        let keys = [
+            (0, u32::MAX - 3, u32::MAX),
+            (3, u32::MAX - 3, u32::MAX),
+            (3, 0xfffc, u32::MAX),
+            (3, u32::MAX - 3, 0xffff),
+        ];
+        for fresh in [true, false] {
+            for (i, key) in keys.into_iter().enumerate() {
+                assert_eq!(jobs.slot(key), Some((i, fresh)));
+            }
         }
     }
 

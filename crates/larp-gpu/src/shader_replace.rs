@@ -846,6 +846,22 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
     false
 }
 
+enum Form<'a> {
+    Full,
+    Miss(&'a MissForm),
+    Translation,
+}
+
+fn replacement_form(file: &File, missed: bool) -> Form<'_> {
+    // A replacement may bind a structure already declared by the translation.
+    // Its PSV0 record still requires a miss form even without a .views file.
+    if missed && (file.heap || !file.views.is_empty() || file.bindings.iter().any(|b| b.structure)) {
+        file.miss.as_ref().map_or(Form::Translation, Form::Miss)
+    } else {
+        Form::Full
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -862,14 +878,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // matters for a program that does not translate (the light shadow passes'
     // CS_TraceShadowRays_*): without it nothing runs and what it writes stays
     // unwritten.
-    let mut miss = None;
-    if larp_shader::emit::sites::missed() && (!file.views.is_empty() || file.heap) {
-        let Some(m) = &file.miss else {
+    let miss = match replacement_form(file, larp_shader::emit::sites::missed()) {
+        Form::Full => None,
+        Form::Miss(m) => Some(m),
+        Form::Translation => {
             tracing::info!(hash, stage, "shader replacement passed over: it traces structures, LARP_RT_MISS=1 (the translation's queries miss)");
             return None;
-        };
-        miss = Some(m);
-    }
+        }
+    };
     let (path, bytes, digest_set, bindings, views, heap): (&'static Path, &Vec<u8>, bool, &Vec<Binding>, &[View], bool) =
         match miss {
             Some(m) => (m.path.as_path(), &m.bytes, m.digest_set, &m.bindings, &[], false),
@@ -1116,6 +1132,44 @@ pub(crate) fn report() {
 mod tests {
     use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
     use std::sync::OnceLock;
+
+    #[test]
+    fn miss_selection_checks_psv_structures_even_without_view_declarations() {
+        use super::{Binding, Form, MissForm, View, replacement_form};
+
+        let mut file = File {
+            path: "full.dxil".into(),
+            bytes: vec![],
+            digest_set: false,
+            bindings: vec![Binding { kind: 4, space: 1, lower: 0, upper: 0, structure: false }],
+            views: vec![],
+            heap: false,
+            interface: None,
+            miss: Some(MissForm {
+                path: "fallback.miss.dxil".into(),
+                bytes: vec![],
+                digest_set: false,
+                bindings: vec![],
+            }),
+        };
+        // A raw SRV alone does not require the miss form.
+        assert!(matches!(replacement_form(&file, true), Form::Full));
+        let slot = u32::from(super::SLOT_RTAS);
+        file.bindings.push(Binding { kind: 4, space: 1, lower: slot, upper: slot, structure: true });
+        assert!(matches!(replacement_form(&file, true), Form::Miss(m) if std::ptr::eq(m, file.miss.as_ref().unwrap())));
+        assert!(matches!(replacement_form(&file, false), Form::Full));
+        file.miss = None;
+        assert!(matches!(replacement_form(&file, true), Form::Translation));
+        assert!(matches!(replacement_form(&file, false), Form::Full));
+
+        file.bindings.pop();
+        file.heap = true;
+        assert!(matches!(replacement_form(&file, true), Form::Translation));
+        file.heap = false;
+        file.views.push(View { k: 0, slot: 1, dword: 0, positions: false });
+        assert!(matches!(replacement_form(&file, true), Form::Translation));
+        assert!(matches!(replacement_form(&file, false), Form::Full));
+    }
 
     #[test]
     fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
