@@ -97,6 +97,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_AMBIENT_1070",
     "LARP_MVFG_PREWARM",
     "LARP_MVFG_FAST",
     "LARP_TRACY_FINE",

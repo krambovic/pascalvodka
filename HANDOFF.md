@@ -2,15 +2,26 @@
 
 ## Resume here
 
-Continue from `fix/1070-package-notes` on the maintainer's fork. The latest local build
+Continue from `fix/1070-ambient-gather` on the maintainer's fork. The latest local build
 uses [`4f0e92b`](https://github.com/krambovic/pascalvodka/tree/4f0e92b5f3f2cd45152a6dc65dedfac28a653086)
-on `fix/1070-diagnostics`. Only tests (`1374cfc`) and documentation followed it.
+on `fix/1070-diagnostics`. The 1070 lighting changes are currently source-only.
 Check the checkout before editing. The isolated packaging clone points to the local workspace.
 Use the verified fork remote for pushes.
 
 The build is an experimental 0.8.2 candidate. Preview 1 (`9711703`) remains the rollback.
 No in-game run was requested or performed. Do not start the title. No overall FPS, visual quality
 or long-session stability gain has been established.
+
+## GTX 1070 ambient gather
+
+The runtime compiles the indirect lighting HLSL in `crates/larp-gpu/src/ambient.rs`.
+The desktop GTX 1070 on native Windows uses 32 by 6 threads and 576 cells per tile.
+Each of 75 groups covers 192 points and reads the 2,304 cells in four tiles in the
+original order. Other devices use the previous dispatch. Set `LARP_AMBIENT_1070=0`
+before process startup to compare the standard kernels. This switch does not invalidate
+the title pipeline manifest. A failed tuned PSO creation falls back to the standard shader.
+Run `ambient_points_match_the_standard_shader` separately on D3D12. ISSUES.md records
+the benchmark. No full-frame measurement is available.
 
 ## Local candidate and rollback
 

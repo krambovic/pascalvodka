@@ -745,17 +745,13 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
-// 8 x 8 points a group (PY = 90: the last row of groups is partly past the
-// points, those threads only help load). The cells come through the group's
-// memory TILE at a time and each point sums them in the same order as one
-// thread reading the buffer would: 16-thread groups that each read all 2304
-// cells from the buffer took ~1.4 ms a call on a GTX 1080 (3 a frame).
-// CELLS (2304) is 9 tiles.
-#define TILE 256
+// The GTX 1070 group covers 32 x 6 points exactly and loads three cells
+// per thread in each of four tiles. Keep the accumulation order unchanged.
+#define THREADS (GROUP_X * GROUP_Y)
 groupshared float4 tile_at[TILE];
 groupshared float3 tile_light[TILE];
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(GROUP_X, GROUP_Y, 1)]
 void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     bool inside = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
@@ -767,7 +763,10 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     [loop]
     for (uint base = 0; base < CELLS; base += TILE) {
         GroupMemoryBarrierWithGroupSync();
-        for (uint k = li; k < TILE; k += 64) {
+        #if THREADS == 192
+        [unroll]
+        #endif
+        for (uint k = li; k < TILE; k += THREADS) {
             tile_at[k] = cells[CELLS + 1 + base + k];
             tile_light[k] = cells[base + k].rgb;
         }
@@ -1046,7 +1045,31 @@ const LEAST: usize = 13;
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const POINTS: [u32; 2] = [160, 90];
+const POINT_BYTES: u64 = POINTS[0] as u64 * POINTS[1] as u64 * 48;
+
+#[derive(Clone, Copy)]
+struct Gather {
+    group: [u32; 2],
+    tile: u32,
+}
+
+impl Gather {
+    const STANDARD: Self = Self { group: [8, 8], tile: 256 };
+    const GTX_1070: Self = Self { group: [32, 6], tile: 576 };
+
+    fn defines(self) -> String {
+        let [x, y] = self.group;
+        format!("GATHER\n#define GROUP_X {x}\n#define GROUP_Y {y}\n#define TILE {}", self.tile)
+    }
+
+    fn dispatch(self) -> [u32; 2] {
+        std::array::from_fn(|i| POINTS[i].div_ceil(self.group[i]))
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -1054,6 +1077,7 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    gather_groups: [u32; 2],
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -1067,7 +1091,7 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
@@ -1087,7 +1111,21 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
+    let mut layout = Gather::STANDARD;
+    let gather = if tuned {
+        match pipeline(&Gather::GTX_1070.defines(), s!("gather")) {
+            Ok(pso) => {
+                layout = Gather::GTX_1070;
+                pso
+            }
+            Err(error) => {
+                tracing::warn!(%error, "GTX 1070 gather unavailable, using standard groups");
+                pipeline(&layout.defines(), s!("gather"))?
+            }
+        }
+    } else {
+        pipeline(&layout.defines(), s!("gather"))?
+    };
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -1101,6 +1139,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        gather_groups: layout.dispatch(),
         raise,
         air,
         reflect,
@@ -1114,7 +1153,10 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 fn build() -> Option<Pass> {
     let host = host()?;
-    make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::Bind, bytes))
+    let tuned = host.adapter_ids() == Some((0x10de, 0x1b81))
+        && !crate::host::on_wine()
+        && !std::env::var_os("LARP_AMBIENT_1070").is_some_and(|v| v == "0");
+    make(&host.device, tuned, |bytes| host.uav_buffer(crate::hostmem::Pool::Bind, bytes))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
         .ok()
 }
@@ -1619,6 +1661,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let [gx, gy] = pass.gather_groups;
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
@@ -1629,7 +1672,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, gx, gy, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                     gathered_for(views, false);
                 }
@@ -1643,7 +1686,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // and gather made the same points (~1 ms on a GTX 1080).
                 if !gathered_for(views, true) {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, gx, gy, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);

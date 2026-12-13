@@ -3,6 +3,33 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 ambient lighting
+
+**Candidate** on `fix/1070-ambient-gather` against `9f14cff`. This is the runtime HLSL for
+indirect lighting. The 160 by 90 point grid, light weights and all 2,304 inputs per point
+are unchanged. Both layouts produced identical bits for all 172,800 float components per
+scene. Unrolling the accumulation loop changed results, so only the tile loads are unrolled.
+
+The timings below are GPU microseconds per gather including its UAV barrier, measured
+on the GTX 1070 host below with synthetic depth and light buffers. Each result is the
+median of five process medians, 51 samples after five warmups per layout and scene.
+The D3D12 harness alternated order using D3DCompile cs_5_1 and graphics queue timestamps.
+Preparation, readback, presentation and frame generation are outside the measured interval.
+
+| Depth size | Original | 32 by 6 threads |
+|---|---:|---:|
+| 960x544 | 396.288 | 320.512 |
+| 1112x624 | 395.264 | 321.536 |
+| 1280x720 | 398.336 | 322.560 |
+| 1111x621 | 395.264 | 321.536 |
+| 736x416 (sky) | 395.264 | 319.488 |
+| 848x480 | 394.240 | 320.512 |
+
+Timing harness SHA-256 `6566fc948313cbddf405cab190d9aa02bbea3ce71c858eccdc6b222673899580`.
+The separate ignored Rust test `ambient_points_match_the_standard_shader` also passed on
+all six inputs, test executable SHA-256 `c3676ad94b7899f058debeed713e9513cf78adbd36209fa38f14f6ad2e4b866d`.
+The title was never launched. Scene coverage, full-frame performance and driver variance remain open.
+
 ## GTX 1070 input pool under queue delay
 
 **Candidate** on `fix/1070-input-pool-test`, based on `4f0e92b`. This addition is test-only.

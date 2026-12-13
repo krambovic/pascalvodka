@@ -7401,6 +7401,14 @@ impl Drop for CutExecuted {
 }
 
 impl Host {
+    /// Adapter behind the selected device, independent of DXGI enumeration order.
+    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a descriptor query on a live adapter.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        Some((desc.VendorId, desc.DeviceId))
+    }
+
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
     /// Windows, from the adapter's user-mode driver version
     /// (`IDXGIAdapter::CheckInterfaceSupport`). `None` elsewhere.
