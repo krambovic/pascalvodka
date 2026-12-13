@@ -3228,16 +3228,15 @@ impl State {
 
     /// Where the draw record of the mesh record at `offset` of the host
     /// copy `args`, drawn as `vertices` vertices a group, is once converted
-    /// (`crate::meshemu::Batch`): the buffer, the offset, and whether the
-    /// pass of a new batch was recorded for it (it bound its own compute
-    /// pipeline). `None` if it cannot be converted.
+    /// (`crate::meshemu::Batch`): the offset in the open batch's scratch
+    /// buffer. `None` if it cannot be converted.
     fn corner_place(
         &mut self,
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         offset: u64,
         vertices: u32,
-    ) -> Option<(ID3D12Resource, u64, bool)> {
+    ) -> Option<u64> {
         // Another host list (a part after a cut, or this one after its
         // reset): the batch's table and places are the other one's.
         const CORNER_USE: usize = usize::MAX - 0x79;
@@ -3247,16 +3246,15 @@ impl State {
         if let Some(b) = &mut self.corner
             && let Some(at) = b.place(args.id(), offset, vertices)
         {
-            return Some((b.scratch.clone(), at, false));
+            return Some(at);
         }
         self.corner = None;
         let mut b = crate::meshemu::Batch::open(list, args)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = b.place(args.id(), offset, vertices);
-        let scratch = b.scratch.clone();
         self.corner = Some(b);
-        Some((scratch, at?, true))
+        at
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -8596,11 +8594,12 @@ impl State {
         if kind == MESH && max == 1 && count.is_none() {
             let vertices = crate::meshemu::corner(&p.pso);
             if vertices != 0
-                && let Some(draw) = host_signature_cloned(DRAW, crate::meshemu::SLOT)
+                && let Some(draw) = corner_signature()
             {
                 args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-                if let Some((scratch, at, _opened)) = self.corner_place(list, &args, offset, vertices) {
-                    if !self.prepare_for(list, false, true) {
+                if let Some(at) = self.corner_place(list, &args, offset, vertices) {
+                    // The indirect path has already validated this mesh pipeline.
+                    if !self.prepare_with(list, p, false) {
                         why("prepare failed");
                         return false;
                     }
@@ -8608,7 +8607,8 @@ impl State {
                     list.note_program(|| self.program_text("indirect corner"));
                     // SAFETY: an open list with everything set; the scratch
                     // buffer is the list's, the signature cached.
-                    unsafe { list.list.ExecuteIndirect(&draw, 1, &scratch, at, None, 0) };
+                    let batch = self.corner.as_ref().expect("corner_place opened the batch");
+                    unsafe { list.list.ExecuteIndirect(draw, 1, &batch.scratch, at, None, 0) };
                     crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
                     inc_drawn();
                     return true;
@@ -8933,6 +8933,18 @@ fn split_report(frames: f64) {
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
+}
+
+/// Every corner draw has the same layout. Borrow the shared signature
+/// without a thread-local lookup or a COM reference per record. A failed
+/// creation leaves the slot empty so the next batch can retry.
+fn corner_signature() -> Option<&'static ID3D12CommandSignature> {
+    static SIGNATURE: std::sync::OnceLock<ID3D12CommandSignature> = std::sync::OnceLock::new();
+    if let Some(signature) = SIGNATURE.get() {
+        return Some(signature);
+    }
+    let signature = host_signature_made(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32, crate::meshemu::SLOT)?;
+    Some(SIGNATURE.get_or_init(|| signature))
 }
 
 type HostSignatures = Vec<((u32, u32), ID3D12CommandSignature)>;
