@@ -3,6 +3,42 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 queue and buffer heap checks
+
+**Candidate** `403db70` against `04fd4c2` on Core i5-9400F, GTX 1070
+8 GiB, driver 582.78, Windows 11 Pro build 26300. In the linked test
+binary, `host::wait_test_support::delayed_queues_wait_for_their_own_event_or_poll_target`
+held the graphics and compute queues behind independent gates. Both
+threads waited for six successive fence values each using reusable
+events or the no-event polling fallback. This and the 21-texture paging
+test passed with `LARP_CARD_WAIT` set to off, report and watchdog.
+The removal and timeout outcomes use a simulated clock and fence.
+See [HANDOFF.md](HANDOFF.md) for the linked binary hash and build setup.
+
+The optimized local CPU harness used the range merge, rebuild and
+publication functions from the two revisions with synthetic submissions,
+eight owners, aliases and readbacks. It measured adding and retiring an
+update against a fixed backlog. The mixed case changes four ranges every
+fourth iteration. The all-writer case changes four each iteration. A
+separate test searched fragmented buffer heaps at eight request sizes
+from 64 KiB to 32 MiB. The old and new results matched. Times below are
+microseconds per operation, medians of three runs of 25 alternating paired
+samples after two warmups, rustc 1.98.1 with -O.
+
+| Entries | Mixed index update, before / after | All writers, before / after | Heap search, before / after |
+|---:|---:|---:|---:|
+| 1 | 0.165 / 0.056 | 0.208 / 0.205 | 0.020 / 0.011 |
+| 8 | 1.276 / 0.324 | 1.514 / 1.290 | 0.127 / 0.048 |
+| 64 | 13.442 / 3.149 | 17.390 / 12.825 | 0.956 / 0.309 |
+| 256 | 76.016 / 16.781 | 97.112 / 66.512 | 3.786 / 1.181 |
+
+A first prototype shifted existing ranges before deciding to sort large
+batches. That regressed the 36-range case and was discarded. Final bulk
+updates keep the full sort. At 8 entries with 36 ranges every iteration,
+the medians were 2.653 and 2.654 us. The benchmark excludes actual lock
+contention, driver costs, rendering and frame rate. No reduction in VRAM
+usage is claimed. AI assistance: Codex · GPT-6 · code and offline checks.
+
 ## GTX 1070 texture readback
 
 **Candidate** `0cd43e2` against `48a7f22`, with completion checks through

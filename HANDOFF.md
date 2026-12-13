@@ -2,6 +2,47 @@
 
 ## Latest checkpoint (2026-12-14, local main)
 
+Resumed from `04fd4c2` through `403db70` on local main. Follow **Where
+to resume and boundaries** below. Use the exclusive helper and offline
+tests. No title, launcher, installer, packaging, push or publication.
+Gemini remains at `dcaa8f9`. HLSL, bindings, Balanced settings, frame
+generation defaults and the old portable are unchanged.
+
+- `43d6bda` keeps the flight count accurate during concurrent landing and
+  skips range index publication for submissions without tracked ranges.
+  The lander swaps empty batch storage back into the queue.
+- `7aafa13` skips unsuitable free trees while preserving the original heap
+  and first-fit offset. Tests compare 256 fragmented layouts with exhaustive
+  search, including the two-piece upload reserve. Aligned buffer size
+  overflow declines placement.
+- `cc782cb` uses private auto-reset events for CPU texture residency waits.
+  If a relay or paging event cannot be registered, the fallback polls
+  outside the queue lock with a single deadline in watchdog mode. Off,
+  report and an explicitly disabled bound keep their existing timeout policy.
+- `403db70` uses bounded owner-range insertion for up to four changes
+  in an index of at least 16 entries. Full-sort parity passed across 2,100
+  updates. See [measurements and limitations](ISSUES.md#gtx-1070-queue-and-buffer-heap-checks).
+
+Offline linked larp-gpu library run **632 passed, 0 failed, 30 ignored**.
+Of those ignored, 16 D3D12 checks passed independently on GTX 1070,
+covering the previous 15 plus simultaneous delayed graphics and compute
+queues. Repeated the delayed queue and texture residency checks in all
+three wait modes. Timeout and removal were simulated. No actual driver
+fault or forced Windows event-registration failure was induced.
+The linked test executable SHA-256 is
+`3B71B60F4DBC779966FBA903F637990805368786504AD6FE01C71E9CF6CAF9D8`.
+The known LNK4098 warning remains. Release check with diagnostics and
+git diff --check passed. No in-title stability or FPS data.
+
+Next, measure actual line lock hold times and contention with concurrent
+recorders, then check whether bulk all-writer batches merit a different
+merge. Keep the existing sort fallback until measurements support it.
+Recheck Gemini status before any shader integration.
+
+AI assistance: Codex · GPT-6 · implementation, offline checks and measurements
+
+## Previous checkpoint (2026-12-14, local main)
+
 Resumed from `8515120` through `1731032`. Preserve the workstation and
 ownership rules in **Where to resume and boundaries** below. Use local
 `main` and the exclusive build helper. No push, packaging, launch, installer
