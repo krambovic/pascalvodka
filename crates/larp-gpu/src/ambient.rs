@@ -875,6 +875,7 @@ RWTexture2D<float3> reflected : register(u0);
 // title's sky kept, made no brighter than that.
 #ifdef REFLECT_1070
 groupshared float4 reflect_r[25], reflect_g[25], reflect_b[25];
+groupshared float reflect_z[25];
 groupshared uint has_surface;
 #endif
 [RootSignature(RS)]
@@ -889,13 +890,14 @@ void reflect_light(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint
 #endif
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
-    float3 c = seen(p, size);
 #ifdef REFLECT_1070
     // Sky keeps the original texels. Vote before prefetching so an entire
     // sky group avoids the point reads. Only a group-wide exit is safe here.
-    bool surface = at.x < w && at.y < h && !(c.z >= 999.0);
+    bool in_bounds = at.x < w && at.y < h;
+    float3 c = in_bounds ? seen(p, size) : float3(0, 0, 1000.0);
+    bool surface = in_bounds && !(c.z >= 999.0);
     GroupMemoryBarrierWithGroupSync();
-    if (surface) InterlockedMax(has_surface, 1);
+    if (surface) has_surface = 1;
     GroupMemoryBarrierWithGroupSync();
     if (has_surface == 0) return;
 
@@ -909,10 +911,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint
         reflect_r[li] = points[a];
         reflect_g[li] = points[a + 1];
         reflect_b[li] = points[a + 2];
+        reflect_z[li] = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
     }
     GroupMemoryBarrierWithGroupSync();
     if (!surface) return;
 #else
+    float3 c = seen(p, size);
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
 #endif
@@ -931,21 +935,24 @@ void reflect_light(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        float wgt;
 #ifdef REFLECT_1070
         // A smaller UAV mip can have a wider footprint than the resource
         // dimensions suggest. Keep direct reads for any tap outside the tile.
         uint2 offset = uint2(g0 + int2(k & 1, k >> 1) - origin);
         if (all(offset < 5)) {
             uint slot = offset.y * 5 + offset.x;
+            float z = reflect_z[slot];
+            wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
             sr += wgt * reflect_r[slot];
             sg += wgt * reflect_g[slot];
             sb += wgt * reflect_b[slot];
         } else
 #endif
         {
+            float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+            wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
             uint at0 = (q.y * PX + q.x) * 3;
             sr += wgt * points[at0];
             sg += wgt * points[at0 + 1];
@@ -958,7 +965,11 @@ void reflect_light(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * lit_share();
+    float3 cell_mean = cells[CELLS].rgb;
+    float cm = dot(max(cell_mean, 0.0), LUMA);
+    cm = isnan(cm) || isinf(cm) ? 0.0 : cm;
+    float lit_s = knee > 0.0 ? knee / (knee + cm) : 1.0;
+    found = lerp(found, cell_mean, 0.2) * level * lit_s;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
     float3 was = reflected[at.xy];
