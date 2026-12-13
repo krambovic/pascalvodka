@@ -98,7 +98,30 @@ pub fn set_host_no_rt(on: bool) {
 /// card without ray tracing, at the shader cores' cost. One of [`crate::SWITCHES`].
 fn soft_rt() -> bool {
     static SOFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SOFT.get_or_init(|| std::env::var_os("LARP_SOFT_RT").is_some_and(|v| v != "0"))
+    *SOFT.get_or_init(|| soft_rt_enabled(std::env::var_os("LARP_SOFT_RT").as_deref()))
+}
+
+// Like MarceloPNogueira's nogueiraaaabb/aura d7dbb469306f0443bc7a77bc44d4323b72d12725
+// (GPL-3.0-or-later), trim the value before interpreting the off words. Include
+// "no" like larp-core's switches; keep legacy unknown values on.
+fn soft_rt_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| {
+        let word = value.to_string_lossy();
+        let word = word.trim();
+        !["", "0", "off", "false", "no"].iter().any(|off| word.eq_ignore_ascii_case(off))
+    })
+}
+
+#[test]
+fn soft_rt_respects_explicit_off_words() {
+    use std::ffi::OsStr;
+    assert!(!soft_rt_enabled(None));
+    for value in ["", "  ", "0", " 0 ", "off", "  OFF", "FaLsE ", "no"] {
+        assert!(!soft_rt_enabled(Some(OsStr::new(value))), "{value:?}");
+    }
+    for value in ["1", "on", " True ", "YES", "legacy-value"] {
+        assert!(soft_rt_enabled(Some(OsStr::new(value))), "{value:?}");
+    }
 }
 
 /// D3D12 ray flags.
