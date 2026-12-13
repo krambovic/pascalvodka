@@ -59,6 +59,17 @@ const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
+    // Runtime locations only (larpcity/larp #3899 via AURA). The actual
+    // blob directory is already hashed in Parts::dir, whether a launcher
+    // names its root explicitly or the core finds it by default. Keep
+    // LARP_GAME_DIR, LARP_SHADER_REPLACE and unknown names in the key.
+    "LARP_CACHE_DIR",
+    "LARP_CAPTURE",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
@@ -258,10 +269,11 @@ pub(crate) fn load() {
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
     let path = dir.join(FILE);
+    const STALE: &str = "invalid or incompatible";
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), STALE),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -282,6 +294,8 @@ pub(crate) fn load() {
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
+    } else if found == STALE {
+        tracing::info!(?mode, ms, "pipeline warm manifest: invalid header or changed identity, not reused");
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -751,10 +765,34 @@ mod tests {
         }
         for key in [
             "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
+            "LARP_GAME_DIR", "LARP_CAPTURE_WORLD", "LARP_DLSS_PATH_2",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
+    }
+
+    #[test]
+    fn runtime_paths_can_move_but_the_blob_directory_still_scopes_the_manifest() {
+        let mut run = parts();
+        let bytes = encode(&run.identity(), vec![(name(1), name(2))]);
+        // Same cache as the implicit F:/cache in parts(), now explicit.
+        // Moving runtime libraries or captures does not change a title PSO.
+        let paths = [
+            ("LARP_CACHE_DIR", "F:/cache"),
+            ("LARP_CAPTURE", "D:/run/captures"),
+            ("LARP_DLSS_PATH", "D:/runtime/dlss"),
+            ("LARP_FSR_PATH", "D:/runtime/fsr"),
+            ("LARP_XESS_PATH", "D:/runtime/xess"),
+            ("LARP_STREAMLINE_DIR", "D:/runtime/streamline"),
+            ("larp_sdl_path", "D:/runtime/sdl"),
+        ];
+        run.env.extend(blob_env(paths.into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v)))));
+        let entries = decode(&bytes, &run.identity()).expect("runtime paths invalidated the warm manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+
+        run.dir = b"G:/cache/pipelines/blobs".to_vec();
+        assert!(decode(&bytes, &run.identity()).is_none());
     }
 
     #[test]
