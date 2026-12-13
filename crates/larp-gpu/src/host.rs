@@ -4937,6 +4937,10 @@ struct Flight {
 }
 
 impl Flight {
+    fn has_ranges(&self) -> bool {
+        !self.back.is_empty() || !self.backs.is_empty() || !self.closed.is_empty()
+    }
+
     /// What this flight touches, materialized once on first cross-queue query.
     fn touch_ref(&self) -> Option<&Touch> {
         Some(self.touch.as_ref()?.get_or_build(|noted, from| {
@@ -5373,6 +5377,7 @@ fn newest_compute_fence(items: &[Late], done: u64, waited: u64) -> Option<u64> {
     })
 }
 
+#[derive(Default)]
 struct Line {
     line: Vec<Late>,
     /// The title memory the flights' shaders and read-backs may write
@@ -5408,6 +5413,66 @@ struct Line {
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
 // into; touched under the lock.
 unsafe impl Send for Line {}
+
+impl Line {
+    /// An empty write set leaves both indexes and the published snapshot
+    /// unchanged. Bottom-of-pipe writes still enter the line in order.
+    fn push_submission(&mut self, sent: Sent, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+        let flight = Flight {
+            number: sent.number,
+            queue: sent.queue,
+            fence: sent.fence,
+            lists,
+            order,
+            card: sent.card,
+            back: sent.back,
+            closed: sent.closed,
+            backs: sent.backs,
+            touch: sent.touch,
+            layers: sent.layers,
+            sent_at: sent.sent_at,
+        };
+        if flight.has_ranges() {
+            join_ranges(
+                &mut self.written,
+                flight.back
+                    .iter()
+                    .flat_map(|(_, ranges)| ranges.iter().copied())
+                    .chain(flight.backs.iter().copied())
+                    .chain(closed_in_line(&flight.closed).map(|(_, a, b)| (a, b))),
+            );
+            join_copy_ranges(
+                &mut self.by_copy,
+                flight.back
+                    .iter()
+                    .flat_map(|(shadow, ranges)| {
+                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                        ranges.iter().map(move |&(a, b)| (owner, a, b))
+                    })
+                    .chain(flight.backs.iter().map(|&(a, b)| (0, a, b)))
+                    .chain(closed_in_line(&flight.closed)),
+            );
+            in_air_changed(&self.written, &self.by_copy);
+        }
+        self.lists += flight.order.len().max(1);
+        self.line.push(Late::Run(flight));
+        self.line.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+    }
+
+    fn finish_landing(&mut self, retired_lists: usize, retired_ranges: bool) {
+        self.in_hand.clear();
+        // Submissions may have joined during landing. Their writes are
+        // already indexed. Only removing a writer requires a rebuild.
+        self.lists -= retired_lists;
+        if retired_ranges {
+            let counted = rebuild_in_air(&self.line, &mut self.written, &mut self.by_copy);
+            debug_assert_eq!(self.lists, counted);
+            in_air_changed(&self.written, &self.by_copy);
+        }
+        self.settling = false;
+        self.poke = true;
+    }
+}
 
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
@@ -5587,20 +5652,9 @@ fn in_air_disjoint(from: usize, to: usize) -> bool {
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
-    let mut min = usize::MAX;
-    let mut max = 0usize;
-    for &(a, b) in written {
-        if a < b {
-            min = min.min(a);
-            max = max.max(b);
-        }
-    }
-    for &(_, a, b) in by_copy {
-        if a < b {
-            min = min.min(a);
-            max = max.max(b);
-        }
-    }
+    // The global union is sorted, disjoint and covers every owner.
+    let min = written.first().map_or(usize::MAX, |r| r.0);
+    let max = written.last().map_or(0, |r| r.1);
     let seq = IN_AIR_SEQ.load(Ordering::Relaxed);
     IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
     std::sync::atomic::fence(Ordering::Release);
@@ -6353,7 +6407,7 @@ fn flying() -> bool {
     }
     let line = line();
     // (With the relay: also while flights are being landed.)
-    line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
+    line.settling || line.lists != 0
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -6720,17 +6774,18 @@ fn boost_mmcss_games() -> MmcssGuard {
 fn lander() {
     frame_thread();
     let _mmcss = boost_mmcss_games();
+    let mut landed = Vec::new();
     loop {
-        let landed = {
+        {
             let mut line = line();
             while line.landed.is_empty() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            std::mem::take(&mut line.landed)
-        };
+            std::mem::swap(&mut landed, &mut line.landed);
+        }
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
-        for (at, lists, order) in landed {
+        for (at, lists, order) in landed.drain(..) {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -10062,10 +10117,14 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut retired_lists = 0;
+        let mut retired_ranges = false;
         for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    retired_lists += flight.order.len().max(1);
+                    retired_ranges |= flight.has_ranges();
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
@@ -10088,33 +10147,18 @@ impl Host {
         self.log_messages();
         {
             let mut line = line();
-            let Line {
-                line: items,
-                written,
-                by_copy,
-                lists,
-                settling,
-                poke,
-                landed: kept,
-                in_hand,
-                ..
-            } = &mut *line;
             if !landed.is_empty() {
+                let kept = &mut line.landed;
                 let at = std::time::Instant::now();
                 kept.extend(landed.into_iter().map(|(lists, order)| (at, lists, order)));
                 let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
-            in_hand.clear();
-            // What is still in the air, from the flights that are.
-            *lists = rebuild_in_air(items, written, by_copy);
-            in_air_changed(written, by_copy);
-            *settling = false;
             // What queues hold is looked at by the helper thread (it takes
             // locks a waiter may hold); the landed lists are reset by the
             // lander ([`lander`]), which this landing's notice wakes: not
             // here, where every settle waits for the landing to end.
-            *poke = true;
+            line.finish_landing(retired_lists, retired_ranges);
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
@@ -10714,44 +10758,8 @@ impl Host {
         };
         let most = {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
-            *flying += order.len();
-            items.push(Late::Run(Flight {
-                number: sent.number,
-                queue: sent.queue,
-                fence: sent.fence,
-                lists,
-                order,
-                card: sent.card,
-                back: sent.back,
-                closed: sent.closed,
-                backs: sent.backs,
-                touch: sent.touch,
-                layers: sent.layers,
-                sent_at: sent.sent_at,
-            }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            line.push_submission(sent, lists, order);
+            line.lists >= LATE_MOST
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -10797,43 +10805,7 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
-            *flying += 1;
-            items.push(Late::Run(Flight {
-                number,
-                queue: sent.queue,
-                fence: sent.fence,
-                lists: Vec::new(),
-                order: Vec::new(),
-                card: sent.card,
-                back: sent.back,
-                closed: sent.closed,
-                backs: sent.backs,
-                touch: sent.touch,
-                layers: sent.layers,
-                sent_at: sent.sent_at,
-            }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+            line.push_submission(sent, Vec::new(), Vec::new());
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -18475,6 +18447,48 @@ mod in_air_seqlock_tests {
 
     /// Serializes tests that mutate the global `IN_AIR` state.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn submissions_during_landing_preserve_counts_and_publish_only_range_changes() {
+        use super::{IN_AIR_SEQ, Late, Line, Ordering, Sent};
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = || IN_AIR_SEQ.load(Ordering::Acquire);
+        let send = |number, backs| Sent {
+            number, queue: (number % 2) as usize, fence: number,
+            card: None, back: Vec::new(), closed: Vec::new(), backs,
+            writes: vec![(0, crate::queue::Written::Value(1), 8, number)],
+            touch: None, layers: Vec::new(), sent_at: Default::default(),
+        };
+        let mut line = Line::default();
+        in_air_changed(&[], &[]);
+        let before = seq();
+        line.push_submission(send(1, vec![]), vec![], vec![0, 0, 0]);
+        assert_eq!(seq(), before);
+        assert!(matches!(line.line[1], Late::Write(_, _, _, 1)));
+        line.settling = true;
+        line.line.drain(..2);
+        line.push_submission(send(2, vec![(50, 90), (10, 30)]), vec![], vec![]);
+        assert_eq!(line.lists, 4);
+        let published = seq();
+        assert_ne!(before, published);
+        line.finish_landing(3, false);
+        assert_eq!(line.lists, 1);
+        assert_eq!(seq(), published);
+        assert!(flights_write(10, 11) && flights_write(89, 90));
+        assert!(!flights_write(30, 50));
+        line.line.drain(..2);
+        line.push_submission(send(3, vec![(20, 60)]), vec![], vec![0, 1]);
+        assert_eq!(line.written, [(10, 90)]);
+        line.finish_landing(1, true);
+        assert_eq!(line.lists, 2);
+        assert_eq!(line.written, [(20, 60)]);
+        assert_eq!(line.by_copy, [(0, 20, 60)]);
+        assert!(!flights_write(10, 20) && !flights_write(60, 90));
+        line.line.clear();
+        line.finish_landing(2, true);
+        assert_eq!(line.lists, 0);
+        assert!(in_air_disjoint(0, usize::MAX));
+    }
 
     #[test]
     fn seqlock_bounds_match_written_ranges_and_clear_to_disjoint() {
