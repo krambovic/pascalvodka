@@ -897,7 +897,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint
     float3 c = in_bounds ? seen(p, size) : float3(0, 0, 1000.0);
     bool surface = in_bounds && !(c.z >= 999.0);
     GroupMemoryBarrierWithGroupSync();
-    if (surface) has_surface = 1;
+    if (surface) InterlockedMax(has_surface, 1);
     GroupMemoryBarrierWithGroupSync();
     if (has_surface == 0) return;
 
@@ -965,11 +965,15 @@ void reflect_light(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
+#ifdef REFLECT_1070
     float3 cell_mean = cells[CELLS].rgb;
     float cm = dot(max(cell_mean, 0.0), LUMA);
     cm = isnan(cm) || isinf(cm) ? 0.0 : cm;
     float lit_s = knee > 0.0 ? knee / (knee + cm) : 1.0;
     found = lerp(found, cell_mean, 0.2) * level * lit_s;
+#else
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level * lit_share();
+#endif
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
     float3 was = reflected[at.xy];
@@ -1141,8 +1145,12 @@ void raise(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 group 
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
+#ifdef RAISE_1070
     float3 cell_mean = cells[CELLS].rgb;
     found = lerp(found, cell_mean, 0.2) * level * open;
+#else
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+#endif
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     // No colour runs away on its own (`hue`).
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
@@ -1176,10 +1184,14 @@ void raise(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 group 
     // title's own light, steady, is kept instead of an estimate that follows
     // what the screen shows (driving, 7/12); the top above stays whole, for
     // rooms by day lit by the sky the rays find through walls.
+#ifdef RAISE_1070
     float cm = dot(max(cell_mean, 0.0), LUMA);
     cm = isnan(cm) || isinf(cm) ? 0.0 : cm;
     float lit_s = knee > 0.0 ? knee / (knee + cm) : 1.0;
     float3 now = max(was, found * least * lit_s);
+#else
+    float3 now = max(was, found * least * lit_share());
+#endif
     // A floor of its own, not from the screen (`night`): a place outdoors at
     // night that nothing on the screen lights was left black (7/12, by the
     // canal behind Jason's house). Faintly cool, as moonlight; shaded in the
