@@ -9782,6 +9782,29 @@ mod tests {
     }
 
     #[test]
+    fn neutral_uav_only_reads_the_active_texture2d_fields() {
+        use crate::ambient::{Role::Resolve, neutral_uav};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT};
+        let classify = |d| ambient_resolve_view(Resolve, &View::Unordered(1, 0, Some(d)));
+        let mut base = [0; 10];
+        base[0] = DXGI_FORMAT_R32_UINT.0 as u32;
+        base[1] = D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32;
+        let mut padded = base;
+        padded[4..].fill(u32::MAX);
+        assert!(neutral_uav(Some(&padded)));
+        assert_eq!(classify(padded), ResolveView::Neutral);
+        for field in [2, 3] {
+            let mut view = base;
+            view[field] = 1;
+            assert!(!neutral_uav(Some(&view)));
+            assert_eq!(classify(view), ResolveView::Incompatible);
+        }
+        base[0] = DXGI_FORMAT_R32_FLOAT.0 as u32;
+        assert!(!neutral_uav(Some(&base)));
+        assert_eq!(classify(base), ResolveView::Ordinary);
+    }
+
+    #[test]
     fn ambient_resolve_requires_base_uav_but_reflections_keep_their_mip() {
         use crate::ambient::Role::{Miss, Resolve};
         use ResolveView::*;

@@ -1510,7 +1510,12 @@ fn neutral_image(role: Role, desc: &D3D12_RESOURCE_DESC) -> bool {
 /// A default UAV uses mip zero; explicit views must name a 2D R32_UINT
 /// mip-zero colour plane so full-resource dispatch bounds are valid.
 pub(crate) fn neutral_uav(words: Option<&[u32; 10]>) -> bool {
-    words.is_none_or(|d| crate::resource::pc_format(d[0]) == 42 && d[1] == 4 && d[4] == 0 && d[5] == 0)
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+    words.is_none_or(|d| {
+        crate::resource::pc_format(d[0]) == DXGI_FORMAT_R32_UINT.0 as u32
+            && d[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32
+            && d[2] == 0 && d[3] == 0
+    })
 }
 
 const NEUTRAL_SOURCE: &str = r#"
