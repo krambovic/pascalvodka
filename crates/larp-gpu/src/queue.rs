@@ -1095,8 +1095,9 @@ pub fn on_present(hook: fn()) {
     let _ = ON_PRESENT.set(hook);
 }
 
-/// Frames presented so far ([`FRAMES`]).
-pub(crate) fn presented() -> u64 {
+/// Guest Present submissions, counted before the host presents the planes.
+/// This excludes generated frames and does not imply a successful scanout.
+pub fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 

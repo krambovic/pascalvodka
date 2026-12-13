@@ -22,6 +22,9 @@
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
+mod dyn_lod;
+#[cfg(test)]
+mod dyn_lod_manager;
 mod file;
 mod menu;
 
@@ -124,12 +127,14 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// Runtime-only, never a choice in the file or the menu.
+    dynamic_lod: Option<dyn_lod::Governor>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// A change waits for the manager's update: the one thing the update's
-/// hook reads while none does.
+/// Keep the idle path free of the state lock and clock reads.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+static DYNAMIC_LOD: AtomicBool = AtomicBool::new(false);
 
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
@@ -539,6 +544,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        dynamic_lod: None,
     });
 }
 
@@ -570,6 +576,22 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
+        s.dynamic_lod = std::env::var("LARP_DYN_LOD").ok().and_then(|text| {
+            if text.trim() == "0" || text.trim().eq_ignore_ascii_case("off") {
+                return None;
+            }
+            if !live {
+                tracing::warn!("LARP_DYN_LOD: no live settings hook; off");
+                return None;
+            }
+            let Some(governor) = dyn_lod::Governor::parse(&text) else {
+                tracing::warn!("LARP_DYN_LOD: expected low,high,min,max (e.g. 15,19,0.5,0.75); off");
+                return None;
+            };
+            tracing::info!("experimental dynamic object detail distance: on, explicit lod_scale wins");
+            Some(governor)
+        });
+        DYNAMIC_LOD.store(s.dynamic_lod.is_some(), Ordering::Release);
     }
     #[cfg(feature = "diagnostics")]
     if live {
@@ -782,6 +804,47 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
         .and_then(Opt::written)
 }
 
+fn scaled_lod(base: f64, scale: f64) -> f64 {
+    if base > 0.0 { (base * scale).clamp(0.15, 4.0) } else { base }
+}
+
+fn automatic_lod(opts: &[Opt]) -> Option<&Opt> {
+    opts.iter().find(|o| {
+        o.def.key == "lod_scale"
+            && o.def.when == When::Now
+            && matches!(o.def.target, Target::Field { kind: Kind::F32, .. })
+            && o.written().is_none()
+    })
+}
+
+/// Sample only the title's live update condition. Do not copy the settings
+/// block, take a timestamp, or invoke the setter while the manager is busy.
+fn lod_change(
+    s: &mut State,
+    busy: bool,
+    queued: bool,
+    stamp: impl FnOnce() -> (u64, std::time::Instant),
+) -> Option<(Target, f32)> {
+    let governor = s.dynamic_lod.as_mut()?;
+    if busy || queued || !s.live || !s.applied || s.menu.open {
+        let manual = !busy && queued && s.opts.iter().any(|o| {
+            o.queued.is_some() && (o.def.target == Target::DrawScale || o.def.key == "lod_scale")
+        });
+        governor.pause(manual);
+        return None;
+    }
+    let opts = &s.opts;
+    let (frame, now) = stamp();
+    let value = governor.poll(frame, now, || {
+        let base = automatic_lod(opts)?.title?;
+        if !base.is_finite() {
+            return None;
+        }
+        Some(draw_scale_value(opts).map_or(base, |s| scaled_lod(base, s)) as f32)
+    })?;
+    Some((automatic_lod(opts)?.def.target, value))
+}
+
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
 /// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
 /// or restores `o.title` when `scale` is `None`.
@@ -799,13 +862,7 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         let val = match scale {
             None => base,
             Some(s) => match o.def.key {
-                "lod_scale" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
-                    } else {
-                        base
-                    }
-                }
+                "lod_scale" => scaled_lod(base, s),
                 "grass_lod" => {
                     if base > 0.0 {
                         (base * s).clamp(0.10, 4.0)
@@ -897,6 +954,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let held = s.dynamic_lod.as_ref().and_then(dyn_lod::Governor::held);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "scaling_mode" {
@@ -913,7 +971,8 @@ pub unsafe fn applying(block: *mut u8) {
             None => {
                 if first
                     || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                    || !((draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                        || (held.is_some() && o.def.key == "lod_scale"))
                 {
                     o.title = Some(was);
                 }
@@ -946,6 +1005,12 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
+    }
+    // The title may apply an unrelated change. Keep the temporary LOD on
+    // top of draw_scale, without recapturing that LOD as the title's base.
+    if let Some(value) = held && let Some(lod) = automatic_lod(&s.opts) {
+        // SAFETY: the same field and writable block as above.
+        unsafe { put(block, lod.def.target, f64::from(value)) };
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
@@ -1143,14 +1208,30 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // Each guest submission contributes at most one interval. The timestamp
+    // is its first observation here, not a scanout or GPU timestamp. Jitter
+    // between submission and this poll can still affect an interval.
+    // SAFETY: the caller's manager, on the update condition's thread.
+    unsafe {
+        asking_at(manager, || (larp_gpu::queue::presented(), std::time::Instant::now()))
+    };
+}
+
+/// As `asking`, with an injectable clock for the synthetic manager test.
+unsafe fn asking_at(manager: usize, stamp: impl FnOnce() -> (u64, std::time::Instant)) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
-        return;
-    }
-    #[cfg(feature = "diagnostics")]
-    count::waiting();
-    let mut guard = state();
+    let mut guard = if QUEUED.load(Ordering::Acquire) {
+        state()
+    } else {
+        if !DYNAMIC_LOD.load(Ordering::Acquire) {
+            return;
+        }
+        // Never block a frame just to sample LOD (e.g. during menu I/O).
+        let Ok(guard) = STATE.try_lock() else { return };
+        guard
+    };
+    let queued = QUEUED.load(Ordering::Acquire);
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
@@ -1158,6 +1239,12 @@ pub unsafe fn asking(manager: usize) {
         ((manager + m.pending_flag_at) as *const u8).read() != 0
             || ((manager + m.restart_flag_at) as *const u8).read() != 0
     };
+    let dynamic = lod_change(s, busy, queued, stamp);
+    if !queued && dynamic.is_none() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    count::waiting();
     if busy {
         #[cfg(feature = "diagnostics")]
         count::held();
@@ -1172,6 +1259,12 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    if let Some((target, value)) = dynamic {
+        // SAFETY: our copy, the table's existing lod_scale field. No
+        // writes to image globals and no secondary writer thread.
+        unsafe { put(block, target, f64::from(value)) };
+        given.push(format!("dynamic lod_scale={value:.3}"));
+    }
     let mut live_frame_rate: Option<Option<u32>> = None;
     let mut recalc_draw_scale = false;
     for o in &mut s.opts {
@@ -1520,6 +1613,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            dynamic_lod: None,
         });
         ours(def.target, Some(0.0));
 
