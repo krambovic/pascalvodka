@@ -1,8 +1,8 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::INFINITE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -46,20 +46,12 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         } else {
             INFINITE
         };
-        // SAFETY: the caller owns this event for the duration of the wait.
-        let result = unsafe { WaitForSingleObject(event, slice) };
-        if result == WAIT_OBJECT_0 {
+        if super::card_event_ready(event, slice, what) {
             let elapsed = start.elapsed();
             if elapsed >= Duration::from_secs(1) {
                 tracing::warn!(what, ms = elapsed.as_millis() as u64, "card wait ended");
             }
             return;
-        }
-        if result != WAIT_TIMEOUT {
-            super::fail(format_args!(
-                "card wait for {what} failed ({:#x})",
-                result.0
-            ));
         }
         // SAFETY: a plain query on the live device.
         if let Some(host) = super::host()

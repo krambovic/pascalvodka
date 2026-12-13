@@ -14501,6 +14501,11 @@ fn card_event_result(result: windows::Win32::Foundation::WAIT_EVENT, timeout: u3
 fn card_event_ready(event: HANDLE, timeout: u32, what: &str) -> bool {
     // SAFETY: the caller keeps its fence event live throughout the wait.
     let result = unsafe { WaitForSingleObject(event, timeout) };
+    if result == windows::Win32::Foundation::WAIT_FAILED {
+        // Capture the thread's error before formatting or querying the device.
+        let error = std::io::Error::last_os_error();
+        fail(format_args!("card wait for {what} failed ({:#x}): {error}", result.0));
+    }
     card_event_result(result, timeout)
         .unwrap_or_else(|code| fail(format_args!("card wait for {what} failed ({code:#x})")))
 }
