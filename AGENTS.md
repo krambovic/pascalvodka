@@ -25,6 +25,18 @@ The fork's Preview 1 branch is `feature/gtx1070`. The current candidate is a sta
 - Report base FPS, generated output and individual GPU pass timings separately. Synthetic readbacks
   establish correctness for their inputs. Record missing coverage and failed checks in the handoff.
 
+## GTX 1070 lighting checks
+
+- The ambient compute shaders live inside `crates/larp-gpu/src/ambient.rs`. Changes there
+  require rebuilding the executable. Verify the replacement shader directory recursively,
+  including the nested driver-specific variant, when comparing archives.
+- For shared-memory changes, compile both shader variants and compare the entire D3D12
+  readback in `ambient_points_match_the_standard_shader`. Include partial workgroups,
+  small targets and existing history. Keep synchronization ahead of per-pixel early exits.
+- Record the actual workload, timestamp interval, reference revision and fallback conditions.
+  A startup log can confirm PSO availability. It cannot establish how often a pass ran.
+  Keep the reference kernels available through `LARP_AMBIENT_1070=0`.
+
 ## Ground rules
 
 - **Source only.** No original game files, game code, extracted assets, saves, caches, or proprietary SDK

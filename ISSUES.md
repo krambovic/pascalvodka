@@ -5,7 +5,8 @@ is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for t
 
 ## GTX 1070 ambient resolve and combined lighting
 
-**Candidate** on `fix/1070-ambient-resolve`, based on `89cd404`. Each 8 by 8 group
+**Candidate** on `fix/1070-ambient-resolve`, based on `89cd404`. The [local build and
+checksums](HANDOFF.md#local-candidate-and-rollback) correspond to `da3724b`. Each 8 by 8 group
 stages up to 16 RGB coefficient sets in 768 bytes of shared memory. The shader keeps
 the same depth taps, dither, 12 occlusion samples, weights and packing. Small targets
 (below 768 wide or 432 high) and constant lighting use the standard resolve.
