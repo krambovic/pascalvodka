@@ -476,8 +476,9 @@ impl Context {
             // SAFETY: a live resource and a slot of our heap.
             unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at) };
         };
-        let mut tables = Vec::with_capacity(count);
-        for k in 0..count {
+        let mut handles = [D3D12_GPU_DESCRIPTOR_HANDLE::default(); MOST as usize];
+        let tables = &mut handles[..count];
+        for (k, table) in tables.iter_mut().enumerate() {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
             srv(&history.picture, f.format, cpu(0));
@@ -504,7 +505,7 @@ impl Context {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
             uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
-            tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+            *table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
@@ -519,37 +520,39 @@ impl Context {
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                list.SetPipelineState(&shared.pipelines[pass]);
+            let dispatch = |c: &Constants, size: [u32; 2]| {
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
-                list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
-            }
             for (k, &table) in tables.iter().enumerate() {
+                list.SetComputeRootDescriptorTable(1, table);
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    // PREP also clears the first scatter targets. Its UAV barrier
+                    // makes all three writes visible before KEYS.
+                    for pass in [if k == 0 { PREP } else { CLEAR }, KEYS, SCATTER] {
+                        list.SetPipelineState(&shared.pipelines[pass]);
+                        dispatch(&c, f.render);
+                    }
+                    list.SetPipelineState(&shared.pipelines[DOWN]);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        dispatch(&c, self.level_size[l + 1]);
                     }
+                    list.SetPipelineState(&shared.pipelines[UP]);
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(&c, self.level_size[l]);
                     }
                     c.level = 0;
                 }
-                dispatch(RESOLVE, table, &c, f.size);
+                list.SetPipelineState(&shared.pipelines[RESOLVE]);
+                dispatch(&c, f.size);
             }
             // Depth and motion are already in the input pool. Only the picture needs a copy.
             list.ResourceBarrier(&[
@@ -585,8 +588,9 @@ fn pooled_history_survives_until_completion_and_resets() {
     let context = Context::make(SIZE, FORMAT, SIZE).unwrap();
     let desc = texture_desc(SIZE, FORMAT, D3D12_RESOURCE_FLAG_NONE);
     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    let output = make_resource(&texture_desc(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), uav, "output").unwrap();
-    let read = host.read_back_buffer(Pool::ReadBack, BYTES).unwrap();
+    let output_desc = texture_desc(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let outputs = [(); 3].map(|_| make_resource(&output_desc, uav, "output").unwrap());
+    let reads = [(); 3].map(|_| host.read_back_buffer(Pool::ReadBack, BYTES).unwrap());
     let placed = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: the location borrows the buffer until the copy is recorded.
         pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -607,7 +611,12 @@ fn pooled_history_survives_until_completion_and_resets() {
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
     let mut last = std::sync::Weak::new();
-    for (color, reset, expected) in [(32, false, 32), (160, false, 96), (224, true, 224), (96, false, 160)] {
+    for (color, reset, expected) in [
+        (32, false, [32; 3]),
+        (160, false, [64, 96, 128]),
+        (224, true, [224; 3]),
+        (96, false, [192, 160, 128]),
+    ] {
         let recording = host.new_list().unwrap();
         let list = &recording.list;
         let mut uploads = Vec::new();
@@ -627,7 +636,7 @@ fn pooled_history_survives_until_completion_and_resets() {
         let inputs = Arc::new(InputCopies { depth: solid(255), vectors: solid(0), made_for: [desc; 2] });
         let picture = solid(color);
         let frame = Frame {
-            inputs: &inputs, picture: &picture, outputs: std::slice::from_ref(&output),
+            inputs: &inputs, picture: &picture, outputs: &outputs,
             size: SIZE, format: FORMAT, render: SIZE, vectors_scale: [1.0; 2],
             planes: [0.1, 1000.0], depth_inverted: true, reset,
         };
@@ -639,9 +648,11 @@ fn pooled_history_survives_until_completion_and_resets() {
         // SAFETY: output and readback are the same size, with a matching footprint.
         unsafe {
             let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            list.ResourceBarrier(&[transition(&output, uav, src)]);
-            list.CopyTextureRegion(&placed(&read), 0, 0, 0, &tex(&output), None);
-            list.ResourceBarrier(&[transition(&output, src, uav)]);
+            for (read, output) in reads.iter().zip(&outputs) {
+                list.ResourceBarrier(&[transition(output, uav, src)]);
+                list.CopyTextureRegion(&placed(read), 0, 0, 0, &tex(output), None);
+                list.ResourceBarrier(&[transition(output, src, uav)]);
+            }
         }
         recording.note_gpu_work();
         recording.close();
@@ -650,14 +661,16 @@ fn pooled_history_survives_until_completion_and_resets() {
         drop(retired);
         assert!(last.upgrade().is_none());
         last = Arc::downgrade(&inputs);
-        // SAFETY: execute waits for the readback. Inspect only the mapped bytes.
-        unsafe {
-            let mut data = std::ptr::null_mut();
-            read.Map(0, None, Some(&mut data)).unwrap();
-            let pixels = std::slice::from_raw_parts(data.cast::<u8>(), BYTES as usize);
-            let matches = pixels.chunks_exact(4).all(|p| p[..3] == [expected; 3] && p[3] == color);
-            read.Unmap(0, Some(&D3D12_RANGE::default()));
-            assert!(matches, "expected RGB {expected} for input {color}");
+        for (read, expected) in reads.iter().zip(expected) {
+            // SAFETY: execute waits for the readback. Inspect only the mapped bytes.
+            unsafe {
+                let mut data = std::ptr::null_mut();
+                read.Map(0, None, Some(&mut data)).unwrap();
+                let pixels = std::slice::from_raw_parts(data.cast::<u8>(), BYTES as usize);
+                let matches = pixels.chunks_exact(4).all(|p| p[..3] == [expected; 3] && p[3] == color);
+                read.Unmap(0, Some(&D3D12_RANGE::default()));
+                assert!(matches, "expected RGB {expected} for input {color}");
+            }
         }
     }
 }

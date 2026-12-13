@@ -6,7 +6,7 @@
 // frame A (the older, t = 0): A(p + m(p)) = B(p). Depth is kept as rz, 1 at the near plane and 0 at the far one
 // (the title's own depth where it is inverted, else 1 - depth), so "farther" is "smaller" in every comparison.
 //
-// passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
+// passes: 1 prep (B's motion and the first clear), 0 clear (keys and level 0 for each additional generated frame),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
 // 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface).
@@ -68,6 +68,14 @@ float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
 
+#if PASS == 1 || PASS == 0
+void clearScatter(int2 o)
+{
+    keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
+    lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
+}
+#endif
+
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 #ifdef MVFG_TILE
 // Each 8x8 group needs a two-texel halo for the edge search. The complete
@@ -96,6 +104,7 @@ int tileIndex(int2 local) { return (local.y + 2) * 12 + local.x + 2; }
 #endif
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
+    clearScatter(o);
     float bd = -1.0;
     float2 bm = float2(0.0, 0.0);
     for (int dy = -1; dy <= 1; ++dy)
@@ -154,8 +163,7 @@ int tileIndex(int2 local) { return (local.y + 2) * 12 + local.x + 2; }
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
-    keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
-    lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
+    clearScatter(o);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
 void splat(float2 pos, uint key, float4 v)
