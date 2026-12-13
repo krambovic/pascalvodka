@@ -108,6 +108,38 @@ struct Constants {
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
+const LEVEL_DWORD: u32 = (std::mem::offset_of!(Constants, level) / size_of::<u32>()) as u32;
+
+impl Constants {
+    /// The first DOWN and first UP each reuse the level already bound.
+    fn change_level(&mut self, level: usize) -> bool {
+        if self.level == level as u32 {
+            return false;
+        }
+        self.level = level as u32;
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn history_level_updates_match_full_constants() {
+    assert_eq!(LEVEL_DWORD, 11); // Between t and flags in mvfg.hlsl.
+    let mut c = Constants { t: 0.75, flags: F_HDR, ..Default::default() };
+    let mut bound = c.level;
+    let mut updates = 0;
+    for l in (0..LEVELS).chain((0..LEVELS).rev()) {
+        if c.change_level(l) {
+            bound = c.level;
+            updates += 1;
+        }
+        assert_eq!(bound, l as u32);
+        assert_eq!((c.t, c.flags), (0.75, F_HDR));
+    }
+    assert_eq!(bound, 0); // RESOLVE
+    assert_eq!(updates, 2 * (LEVELS - 1));
+}
+
 /// What one generation is given.
 pub(crate) struct Frame<'a> {
     /// Pooled inputs in the non-pixel shader read state.
@@ -520,8 +552,7 @@ impl Context {
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
-            let dispatch = |c: &Constants, size: [u32; 2]| {
-                list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
+            let dispatch = |size: [u32; 2]| {
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
@@ -532,27 +563,33 @@ impl Context {
                 list.SetComputeRootDescriptorTable(1, table);
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
+                // All passes share the compute root signature. Only the pyramid
+                // level changes within this output, returning to zero for RESOLVE.
+                list.SetComputeRoot32BitConstants(0, CONSTANTS, (&c as *const Constants).cast(), 0);
                 if !show_b {
                     // PREP also clears the first scatter targets. Its UAV barrier
                     // makes all three writes visible before KEYS.
                     for pass in [if k == 0 { PREP } else { CLEAR }, KEYS, SCATTER] {
                         list.SetPipelineState(&shared.pipelines[pass]);
-                        dispatch(&c, f.render);
+                        dispatch(f.render);
                     }
+                    let mut pyramid = |level, size| {
+                        if c.change_level(level) {
+                            list.SetComputeRoot32BitConstant(0, c.level, LEVEL_DWORD);
+                        }
+                        dispatch(size);
+                    };
                     list.SetPipelineState(&shared.pipelines[DOWN]);
                     for l in 0..LEVELS {
-                        c.level = l as u32;
-                        dispatch(&c, self.level_size[l + 1]);
+                        pyramid(l, self.level_size[l + 1]);
                     }
                     list.SetPipelineState(&shared.pipelines[UP]);
                     for l in (0..LEVELS).rev() {
-                        c.level = l as u32;
-                        dispatch(&c, self.level_size[l]);
+                        pyramid(l, self.level_size[l]);
                     }
-                    c.level = 0;
                 }
                 list.SetPipelineState(&shared.pipelines[RESOLVE]);
-                dispatch(&c, f.size);
+                dispatch(f.size);
             }
             // Depth and motion are already in the input pool. Only the picture needs a copy.
             list.ResourceBarrier(&[
