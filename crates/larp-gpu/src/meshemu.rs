@@ -381,7 +381,11 @@ impl Batch {
             l.SetComputeRootUnorderedAccessView(5, out);
             l.Dispatch(JOBS / 64, 1, 1);
         }
-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        // The conversion writes only this list's scratch. Order its UAV
+        // writes before indirect fetches without touching other resources.
+        crate::barriers::clamp_after(list, &scratch);
+        // Keep invalidating cached rectangle arguments across mesh passes.
+        list.bump_indirect_epoch();
         let passes = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
         if passes.is_power_of_two() || passes.is_multiple_of(50_000) {
             let drawn = DRAWN.load(Ordering::Relaxed);

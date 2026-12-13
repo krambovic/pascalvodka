@@ -2,8 +2,8 @@
 
 ## Resume here
 
-Continue from `fix/1070-mesh-batches` on the maintainer's fork. This branch builds on
-`fix/1070-handoff` (`89ce721`). It contains a source-only MeshEmu change. The local package
+Continue from `fix/1070-mesh-barrier` on the maintainer's fork. This branch includes
+the compact job table (`c15eab9`) and a buffer barrier for MeshEmu. The local package
 still uses [`7a8a3ba`](https://github.com/krambovic/pascalvodka/tree/7a8a3baa574ebd9c496d8cf636e18a6c28cc6b47)
 on `fix/1070-candidate-notes`. Check the checkout before editing. The isolated packaging
 clone points to a local checkout, so verify the fork URL before pushing.
@@ -46,7 +46,7 @@ matched Preview 1 byte for byte. The extracted files, shader selection test and 
 | `c667d01`, `868d543` | Retained both generations of motion and depth inputs through the GPU fence. Combined the first clear with preparation and reused descriptor and pyramid bindings. |
 | `ae78cbe`, `7a8a3ba` | Added an independent texture readback check and recorded coverage in ISSUES.md and CHANGELOG.md. |
 
-## Unpackaged MeshEmu change
+## Unpackaged MeshEmu changes
 
 The shader derives the output slot from its thread index. Each job now uploads three words
 instead of four. A 256-job table needs 3,088 bytes including the header, down from 4,112.
@@ -55,8 +55,15 @@ The draw record stays at 16 bytes. No settings changed.
 The extended `corner_batch_uses_fresh_records_after_list_reset` test passed on the GTX 1070
 with the old and new layouts. It checked the full table, duplicate reuse at capacity, overflow,
 an invalid input and a second recording with two jobs. The fixture uses one input buffer.
-Multiple simultaneous sources, pass timing and in-game performance remain unverified.
+The separate four-source test below exercises immediate indirect consumption.
 The 28 focused tests, workspace suite and release check passed. See ISSUES.md for both test binary hashes.
+
+The mesh conversion now orders UAV writes to the scratch buffer before indirect fetches
+using the same buffer barrier as the other argument conversions. It preserves the previous
+rectangle cache invalidation. The new `corner_indirect_consumes_four_sources` test uses
+four simultaneous inputs, scratch growth, invalid records, 15 recordings and GPU statistics.
+Run this ignored test alone with `--nocapture`. Both versions passed. The measured difference
+was within the spread of repeated runs. See ISSUES.md for timings and scope.
 
 ## Offline evidence
 

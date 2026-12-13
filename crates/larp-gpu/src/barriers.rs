@@ -75,7 +75,7 @@
 //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
 //! and D3D12 finishes and flushes a call's work at its completion
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
+//! writes itself, the indirect scratch buffer ([`clamp_after`]).
 //!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
@@ -1208,10 +1208,6 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
-    /// After a compute pass that writes indirect records, before the
-    /// executions read them (the GTX 10 pack's corner conversion,
-    /// `crate::meshemu`): vodka scopes its own clamp's wait to the buffer.
-    ClampAfter,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1227,7 +1223,6 @@ pub(crate) enum Wait {
 impl Wait {
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
-    /// - After the clamp: its compute writes before; the fetch after.
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
     /// - Between the two copies through a list buffer: the first copy's
@@ -1240,10 +1235,6 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
-            Wait::ClampAfter => Global {
-                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
-                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
-            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1255,7 +1246,6 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
-            Wait::ClampAfter => "after the corner conversion",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1266,7 +1256,6 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
-            Wait::ClampAfter => stats::SITE_COPY_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1275,9 +1264,8 @@ impl Wait {
     }
 }
 
-/// Records the wait after an indirect-argument clamp on `list`'s scratch
-/// buffer `dst`, scoped strictly to `dst` instead of a global pipeline barrier
-/// so unrelated GPU work is not stalled. Leaves the indirect epoch untouched.
+/// Orders a clamp or mesh conversion before indirect fetches from the
+/// scratch buffer `dst`. The caller controls the indirect epoch.
 pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     #[cfg(feature = "diagnostics")]
     {
@@ -1285,7 +1273,7 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
             sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
         };
-        list.note_op(|| format!("wait (ours, after a clamp): buffer {}", global.text()));
+        list.note_op(|| format!("wait (ours, after indirect conversion): buffer {}", global.text()));
         recorded(list, stats::SITE_CLAMP_AFTER);
         crate::passes::by(stats::SITE_CLAMP_AFTER);
     }

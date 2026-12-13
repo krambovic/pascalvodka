@@ -3,6 +3,23 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 MeshEmu buffer barrier
+
+**Candidate** on `fix/1070-mesh-barrier`, based on `c15eab9`. The synthetic four-source
+`corner_indirect_consumes_four_sources` test verified input vertices and compute invocations
+across 15 recordings on the host below. Each recording used 32 conversions and 2,560 point
+draws with no pixel shader. GPU timestamps include both conversion and drawing.
+The first four recordings warmed up each process. Eight runs per variant in ABBA order
+gave the following medians of process medians. The ranges overlap.
+
+| Barrier | Median (range), microseconds | Test executable SHA-256 |
+|---|---|---|
+| Global | 310.31 (309.02 to 313.98) | `61377b11110a51a5e09f68345ead8262437d6fb7d49e4109185a3e2504fe2fc8` |
+| Scratch buffer | 309.79 (308.51 to 310.82) | `d63089f34437c979e97e08b3e6a27c9c9071349afbb093aa80c04ff908851a21` |
+
+This checks the direct D3D12 consumer. Concurrent unrelated GPU work, the mesh proxy
+and in-game timing remain untested. The title was never started.
+
 ## GTX 1070 MeshEmu upload table
 
 **Candidate** on `fix/1070-mesh-batches`, based on `89ce721`. The expanded D3D12 test

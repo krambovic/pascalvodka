@@ -324,6 +324,9 @@ impl crate::host::Reuse for Views {
 }
 
 #[cfg(test)]
+mod corner_test;
+
+#[cfg(test)]
 #[test]
 #[ignore = "requires D3D12 for indirect mesh conversion and readback"]
 fn corner_batch_uses_fresh_records_after_list_reset() {
