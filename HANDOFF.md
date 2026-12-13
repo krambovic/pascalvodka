@@ -1,6 +1,49 @@
-# GTX 1070 handoff · 2026-12-13
+# GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-13, local main)
+## Latest checkpoint (2026-12-14, local main)
+
+Resumed from `8515120` through `1731032`. Preserve the workstation and
+ownership rules in **Where to resume and boundaries** below. Use local
+`main` and the exclusive build helper. No push, packaging, launch, installer
+or installation changes. Gemini still owns HLSL at `dcaa8f9`. Balanced
+defaults and frame generation settings are unchanged. The earlier portable
+does not contain these commits.
+
+- `48a7f22` stops the relay scan at the first incomplete flight. The worker
+  reuses its landing and write buffers and rebuilds the global range union
+  from per-owner ranges. All 12 focused scheduling tests passed.
+- `0cd43e2` packs mapped rows directly into the final shared image and
+  checks footprint arithmetic before copying. CPU benchmark and fixture
+  details are in [ISSUES.md](ISSUES.md#gtx-1070-texture-readback).
+- `2b2726f` verifies completion on three readback paths before consuming
+  bytes and releases the private mip list lock before packing. Injected
+  signal, event registration, short completion and removal cases passed.
+  The injection was in the control flow test. No real device fault was induced.
+- `1731032` rejects device removal during texture paging and stores the
+  two common queue keys and small retirement batches inline. The GTX 1070
+  enqueued 21 textures in batches of 12, 8 and 1 while reusing 12 fences.
+
+Offline linked larp-gpu library run **627 passed, 0 failed, 29 ignored**.
+Ran 15 of those ignored D3D12 tests separately, all passed. Coverage
+includes ambient lighting, both MeshEmu fixtures, stride tables, indirect
+clamping, copyback, retained descriptors, detiling without the debug layer,
+delayed input reuse, sparse unmap, cross-queue waits, MVFG history,
+conversion ring lifetime, paging and mip readback. The latter also passed
+with `LARP_CARD_WAIT=off`, `report` and `watchdog` in separate processes.
+Linked test SHA-256
+`D545B9F31CB782155401EDA4E700CC888CF51E9C930C4BA2B03C91D83FA26BF6`.
+Offline release check with diagnostics and git diff --check passed.
+The linked test build still reports LNK4098. No title-level timings.
+
+Next, profile relay lock time on mixed queue traffic, including long
+backlogs and multiple shadow owners. Check residency contention and
+wait registration failures under a synthetic backlog before changing
+timeouts. Recheck Gemini's branch before any new shader integration.
+Do not treat CPU packing times as frame times.
+
+AI assistance: Codex · GPT-6 · implementation, offline tests and benchmarks
+
+## Previous checkpoint (2026-12-13, local main)
 
 Resumed from `8909e54`. Keep the boundaries and build instructions below.
 The previous pause and the first two next-work items are superseded.

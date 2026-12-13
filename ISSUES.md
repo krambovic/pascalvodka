@@ -3,6 +3,35 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 texture readback
+
+**Candidate** `0cd43e2` against `48a7f22`, with completion checks through
+`1731032`. On the Core i5-9400F, GTX 1070 8 GiB, driver 582.78, Windows
+11 Pro build 26300, the D3D12 test
+`host::wait_test_support::mip_readback_matches_upload_across_reused_lists`
+matched every byte for three reads each of 63×7×3, 64×5×2, 1×1×1 and
+257×17×2 RGBA8 textures. It exercises padded and tight rows, array offsets
+and reuse of the private command list. It also passed in all three wait modes.
+See [HANDOFF.md](HANDOFF.md) for the linked test hash and build procedure.
+
+The local CPU harness compiled the two row packers with rustc 1.98.1
+and `-O`, using synthetic, initialized system RAM, 256-byte pitch alignment
+and one RGBA8 surface. The baseline includes the mapped-buffer copy and
+conversion to Arc. Both outputs matched. Times per image are the median
+of three run medians, each with two warmups and 25 alternating paired
+samples. No driver, GPU wait, disk I/O or frame rendering was timed.
+
+| Dimensions | Previous CPU time | Direct packing |
+|---|---:|---:|
+| 63×7 | 221 ns | 102 ns |
+| 257×17 | 2,126 ns | 655 ns |
+| 1024×1024 | 2.806 ms | 0.879 ms |
+| 1920×1080 | 5.641 ms | 1.835 ms |
+| 2047×1024 | 5.586 ms | 2.081 ms |
+
+Real mapped-memory throughput, frequency of this path and frame-rate
+impact remain unmeasured. AI assistance: Codex · GPT-6 · code and tests.
+
 ## Combined lighting comparison with the previous portable build
 
 **Candidate** `ef854f1` against `da3724b`. The two isolated source checkouts supplied
