@@ -4753,15 +4753,18 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// The prefix ready to land, or the exact fence blocking the front.
+/// Writes and signals follow their flight even when the other queue is ahead.
+/// Stop at the first blocker without copying the queue under the line lock.
+fn landable(line: &[Late], completed: [u64; 2]) -> Result<usize, (usize, u64)> {
+    for (i, item) in line.iter().enumerate() {
+        if let Late::Run(f) = item
+            && f.fence > completed[f.queue]
+        {
+            return if i == 0 { Err((f.queue, f.fence)) } else { Ok(i) };
+        }
+    }
+    Ok(line.len())
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6317,6 +6320,32 @@ fn join_copy_ranges(
     ranges.truncate(kept);
 }
 
+/// Reuse both line indexes. Joining within an owner first preserves the
+/// union across owners, including readbacks (owner zero) and aliased copies.
+fn rebuild_in_air(
+    items: &[Late],
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+) -> usize {
+    written.clear();
+    by_copy.clear();
+    let mut lists = 0;
+    let ranges = items.iter().filter_map(|item| match item {
+        Late::Run(flight) => Some(flight),
+        _ => None,
+    }).flat_map(|flight| {
+        lists += flight.order.len().max(1);
+        flight.back.iter().flat_map(|(shadow, r)| {
+            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+            r.iter().map(move |&(a, b)| (owner, a, b))
+        }).chain(flight.backs.iter().map(|&(a, b)| (0, a, b)))
+            .chain(closed_in_line(&flight.closed))
+    });
+    join_copy_ranges(by_copy, ranges);
+    join_ranges(written, by_copy.iter().map(|&(_, a, b)| (a, b)));
+    lists
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -6816,6 +6845,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut items = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -6825,35 +6855,24 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                let n = match landable(&line.line, completed) {
+                    Ok(n) => n,
+                    Err(fence) => break Err(fence),
+                };
                 line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                debug_assert!(items.is_empty() && line.in_hand.is_empty());
+                items.extend(line.line.drain(..n));
+                line.in_hand.extend(items.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
+                break Ok(());
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => host.relay_land(&mut items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -9971,7 +9990,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -10034,7 +10053,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -10079,29 +10098,7 @@ impl Host {
             }
             in_hand.clear();
             // What is still in the air, from the flights that are.
-            written.clear();
-            by_copy.clear();
-            *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
-                    }
-                }
-            }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            *lists = rebuild_in_air(items, written, by_copy);
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -18292,10 +18289,8 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(fast_fuzz, linear_fuzz);
     }
 
-    #[test]
-    fn compute_send_fence_matches_live_flights_without_building_touches() {
-        use crate::queues::{COMPUTE, GRAPHICS};
-        let run = |queue, fence| Late::Run(Flight {
+    fn run(queue: usize, fence: u64) -> Late {
+        Late::Run(Flight {
             number: fence,
             queue,
             fence,
@@ -18312,7 +18307,56 @@ mod lazy_touch_and_submit_tests {
             }),
             layers: Vec::new(),
             sent_at: Default::default(),
-        });
+        })
+    }
+
+    #[test]
+    fn relay_stops_at_the_first_unfinished_flight_on_either_queue() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let write = || Late::Write(0, crate::queue::Written::Value(1), 8, 0);
+        let items = [write(), run(COMPUTE, 2), write(), run(GRAPHICS, 5), run(COMPUTE, 7), write()];
+        for start in 0..=items.len() {
+            let line = &items[start..];
+            for graphics in 0..=6 {
+                for compute in 0..=8 {
+                    let completed = [graphics, compute];
+                    let fences: Vec<_> = line.iter().map(|item| match item {
+                        Late::Run(f) => Some((f.queue, f.fence)),
+                        _ => None,
+                    }).collect();
+                    let n = fences.iter().take_while(|f| f.is_none_or(|(q, v)| v <= completed[q])).count();
+                    let expected = if n == 0 && !line.is_empty() { Err(fences[0].unwrap()) } else { Ok(n) };
+                    assert_eq!(landable(line, completed), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relay_rebuild_reuses_indexes_and_drops_retired_and_empty_ranges() {
+        let mut items = [run(0, 1), Late::Write(0, crate::queue::Written::Value(1), 8, 1), run(1, 2)];
+        if let Late::Run(f) = &mut items[0] {
+            f.order = vec![0, 1];
+            f.backs = vec![(12, 16), (4, 8), (0, 0), (7, 3)];
+        }
+        if let Late::Run(f) = &mut items[2] {
+            f.backs = vec![(8, 14), (26, 30), (26, 30)];
+        }
+        let mut written = Vec::with_capacity(16);
+        let mut by_copy = Vec::with_capacity(16);
+        assert_eq!(rebuild_in_air(&items, &mut written, &mut by_copy), 3);
+        assert_eq!(written, [(4, 16), (26, 30)]);
+        assert_eq!(by_copy, [(0, 4, 16), (0, 26, 30)]);
+        assert_eq!(rebuild_in_air(&items[1..], &mut written, &mut by_copy), 1);
+        assert_eq!(written, [(8, 14), (26, 30)]);
+        assert_eq!(rebuild_in_air(&[], &mut written, &mut by_copy), 0);
+        assert!(written.is_empty() && by_copy.is_empty());
+        assert_eq!((written.capacity(), by_copy.capacity()), (16, 16));
+    }
+
+    #[test]
+    fn compute_send_fence_matches_live_flights_without_building_touches() {
+        use crate::queues::{COMPUTE, GRAPHICS};
         let items = [
             run(GRAPHICS, 11),
             run(COMPUTE, 3),
