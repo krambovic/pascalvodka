@@ -11,6 +11,8 @@ disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
+.PARAMETER LowMemory
+Use local LLVM optimization with 12 codegen units on memory-constrained PCs.
 .PARAMETER SkipBuild
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
@@ -24,6 +26,7 @@ Packages a checkout with uncommitted changes, including untracked files (test bu
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
+    [switch]$LowMemory,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -117,7 +120,11 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     $previous = @{}
     foreach ($name in $Env.Keys) {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-        [Environment]::SetEnvironmentVariable($name, $Env[$name], 'Process')
+        if ($null -eq $Env[$name]) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $Env[$name], 'Process')
+        }
     }
     Push-Location -LiteralPath $Dir
     # cargo and pnpm report progress on stderr; with output redirected, Windows PowerShell
@@ -166,9 +173,9 @@ $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
 $versions = [ordered]@{
     'launcher/src-tauri/Cargo.toml' = $version
     'launcher/src-tauri/Cargo.lock' = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock')
-    'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
-    'launcher/package.json' = (Get-Content -Raw (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
-    'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
+    'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
+    'launcher/package.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
+    'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
 if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
@@ -178,6 +185,7 @@ if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
 $exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
+$makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 if ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -220,14 +228,17 @@ if ($SkipBuild) {
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
 
-    # vodka.exe: fat LTO and one codegen unit, as the published builds are.
+    # Split the LLVM workload on 16 GiB machines. Keep x86-64-v3 and opt-level 3.
+    $lto = if ($LowMemory) { 'false' } else { 'fat' }
+    $units = if ($LowMemory) { '12' } else { '1' }
     Invoke-Build $repo @{
         DXC = $dxc
         RUSTFLAGS = '-C target-cpu=x86-64-v3'
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $TargetDir
-        CARGO_PROFILE_RELEASE_LTO = 'fat'
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+        CARGO_PROFILE_RELEASE_LTO = $lto
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $units
+        CARGO_PROFILE_RELEASE_DEBUG = if ($LowMemory) { '0' } else { $env:CARGO_PROFILE_RELEASE_DEBUG }
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
@@ -248,10 +259,11 @@ $shaderSource = Join-Path $repo 'shaders\replace'
 $shaderOutput = Join-Path $repo 'target\shader-replace'
 # Exclude shaders listed in RETIRED (crates/larp-gpu/src/shader_replace.rs) so clean installs
 # do not ship unused graphics-stage replacements or log "is retired" lines on boot (#227).
-$shaderReplaceRs = Get-Content -Raw (Join-Path $repo 'crates\larp-gpu\src\shader_replace.rs')
-# Upstream moved the list into an included file; read it there when it is.
 $retiredFile = Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs'
-if (Test-Path $retiredFile) { $shaderReplaceRs = Get-Content -Raw $retiredFile }
+if (-not (Test-Path -LiteralPath $retiredFile)) {
+    $retiredFile = Join-Path $repo 'crates\larp-gpu\src\shader_replace.rs'
+}
+$shaderReplaceRs = Get-Content -Raw -LiteralPath $retiredFile
 # Fail closed if the Rust format changes, even if some entries still look valid.
 $retiredBlocks = [regex]::Matches(($shaderReplaceRs -replace '(?m)//.*$', ''),
     '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
@@ -317,7 +329,6 @@ $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
-$makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 
 $rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CREDITS.md', 'CHANGELOG.md', 'Run-Pascal.cmd', 'Install.cmd', 'd3d12.dll', 'ambient-live.txt', 'ambient-live-defaut.txt')
 $copies = [ordered]@{
@@ -326,6 +337,7 @@ $copies = [ordered]@{
     'CREDITS.md' = 'CREDITS.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
+    'scripts/frame-report.py' = 'scripts\frame-report.py'
     'scripts/check-install.ps1' = 'scripts\check-install.ps1'
     'scripts/import-game.ps1' = 'scripts\import-game.ps1'
     'Run-Pascal.cmd' = 'Run-Pascal.cmd'
@@ -344,6 +356,23 @@ $copies = [ordered]@{
     'D3D12/d3d12SDKLayers.dll' = 'third-party\agility\d3d12SDKLayers.dll'
     'D3D12/README.md' = 'third-party\agility\README.md'
 }
+foreach ($name in 'linux/setup.sh', 'linux/run.sh', 'linux/common.sh', 'linux/README.md') {
+    $copies[$name] = $name
+}
+# The runtime looks for this exact sidecar on affected Blackwell drivers.
+$odName = '191ecaed66eea3b1.compute.dxil'
+$odPath = Join-Path $shaderOutput "nvidia-od\$odName"
+if (-not (Test-Path -LiteralPath $odPath -PathType Leaf)) { throw "Missing shader output '$odPath'." }
+$od = Get-Item -LiteralPath $odPath
+$odSource = Get-Item -LiteralPath (Join-Path $shaderSource ([IO.Path]::ChangeExtension($odName, '.hlsl')))
+if ($od.Length -lt 32 -or $od.LastWriteTimeUtc -lt $odSource.LastWriteTimeUtc -or
+    ($latestInclude -and $od.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+    throw "Shader output '$odPath' is incomplete or stale."
+}
+if ((Get-FileHash -LiteralPath $odPath).Hash -eq (Get-FileHash -LiteralPath (Join-Path $shaderOutput $odName)).Hash) {
+    throw "Shader '$odPath' is identical to the optimized shader."
+}
+$copies["shader-replace/nvidia-od/$odName"] = "target\shader-replace\nvidia-od\$odName"
 # The patch's own folder sits beside the exe too: its skip lists, corner list
 # and the converter it runs. Its dump\ is a cache and its *.log are noise.
 $meshemuSrc = Join-Path $repo 'third-party\meshemu\meshemu'

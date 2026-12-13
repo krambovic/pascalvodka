@@ -1,4 +1,49 @@
-# PascalVODKA
+# PascalVODKA GTX 1070 Edition
+
+Experimental fork of [CheatoOfficial/pascalvodka at 38f857f](https://github.com/CheatoOfficial/pascalvodka/tree/38f857fdbfc36da545080551413e8a7ffa3c0986).
+The first build targets a GTX 1070 8 GiB, six-thread i5-9400F, 16 GiB RAM and 1080p.
+In-game performance and visual validation are pending. The measurements below the fork notes are inherited from upstream.
+
+## GTX 1070 setup
+
+Use a separate folder. Install the FidelityFX runtime with
+`powershell -NoProfile -File .\scripts\get-runtimes.ps1 -Components FSR`.
+In the launcher, set the game and writable data directories. Select a preset in Settings under
+Upscaling on a detected desktop GTX 1070 (10de:1b81). The launcher uses its own app directory
+or a portable configuration next to the executable. Back up your settings before applying a preset.
+
+| Preset | FSR scale | Draw distance | Crowd / traffic |
+|---|---:|---:|---:|
+| Performance | 50% | 70% | 40% |
+| Balanced | 58% | 90% | 50% |
+| Quality | 66.7% | 100% | 50% |
+
+All three use Series S, 1080p, full texture detail, 0.4 sharpening, a 30 FPS cap, five recording
+threads and one background pipeline worker. Frame generation starts off. Compare MVFG 2x and
+FSR 2x separately. The command-line script uses Balanced defaults. The original installation
+can be used for rollback. The fork checks for updates manually from its own GitHub releases.
+
+In Advanced, Pascal tuning enables the ambient lighting workaround, skips distant mesh shadow
+cascades, limits optional host mirrors under 2 GiB free RAM and preloads selected MVFG pipelines.
+The experimental MVFG shared tile setting reuses a 12 by 12 depth and motion neighborhood per
+8 by 8 workgroup. Leave it off for the reference shader.
+
+## Measuring a change
+
+Enable GPU timing log in Advanced for detailed measurements. Read the resulting log with
+`python scripts/frame-report.py path/to/launcher.log` (Python 3.9+). Use `--min-draws 0` to include
+menus. The default 2500-draw filter is a heuristic based on the last second of each window.
+Historical logs support window FPS summaries. New samples also give interval-weighted base FPS,
+swap-chain presents per second, P95/P99, and 1% lows over at least 100 frames. CPU and queue
+utilization are snapshots. GPU queue activity estimates work submitted by this process.
+Collect one configuration per run and keep the comparison route, save, driver and cache state fixed.
+
+Compare three warm 120-second runs plus a cold run. Check driving, vegetation, indoor lighting,
+night scenes, fast pans and HUD stability. Measure a separate 30-minute session for device removal
+and save/reload behavior. Compare profiling on both sides or switch it off for final throughput.
+Use `scripts/build-release.ps1 -LowMemory -SkipInstaller` on a 16 GiB build host.
+
+## Upstream PascalVODKA notes
 
 **VODKA for NVIDIA GTX 10 (Pascal) cards.** An unofficial fork of [VODKA](https://github.com/skuza-oss/vodka) that carries the GTX 10 support of [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10): mesh-shader emulation on cards that have no mesh shaders, a live-tunable indirect-light stand-in, clean ray misses, frame generation on any card, and the pack's Pascal-specific fixes.
 
@@ -73,7 +118,7 @@ It fetches the FSR runtime, checks the package, verifies the game folder, runs t
 | `scripts\get-runtimes.ps1` | Downloads FidelityFX (`-Components FSR`), verified by SHA-256 |
 | `scripts\import-game.ps1` | Checks the folder holds `game_scarlett_master.exe`, saves it to `game-path.txt` |
 | `scripts\check-install.ps1` | Names anything missing and the command that fixes it |
-| `Run-Pascal.cmd` | Starts the layer with the tuned Pascal profile (FSR 0.9 → 1728×976, MVFG 4×, far shadows, intro skipped) |
+| `Run-Pascal.cmd` | Starts the layer with the tuned Pascal profile (FSR 0.58, generation off, far shadows skipped, intro skipped) |
 
 ### By hand, if you prefer
 

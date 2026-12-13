@@ -34,6 +34,15 @@ try {
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
     }
+    foreach ($file in @('CREDITS.md', 'Run-Pascal.cmd', 'Install.cmd', 'ambient-live.txt', 'ambient-live-defaut.txt',
+        'scripts/check-install.ps1', 'scripts/import-game.ps1', 'scripts/install.ps1', 'scripts/frame-report.py',
+        'third-party/meshemu/d3d12.dll', 'third-party/agility/D3D12Core.dll',
+        'third-party/agility/d3d12SDKLayers.dll', 'third-party/agility/README.md')) {
+        Set-FixtureFile $file 'fixture'
+    }
+    foreach ($tool in 'meshemu-conv.exe', 'dxcompiler.dll', 'meshemu-conv-licenses.txt') {
+        Set-FixtureFile "third-party/meshemu/meshemu/tools/$tool" 'fixture'
+    }
     $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
     $lock = 'launcher/src-tauri/Cargo.lock'
     Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"

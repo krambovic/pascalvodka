@@ -1,3 +1,11 @@
+## 0.8.2 - GTX 1070 experimental build
+
+- Added 1080p profiles for the GTX 1070 and optional GPU sampling with offline CSV analysis.
+- Indexed MeshEmu batch records and cached shadow decisions at viewport and target changes.
+- Added optional shared-memory MVFG preparation and loading-time pipeline creation.
+- Isolated launcher settings and update source. Added a low-memory release build option.
+- In-game validation pending. AI assistance: Codex, GPT-6, implementation and offline checks.
+
 ## 0.8.1 - Native rendering: the render scale works with the upscaler off, and FSR's native mode
 
 - **The render scale now counts with the upscaler off.** The title's own
