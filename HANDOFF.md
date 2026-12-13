@@ -2,7 +2,7 @@
 
 ## Resume here
 
-Continue from `fix/1070-ambient-gather` on the maintainer's fork. The latest local build
+Continue from `fix/1070-ambient-mean` on the maintainer's fork. The latest local build
 uses [`4f0e92b`](https://github.com/krambovic/pascalvodka/tree/4f0e92b5f3f2cd45152a6dc65dedfac28a653086)
 on `fix/1070-diagnostics`. The 1070 lighting changes are currently source-only.
 Check the checkout before editing. The isolated packaging clone points to the local workspace.
@@ -22,6 +22,12 @@ before process startup to compare the standard kernels. This switch does not inv
 the title pipeline manifest. A failed tuned PSO creation falls back to the standard shader.
 Run `ambient_points_match_the_standard_shader` separately on D3D12. ISSUES.md records
 the benchmark. No full-frame measurement is available.
+
+The gather commit is `e444f96`. The follow-up mean pass uses one group of 256 lanes
+to stage the 2,304 RGB cells in 27 KiB of shared memory. Only lane zero sums them in the
+original order, preserving the temporal average. The same runtime switch controls both
+passes. The startup line `ambient lighting passes` shows the selected group, tile and
+`staged_mean` status. The readback also verifies the mean with and without history.
 
 ## Local candidate and rollback
 

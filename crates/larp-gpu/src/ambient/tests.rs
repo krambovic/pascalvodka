@@ -18,6 +18,14 @@ fn gather_groups_cover_the_grid_and_all_cells() {
 }
 
 #[test]
+fn both_ambient_mean_variants_compile() {
+    for part in ["KEEP", "KEEP\n#define MEAN_1070"] {
+        let source = format!("#define {part}\n{SOURCE}");
+        crate::host::compile(&source, s!("mean"), s!("cs_5_1")).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "requires a D3D12 device and synthetic ambient light readback"]
 fn ambient_points_match_the_standard_shader() {
     const W: u32 = 1280;
@@ -29,6 +37,7 @@ fn ambient_points_match_the_standard_shader() {
     let passes =
         [false, true].map(|tuned| make(device, tuned, |n| host.uav_buffer(Pool::Bind, n)).unwrap());
     assert_eq!(passes[0].gather_groups, [20, 12]);
+    assert!(!passes[0].staged_mean && passes[1].staged_mean);
     assert_eq!(
         passes[1].gather_groups,
         [5, 15],
@@ -68,7 +77,9 @@ fn ambient_points_match_the_standard_shader() {
         .upload_buffer(Pool::Upload, u64::from(W * H * 4))
         .unwrap();
     let (input, values) = host.upload_buffer(Pool::Upload, CELL_BYTES).unwrap();
-    let back = host.read_back_buffer(Pool::ReadBack, POINT_BYTES).unwrap();
+    // Include the temporal RGB mean and its valid bit after the point data.
+    let bytes = POINT_BYTES + 16;
+    let back = host.read_back_buffer(Pool::ReadBack, bytes).unwrap();
     for (scene, [w, h]) in [
         [960, 544],
         [1112, 624],
@@ -82,7 +93,7 @@ fn ambient_points_match_the_standard_shader() {
     {
         let init = host.new_list().unwrap();
         // SAFETY: the two uploads are fully mapped and any previous run has
-        // completed. Row pitch is 5120 bytes. The last scene includes sky.
+        // completed. Row pitch is 5120 bytes. Alternate fresh and warm history.
         unsafe {
             for i in 0..W * H {
                 let (x, y) = (i % W, i / W);
@@ -101,6 +112,12 @@ fn ambient_points_match_the_standard_shader() {
                     .cast::<f32>()
                     .add(i)
                     .write_unaligned(if i % 173 == 0 { v * 100.0 } else { v });
+            }
+            if scene % 2 == 1 {
+                values
+                    .cast::<[f32; 4]>()
+                    .add(CELLS as usize)
+                    .write_unaligned([1.25, 0.15, 0.04, 1.0]);
             }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&image),
@@ -149,7 +166,7 @@ fn ambient_points_match_the_standard_shader() {
             ]);
             let [gx, gy] = pass.gather_groups;
             // SAFETY: these buffers start in COMMON after each submission.
-            // Only depth, cells and points are accessed by these two shaders.
+            // Only depth, cells and points are accessed by these shaders.
             unsafe {
                 l.CopyResource(&pass.cells, &input);
                 l.ResourceBarrier(&[transition(&pass.cells, DST, UAV)]);
@@ -159,6 +176,9 @@ fn ambient_points_match_the_standard_shader() {
                 l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
                 l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                l.SetPipelineState(&pass.mean);
+                l.Dispatch(1, 1, 1);
+                uav_barrier(l);
                 l.SetPipelineState(&pass.place);
                 l.Dispatch(8, 9, 1);
                 uav_barrier(l);
@@ -169,7 +189,13 @@ fn ambient_points_match_the_standard_shader() {
                     UAV,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                l.CopyResource(&back, &pass.points);
+                l.ResourceBarrier(&[transition(
+                    &pass.cells,
+                    UAV,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                l.CopyBufferRegion(&back, 0, &pass.points, 0, POINT_BYTES);
+                l.CopyBufferRegion(&back, POINT_BYTES, &pass.cells, CELLS * 16, 16);
             }
             list.note_gpu_work();
             list.close();
@@ -180,8 +206,7 @@ fn ambient_points_match_the_standard_shader() {
                 let mut data = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut data)).unwrap();
                 let words =
-                    std::slice::from_raw_parts(data.cast::<u32>(), POINT_BYTES as usize / 4)
-                        .to_vec();
+                    std::slice::from_raw_parts(data.cast::<u32>(), bytes as usize / 4).to_vec();
                 back.Unmap(0, Some(&D3D12_RANGE::default()));
                 words
             }
@@ -190,6 +215,7 @@ fn ambient_points_match_the_standard_shader() {
             assert!(f32::from_bits(a).is_finite());
             assert_eq!(a, b, "{w}x{h} word {i}");
         }
+        assert_eq!(reference.last(), Some(&1.0f32.to_bits()));
         assert!(
             reference
                 .chunks_exact(4)

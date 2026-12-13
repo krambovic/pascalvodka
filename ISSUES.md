@@ -3,6 +3,16 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 temporal light mean
+
+**Candidate** on `fix/1070-ambient-mean`, based on `e444f96`. With the same six fixtures
+and timing protocol as the gather below, the serial mean measured 41.984 microseconds
+per dispatch and the shared input version measured 14.336 microseconds. The four output
+words matched exactly with fresh and existing history. The full ambient readback also
+matched after executing the mean, placement and gather in order. The test binary had SHA-256
+`6a918f468255589942bad0a08eaa11e9c9a37ff9dd7eed011ac995e33fc11d8a`.
+No change to the averaging weights, light level or number of samples.
+
 ## GTX 1070 ambient lighting
 
 **Candidate** on `fix/1070-ambient-gather` against `9f14cff`. This is the runtime HLSL for

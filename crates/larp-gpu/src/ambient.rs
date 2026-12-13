@@ -723,11 +723,27 @@ void keep(uint3 at : SV_DispatchThreadID) {
     bool held = was.a > 0.0 && !any(isnan(was.rgb)) && !any(isinf(was.rgb));
     cells[at.y * CX + at.x] = float4(held ? lerp(now, max(was.rgb, 0.0), saturate(calm)) : now, 1.0);
 }
+#ifdef MEAN_1070
+// Stage 27 KiB of RGB together. Lane zero still adds all cells in the
+// original order so the result fed back to later frames stays identical.
+groupshared float3 radiance_cache[CELLS];
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void mean(uint li : SV_GroupIndex) {
+    [unroll]
+    for (uint j = li; j < CELLS; j += 256) radiance_cache[j] = cells[j].rgb;
+    GroupMemoryBarrierWithGroupSync();
+    if (li != 0) return;
+    float3 sum = 0;
+    [loop]
+    for (uint i = 0; i < CELLS; i++) sum += radiance_cache[i];
+#else
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+#endif
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
@@ -1075,6 +1091,8 @@ struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    #[cfg(test)]
+    staged_mean: bool,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     gather_groups: [u32; 2],
@@ -1109,7 +1127,18 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
         }
     };
     let keep = pipeline("KEEP", s!("keep"))?;
-    let mean = pipeline("KEEP", s!("mean"))?;
+    let staged = if tuned {
+        pipeline("KEEP\n#define MEAN_1070", s!("mean"))
+            .inspect_err(|error| tracing::warn!(%error, "GTX 1070 mean unavailable, using serial reads"))
+            .ok()
+    } else {
+        None
+    };
+    let staged_mean = staged.is_some();
+    let mean = match staged {
+        Some(pso) => pso,
+        None => pipeline("KEEP", s!("mean"))?,
+    };
     let place = pipeline("PLACE", s!("place"))?;
     let mut layout = Gather::STANDARD;
     let gather = if tuned {
@@ -1132,11 +1161,14 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
+    tracing::info!(group = ?layout.group, cells_per_tile = layout.tile, staged_mean, "ambient lighting passes");
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
+        #[cfg(test)]
+        staged_mean,
         place,
         gather,
         gather_groups: layout.dispatch(),
