@@ -285,8 +285,43 @@ pub(crate) struct Batch {
     base: u64,
     /// The host copies the pass reads, by number (0: none).
     sources: [u64; SOURCES],
-    /// The jobs so far: (source, word, vertices).
-    known: Vec<(u32, u32, u32)>,
+    known: Jobs,
+}
+
+// Keep the original table order. Each bucket links only to earlier slots,
+// with one-based indices so zero means empty even when slot 255 is used.
+struct Jobs {
+    heads: [u16; 64],
+    entries: Vec<((u32, u32, u32), u16)>,
+}
+
+impl Jobs {
+    fn new() -> Self {
+        Self { heads: [0; 64], entries: Vec::with_capacity(32) }
+    }
+
+    /// The slot and whether its upload record still needs to be written.
+    fn slot(&mut self, key: (u32, u32, u32)) -> Option<(usize, bool)> {
+        let (source, word, vertices) = key;
+        let hash = (word ^ vertices.rotate_left(13) ^ source).wrapping_mul(0x9e3779b9);
+        let head = &mut self.heads[(hash >> 26) as usize];
+        let mut link = *head;
+        while link != 0 {
+            let index = usize::from(link - 1);
+            let (existing, next) = self.entries[index];
+            if existing == key {
+                return Some((index, false));
+            }
+            link = next;
+        }
+        let index = self.entries.len();
+        if index == JOBS as usize {
+            return None;
+        }
+        self.entries.push((key, *head));
+        *head = (index + 1) as u16;
+        Some((index, true))
+    }
 }
 
 // SAFETY: the table is the list's own upload memory; D3D12 objects are
@@ -349,7 +384,7 @@ impl Batch {
                 "corner draws: indirect mesh records converted on the card, one wait a pass"
             );
         }
-        Some(Batch { table: jobs as usize, scratch, base, sources: ids, known: Vec::with_capacity(32) })
+        Some(Batch { table: jobs as usize, scratch, base, sources: ids, known: Jobs::new() })
     }
 
     /// Where, in [`Batch::scratch`], the draw record of the mesh record at
@@ -363,15 +398,11 @@ impl Batch {
         word.checked_add(3)?;
         let key = (source, word, vertices);
         let place = |i: usize| self.base + i as u64 * u64::from(SLOT);
-        if let Some(i) = self.known.iter().position(|k| *k == key) {
+        let (i, fresh) = self.known.slot(key)?;
+        if !fresh {
             return Some(place(i));
         }
-        let i = self.known.len();
-        if i == JOBS as usize {
-            return None;
-        }
-        let out_word = u32::try_from(i as u64 * u64::from(SLOT) / 4).ok()?;
-        self.known.push(key);
+        let out_word = i as u32 * (SLOT / 4);
         let table = self.table as *mut u32;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it
         // ([`Batch::open`]).
@@ -396,6 +427,19 @@ mod tests {
         for h in PASCAL_HANGS {
             assert_eq!(h.len(), 16);
             assert!(h.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn batch_jobs_keep_the_first_slot_even_after_collisions_and_saturation() {
+        let mut jobs = super::Jobs::new();
+        let key = |i: u32| (i % 4, (i / 12) * 4, 128 * (1 + (i / 4) % 3));
+        for i in 0..JOBS {
+            assert_eq!(jobs.slot(key(i)), Some((i as usize, true)));
+        }
+        assert_eq!(jobs.slot(key(JOBS)), None);
+        for i in (0..JOBS).rev() {
+            assert_eq!(jobs.slot(key(i)), Some((i as usize, false)));
         }
     }
 

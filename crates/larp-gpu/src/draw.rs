@@ -419,6 +419,9 @@ pub(crate) struct State {
     /// shadow map), `(0, 0)` otherwise: [`State::far_shadow_mesh`] reads
     /// the cascade from where the viewport sits in it.
     depth_only_size: (u32, u32),
+    // The target or viewport changes once per cascade, often followed by
+    // thousands of direct and indirect draws with the same decision.
+    skip_shadow_mesh: bool,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -3060,6 +3063,7 @@ impl State {
             target_views,
             depth_view,
             depth_only_size,
+            skip_shadow_mesh,
             viewports,
             scissors,
             blend,
@@ -3136,6 +3140,7 @@ impl State {
         target_views.reuse();
         *depth_view = None;
         *depth_only_size = (0, 0);
+        *skip_shadow_mesh = false;
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -3674,6 +3679,7 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
+        self.skip_shadow_mesh = self.skip_cascade(far_shadow_keep());
         if collect_rr {
             // Missing records and unrepresentable null views shift the host slots.
             // Still show the binding to a probe, but never use it as a mapped pass.
@@ -3720,6 +3726,7 @@ impl State {
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        self.skip_shadow_mesh = self.skip_cascade(far_shadow_keep());
         if !self.pending_replay {
             crate::draw::viewports(list, viewports);
         }
@@ -6440,8 +6447,8 @@ impl State {
     /// Darner-nomesh-patch's `LARP_SKIP_SHADOW_MESH`, with that last rule
     /// added: theirs also read the slice of an array of lamps' shadows as
     /// a cascade and left the third lamp's out.
-    fn far_shadow_mesh(&self) -> bool {
-        let Some(keep) = far_shadow_keep() else {
+    fn skip_cascade(&self, keep: Option<u32>) -> bool {
+        let Some(keep) = keep else {
             return false;
         };
         let (w, h) = self.depth_only_size;
@@ -6455,7 +6462,11 @@ impl State {
         let cell = ((vp.TopLeftY / vp.Height).round().max(0.0) as u32)
             .saturating_mul(cols)
             .saturating_add((vp.TopLeftX / vp.Width).round().max(0.0) as u32);
-        if cell < keep {
+        cell >= keep
+    }
+
+    fn far_shadow_mesh(&self) -> bool {
+        if !self.skip_shadow_mesh {
             return false;
         }
         SHADOW_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
@@ -9617,6 +9628,24 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_cascades_distinguish_near_cells_and_standalone_lights() {
+        let mut state = State::default();
+        state.depth_only_size = (768, 3072);
+        assert!(!state.skip_cascade(Some(2)));
+        state.viewports.push(D3D12_VIEWPORT { Width: 768.0, Height: 768.0, ..Default::default() });
+        assert!(!state.skip_cascade(Some(2)));
+        state.viewports[0].TopLeftY = 1536.0;
+        assert!(state.skip_cascade(Some(2)));
+        assert!(!state.skip_cascade(None));
+        state.depth_only_size = (768, 768);
+        assert!(!state.skip_cascade(Some(0)));
+        state.depth_only_size = (3072, 768);
+        state.viewports[0].TopLeftY = 0.0;
+        state.viewports[0].TopLeftX = 2304.0;
+        assert!(state.skip_cascade(Some(3)));
+    }
 
     #[test]
     fn complete_binding_after_a_missing_target_must_refresh_the_gbuffer() {
