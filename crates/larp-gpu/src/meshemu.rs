@@ -347,24 +347,23 @@ impl Batch {
         let p = pass()?;
         let (jobs_gpu, jobs) = list.scratch(TABLE)?;
         let (scratch, base) = list.indirect_slot(u64::from(JOBS) * u64::from(SLOT))?;
-        let gpu = |b: &ID3D12Resource| {
-            // SAFETY: a live buffer.
-            Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
-        };
+        // Shadow captures the buffer's GPU base at creation.
+        let aligned = |at: u64| at.is_multiple_of(4).then_some(at);
         // A source there is none of is the first again, which no job names.
         let mut ids = [0u64; SOURCES];
-        let mut sources = [gpu(&first.buffer)?; SOURCES];
+        let mut sources = [aligned(first.gpu(first.span().0))?; SOURCES];
         ids[0] = first.id();
         let others = recent(&mut RECENT.lock().unwrap_or_else(|e| e.into_inner()), first);
         for (i, copy) in others.into_iter().flatten().enumerate() {
-            if let Some(at) = gpu(&copy.buffer) {
+            if let Some(at) = aligned(copy.gpu(copy.span().0)) {
                 list.keep(&copy.buffer);
                 (ids[i + 1], sources[i + 1]) = (copy.id(), at);
             }
         }
         // SAFETY: the list's own upload memory, written before it runs.
         unsafe { jobs.cast::<u32>().write_volatile(0) };
-        let out = gpu(&scratch)? + base;
+        // SAFETY: the list owns the scratch buffer.
+        let out = aligned(unsafe { scratch.GetGPUVirtualAddress() })? + base;
         // SAFETY: an open list; our root signature and pipeline; live
         // buffers. The sources are read in the common state, ordered after
         // their writers by the title's barrier to execute-indirect (widened

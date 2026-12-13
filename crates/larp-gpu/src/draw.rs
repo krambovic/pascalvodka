@@ -325,6 +325,52 @@ impl crate::host::Reuse for Views {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires D3D12 for indirect mesh conversion and readback"]
+fn corner_batch_uses_fresh_records_after_list_reset() {
+    use crate::hostmem::Pool;
+    let host = crate::host::host().unwrap();
+    let list = host.new_list().unwrap();
+    let mut state = Box::<State>::default();
+    let (buffer, data) = host.upload_buffer(Pool::Upload, 24).unwrap();
+    let source = std::sync::Arc::new(crate::shadow::Shadow::pieces(buffer, 0x10000, 24));
+    let back = host.read_back_buffer(Pool::ReadBack, 32).unwrap();
+    for groups in [7u32, 23] {
+        if state.corner.is_some() {
+            list.reset();
+            assert_ne!(state.corner.as_ref().unwrap().list_id, list.id());
+        }
+        // SAFETY: six words of mapped upload memory. The preceding run has completed.
+        unsafe { data.cast::<[u32; 6]>().write_unaligned([groups, 1, 1, u32::MAX, 1, 1]) };
+        let at = state.corner_place(&list, &source, 0, 96).unwrap();
+        assert_eq!(state.corner_place(&list, &source, 0, 96), Some(at));
+        assert_eq!(state.corner_place(&list, &source, 12, 96), Some(at + 16));
+        let batch = state.corner.as_ref().unwrap();
+        assert_eq!(batch.list_id, list.id());
+        list.note_gpu_work();
+        list.close();
+        host.execute(&[&list]);
+        let copy = host.new_list().unwrap();
+        // SAFETY: two complete records in the live scratch buffer, after conversion.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &batch.scratch, at, 32) };
+        copy.note_gpu_work();
+        copy.close();
+        host.execute(&[&copy]);
+        copy.release();
+        // SAFETY: the readback has finished. Copy all eight words before unmapping.
+        let words = unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let words = mapped.cast::<[u32; 8]>().read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            words
+        };
+        assert_eq!(words, [96, groups, 0, 0, 0, 0, 0, 0]);
+    }
+    list.release();
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
 fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let list = crate::host::host().unwrap().new_list().unwrap();
