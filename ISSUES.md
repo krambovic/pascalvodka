@@ -58,7 +58,7 @@ their expected values. Test executables used the same fixture and Agility SDK 62
 | Original with expanded test | `81a8ebe584ab9304d5ceae34a63aea1be1dbbb4a2cc5631732541a30248e3c5b` |
 | Compact | `4487be1cd7c60a600c6e56740da562f30bdff0e1d9120ef35ad505a4fe2b5f67` |
 
-The package still uses the original layout. Timing and multi-source coverage remain open.
+The local build at `4f0e92b` includes the compact layout. See the four-source and timing checks above.
 
 ## GTX 1070 candidate after Preview 1
 
@@ -74,7 +74,7 @@ The GPU test executable had SHA-256 `066a660869a9d8930bfd2a30b80e51eba44920effbc
 |---|---|---|
 | MeshEmu | A reused list returned 7 then 23 groups, with duplicate slots shared and invalid records zeroed. | Indirect draws under the proxy, cache warmup and a sustained drive. |
 | Pipelines | Draw and pipeline tests passed, including the culling exception to startup exclusions. | Live changes, shader fallback and compilation stalls in a fixed scene. |
-| MVFG | Four 64×17 solid inputs produced three correct outputs per step, including reset, with `LARP_MVFG_FAST=0` and `1`. | Moving silhouettes, camera cuts, HUD edges and saturation of the 12-slot input pool. |
+| MVFG | Four 64×17 solid inputs produced three correct outputs per step, including reset, with `LARP_MVFG_FAST=0` and `1`. | Moving silhouettes, camera cuts and HUD edges. The synthetic pool test is recorded above. |
 | Texture layout | Eight compressed texture cases matched the CPU byte for byte. | The separate debug-layer test stopped at `D3D12GetDebugInterface` with `0x887A002D`. |
 
 Use the ignored tests `corner_batch_uses_fresh_records_after_list_reset`,

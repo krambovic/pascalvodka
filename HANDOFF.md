@@ -2,11 +2,11 @@
 
 ## Resume here
 
-Continue from `fix/1070-input-pool-test` on the maintainer's fork. This branch includes
-the compact job table (`c15eab9`), buffer barrier (`7930546`) and optional profiling (`7a9d33d`). The local package
-still uses [`7a8a3ba`](https://github.com/krambovic/pascalvodka/tree/7a8a3baa574ebd9c496d8cf636e18a6c28cc6b47)
-on `fix/1070-candidate-notes`. Check the checkout before editing. The isolated packaging
-clone points to a local checkout, so verify the fork URL before pushing.
+Continue from `fix/1070-package-notes` on the maintainer's fork. The latest local build
+uses [`4f0e92b`](https://github.com/krambovic/pascalvodka/tree/4f0e92b5f3f2cd45152a6dc65dedfac28a653086)
+on `fix/1070-diagnostics`. Only tests (`1374cfc`) and documentation followed it.
+Check the checkout before editing. The isolated packaging clone points to the local workspace.
+Use the verified fork remote for pushes.
 
 The build is an experimental 0.8.2 candidate. Preview 1 (`9711703`) remains the rollback.
 No in-game run was requested or performed. Do not start the title. No overall FPS, visual quality
@@ -14,26 +14,31 @@ or long-session stability gain has been established.
 
 ## Local candidate and rollback
 
-Use the launcher in `Desktop/vodka-1070-7a8a3ba`. Its portable config selects the matching
-executable and a separate copy of the fork's data and saves in `D:\Pascal1070-Data-7a8a3ba`.
-The original fork folder `Desktop/vodka-1070` remains intact. Both use the fork's existing
-shader and MeshEmu caches on D:. Balanced is still 1080p with FSR, sharpening 0.4,
-a 30 FPS cap and frame generation off. The ZIP is a clean package without private settings,
-saves or the locally installed FSR and SDL runtimes.
+Use `Desktop/vodka-1070-4f0e92b/vodka-launcher.exe`. Its portable config selects the matching
+executable and `D:\Pascal1070-Data-4f0e92b`. All 15 data files matched the previous candidate
+at copy time. These copies can diverge after use. The previous folders `Desktop/vodka-1070-7a8a3ba`
+and `Desktop/vodka-1070` remain intact. All three share the fork's shader and MeshEmu caches on D:.
+Only the executable path and data path changed. Balanced is still 1080p with FSR, sharpening 0.4,
+a 30 FPS cap and frame generation off. GPU timing log is off by default.
 
-The isolated source and ZIP are under `D:\Pascal1070-build\source-7a8a3ba` and its `dist` folder.
-The original workspace's `dist` contains Preview 1. The release executables carry build ID `7a8a3baa574e-20261213153714`. After the checkout changed, the first packaging
-attempt stopped because `frame-report.py` was missing. The clean candidate clone passed release
-checking and packaged those binaries with `-SkipBuild`. The two compiled variants of shadow
-shader `191ecaed66eea3b1` differed under the local compiler. Their sources were unchanged.
-Both variants were taken from the SHA-256 verified Preview 1 archive. Every packaged replacement
-matched Preview 1 byte for byte. The extracted files, shader selection test and local install check passed.
+The isolated source and ZIP are under `D:\Pascal1070-build\source-4f0e92b` and its `dist` folder.
+The original workspace's `dist` still contains Preview 1. Both executables carry build ID
+`4f0e92b5f3f2-20261213164109`. The low-memory build ran from a clean clone with no installer.
+The shader sources and build logic were unchanged. All 169 shader files came from the verified
+`7a8a3ba` ZIP. That archive matched Preview 1, including both variants of `191ecaed66eea3b1`
+whose bytecode previously differed under a local compiler. Only the two executables, README,
+changelog and CSV script differ between the two candidate ZIPs.
+
+All 214 extracted entries matched the new archive. The packaged shadow selection test passed.
+Local FSR and SDL runtimes were copied separately, then the installation check passed.
+The clean ZIP excludes private settings, data, caches and those optional runtimes.
 
 | Artifact | SHA-256 |
 |---|---|
-| vodka.exe | `c187c7855ed8f3d925ede3609b0bdac43be9854282f5e2bc52d9c832ada2ad93` |
-| vodka-launcher.exe | `72cd9c7429ec98d7894e7bd048eb414d7314567067eb830d40a7e526b40404e7` |
-| Candidate ZIP | `d44f02fbb680d9f08ffda5bbbb21dd0389ec4d8d719b724e7f109ccc682d6393` |
+| vodka.exe | `2b2a72cdbad30fc843890bd5500e1f3f2d5cc27bb71bc9dc3bb6fc108270b441` |
+| vodka-launcher.exe | `58cae0ec23fff081f072fc5929054cfd55f889bd1d387e3173da09a4f3d9d64c` |
+| Candidate ZIP (`4f0e92b`) | `d31a08d90b9facbdd36498733e0c254c7f643f8b8e9ad87ba32abb547dfda5e7` |
+| Previous ZIP (`7a8a3ba`) | `d44f02fbb680d9f08ffda5bbbb21dd0389ec4d8d719b724e7f109ccc682d6393` |
 | Preview 1 ZIP | `2662bb3717bcd208f31563b57ffc6cf224c771ae08b3b33bf1c1da78bb748a17` |
 
 ## Changes since Preview 1
@@ -45,8 +50,11 @@ matched Preview 1 byte for byte. The extracted files, shader selection test and 
 | `bbef3bd`, `866f1d9` | Checked recording IDs before writing to the batch and reused GPU addresses from buffer shadows. |
 | `c667d01`, `868d543` | Retained both generations of motion and depth inputs through the GPU fence. Combined the first clear with preparation and reused descriptor and pyramid bindings. |
 | `ae78cbe`, `7a8a3ba` | Added an independent texture readback check and recorded coverage in ISSUES.md and CHANGELOG.md. |
+| `c15eab9`, `7930546` | Reduced upload table size and scoped the MeshEmu barrier to the scratch buffer. |
+| `7a9d33d`, `4f0e92b` | Added optional mesh profiling and fixed the diagnostics dependency. |
+| `1374cfc` | Tested frame generation pool saturation with a delayed queue. Test-only follow-up. |
 
-## Unpackaged MeshEmu changes
+## MeshEmu changes in the current package
 
 The shader derives the output slot from its thread index. Each job now uploads three words
 instead of four. A 256-job table needs 3,088 bytes including the header, down from 4,112.
@@ -62,7 +70,7 @@ The mesh conversion now orders UAV writes to the scratch buffer before indirect 
 using the same buffer barrier as the other argument conversions. It preserves the previous
 rectangle cache invalidation. The new `corner_indirect_consumes_four_sources` test uses
 four simultaneous inputs, scratch growth, invalid records, 15 recordings and GPU statistics.
-Run this ignored test alone with `--nocapture`. Both versions passed. The measured difference
+Run this ignored test alone with `--nocapture`. Both versions passed. Set `LARP_CARD_TIMES=1` for the conversion zone check. The measured difference
 was within the spread of repeated runs. See ISSUES.md for timings and scope.
 
 GPU timing log now separates conversion zones and measures unique job counts at batch
@@ -93,7 +101,7 @@ The launcher GPU timing option works in a normal build.
 
 The machine has an i5-9400F with AVX2, 16 GiB RAM, a GTX 1070 8 GiB on adapter 0,
 driver 582.78 and Windows 11 Pro build 26300. Builds and tests used an SSD.
-The workspace suite and all 44 launcher tests passed. The workspace summary includes a nested
+The workspace suite passed for the package and test follow-up. The unchanged launcher previously passed all 44 tests. The workspace summary includes a nested
 subprocess test. Hardware checks below ran separately from the normal suite.
 
 - MeshEmu returned 7 then 23 groups after resetting the same command list. Duplicate records
