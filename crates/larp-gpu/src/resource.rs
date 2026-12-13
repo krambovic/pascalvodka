@@ -505,6 +505,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::residency::priority::frame_resource(&host.device, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -564,6 +565,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::residency::priority::frame_resource(&host.device, &texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -2462,6 +2464,7 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                crate::residency::priority::committed_texture(&host.device, &t, plain.Flags);
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);

@@ -440,6 +440,7 @@ impl Pass {
             }
         };
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+        crate::residency::priority::frame_resource(device, &made);
         MADE.fetch_add(1, Relaxed);
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),

@@ -1,6 +1,8 @@
 //! Asynchronous paging for committed, read-only textures.
 //! Adapted from iPixzl/larp, a0267cf.
 
+pub(crate) mod priority;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
