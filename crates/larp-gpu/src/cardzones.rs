@@ -101,6 +101,7 @@ use windows::core::Interface;
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
+pub(crate) const MESH_CONVERSION: &str = "layer: mesh argument conversion";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
@@ -213,6 +214,19 @@ pub(crate) struct OnList {
 }
 
 impl OnList {
+    /// Only call after a synchronous test submission has completed.
+    #[cfg(test)]
+    pub(crate) fn conversion_sample(&self) -> (usize, u64) {
+        let m = self.marks();
+        let Some(stamps) = &m.stamps else { return (0, 0) };
+        assert_eq!(m.closed, m.marks.len() + 1);
+        // SAFETY: the completed close resolved every mark plus its end.
+        let ticks = unsafe { std::slice::from_raw_parts(stamps.at, m.closed) };
+        m.marks.iter().zip(ticks.windows(2))
+            .filter(|(mark, _)| mark.name == MESH_CONVERSION)
+            .fold((0, 0), |(n, sum), (_, t)| (n + 1, sum + t[1].saturating_sub(t[0])))
+    }
+
     fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -876,6 +890,8 @@ pub(crate) fn report() {
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
+    let mut conversion_ms = 0.0;
+    let mut conversions = 0;
     // The draws again by the program of their last stage: one pixel
     // program is in many pipelines, each too light for the forty.
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
@@ -894,6 +910,10 @@ pub(crate) fn report() {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            if name == MESH_CONVERSION {
+                conversion_ms += ms(s.ticks) / frames;
+                conversions += s.stretches;
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -979,6 +999,15 @@ pub(crate) fn report() {
         kinds[4],
         kinds[5]
     );
+    let missed = FULL.swap(0, Ordering::Relaxed);
+    let [batches, jobs, slots, full] = crate::meshemu::take_batches();
+    // Recording and GPU completion can straddle different reporting windows.
+    // Keep occupancy independent of the timestamp count.
+    tracing::info!(
+        batches, jobs, slots, full, conversions, missed,
+        conversion_ms = format_args!("{conversion_ms:.4}"),
+        "mesh batch sample"
+    );
     let heaviest: Vec<String> =
         all.iter().take(shown).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -993,7 +1022,7 @@ pub(crate) fn report() {
         queues[0].1,
         queues[1].0,
         queues[1].1,
-        FULL.swap(0, Ordering::Relaxed) as f64 / frames,
+        missed as f64 / frames,
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")

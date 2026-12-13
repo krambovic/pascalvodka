@@ -15078,6 +15078,8 @@ struct Meter {
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
     shown_at_start: Option<u64>,
+    /// Sum over recording workers, including frames below the hitch threshold.
+    pso_wait_us: u64,
     /// [`hitch_read`]'s counters at the present before (`LARP_HITCH_MS`).
     hitch: [u64; HITCH_COUNTERS],
     /// Copy counters for the once-a-second line's carried remainder.
@@ -15101,6 +15103,7 @@ impl Meter {
             presented: None,
             intervals: Vec::new(),
             shown_at_start: None,
+            pso_wait_us: 0,
             hitch: hitch_read(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
@@ -15113,6 +15116,7 @@ impl Meter {
     /// lows across multiple windows even below 20 rendered FPS.
     fn profile_window(&mut self, gpu_busy: f64) {
         use crate::overlay::perf;
+        let pso_wait = std::mem::take(&mut self.pso_wait_us);
         let shown = perf::present_count();
         let Some(before) = self.shown_at_start.replace(shown) else { return };
         if self.intervals.is_empty() {
@@ -15122,6 +15126,7 @@ impl Meter {
         let video = host().and_then(|h| h.video_memory_groups());
         tracing::info!(
             shown = shown.saturating_sub(before),
+            pso_wait_us = ?(hitch_threshold_us() != 0).then_some(pso_wait),
             gpu_busy = format_args!("{gpu_busy:.1}"),
             cpu = ?cpu.map(|v| v.0),
             system_cpu = ?cpu.map(|v| v.1),
@@ -15192,6 +15197,7 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            self.pso_wait_us = self.pso_wait_us.saturating_add(h_us[HITCH_PSO_WAIT]);
             hitch_line(&mut self.hitch, (now - before).as_secs_f64() * 1e3);
             let thresh = hitch_threshold_us();
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {

@@ -2,6 +2,8 @@
 
 ### Candidate changes after Preview 1
 
+- Shrink mesh jobs from 16 to 12 bytes and scope the conversion barrier to the scratch buffer.
+- Report unique mesh jobs, table occupancy, conversion timing and pipeline waits in the optional CSV profile.
 - Reuse MeshEmu source slots, GPU addresses and the corner draw signature. Check recording IDs before reusing scratch data.
 - Cache stage access flags and startup shader exclusions. Live exclusions still apply on each draw.
 - Keep pooled depth and motion inputs through the next MVFG fence. Combine motion preparation with the first clear and reuse pyramid bindings.

@@ -36,6 +36,12 @@ menus. The default 2500-draw filter is a heuristic based on the last second of e
 Historical logs support window FPS summaries. New samples also give interval-weighted base FPS,
 swap-chain presents per second, P95/P99, and 1% lows over at least 100 frames. CPU and queue
 utilization are snapshots. GPU queue activity estimates work submitted by this process.
+The CSV reports `mesh_fill_pct` across retired CPU batches, counting duplicate jobs once
+per batch. `median_mesh_conversion_ms` measures GPU time per frame from conversion through
+the following barrier up to the next recorded zone. This time is included in the layer total.
+Only windows with conversion timestamps and no skipped GPU marks contribute. CPU recording
+and GPU completion may fall in different windows. `pso_worker_ms_per_frame` sums pipeline
+waits across workers, which can overlap. It is omitted when hitch tracking is disabled.
 Collect one configuration per run and keep the comparison route, save, driver and cache state fixed.
 
 Compare three warm 120-second runs plus a cold run. Check driving, vegetation, indoor lighting,

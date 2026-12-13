@@ -37,6 +37,25 @@ def report(rows):
             values = [w[key] for w in windows if key in w]
             if values:
                 result["median_" + key] = round(statistics.median(values), 2)
+        waited = [w for w in windows if w.get("intervals") and "pso_wait_us" in w]
+        if waited:
+            result["pso_worker_ms_per_frame"] = round(
+                sum(w["pso_wait_us"] for w in waited) / sum(len(w["intervals"]) for w in waited) / 1000, 4)
+        batches = [w["batch"] for w in windows if "batch" in w]
+        if batches:
+            count = sum(b["batches"] for b in batches)
+            slots = sum(b["slots"] for b in batches)
+            jobs = sum(b["jobs"] for b in batches)
+            result.update(mesh_batches=count, mesh_jobs=jobs,
+                          mesh_full_batches=sum(b["full"] for b in batches),
+                          gpu_marks_missed=sum(b["missed"] for b in batches))
+            if count and slots:
+                result.update(mesh_jobs_per_batch=round(jobs / count, 2),
+                              mesh_fill_pct=round(100 * jobs / slots, 2))
+            # A full timestamp heap may leave the last zone open until list close.
+            times = [b["conversion_ms"] for b in batches if b["conversions"] and not b["missed"]]
+            if times:
+                result["median_mesh_conversion_ms"] = round(statistics.median(times), 4)
         yield result
 
 
@@ -76,6 +95,12 @@ def parse(lines, min_draws):
             match = re.search(r"mesh-shader draws ([\d.]+), other draws ([\d.]+), dispatches ([\d.]+)", line)
             if match:
                 current.update(zip(("mesh_ms", "draw_ms", "dispatch_ms"), map(float, match.groups())))
+        if current is not None and "mesh batch sample " in line:
+            fields = dict(re.findall(r"\b(\w+)=(\d+(?:\.\d+)?)\b", line))
+            keys = ("batches", "jobs", "slots", "full", "conversions", "missed")
+            if "conversion_ms" in fields and all(fields.get(k, "").isdigit() for k in keys):
+                current["batch"] = {k: int(fields[k]) for k in keys}
+                current["batch"]["conversion_ms"] = float(fields["conversion_ms"])
     return rows
 
 

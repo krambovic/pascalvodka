@@ -143,6 +143,38 @@ pub(crate) const SLOT: u32 = 16;
 /// The host copies one pass can read.
 const SOURCES: usize = 4;
 
+// Record one observation per retired CPU batch. A draw can reuse a slot,
+// so the number of draws alone cannot tell us how full the table was.
+static BATCH_SIZES: [AtomicU64; JOBS as usize + 1] = [const { AtomicU64::new(0) }; JOBS as usize + 1];
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        if crate::cardzones::times() {
+            BATCH_SIZES[self.known.entries.len()].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Batches, distinct jobs, available slots, and full batches since the
+/// last report. Read each bucket once so a concurrent retirement belongs
+/// to just one window, including all its jobs.
+pub(crate) fn take_batches() -> [u64; 4] {
+    batch_totals(BATCH_SIZES.iter().map(|n| n.swap(0, Ordering::Relaxed)))
+}
+
+fn batch_totals(counts: impl Iterator<Item = u64>) -> [u64; 4] {
+    let mut totals = [0; 4];
+    for (size, count) in counts.enumerate() {
+        totals[0] += count;
+        totals[1] += count * size as u64;
+        totals[2] += count * u64::from(JOBS);
+        if size == JOBS as usize {
+            totals[3] = count;
+        }
+    }
+    totals
+}
+
 /// Each job supplies the source index, input word offset and vertices per group.
 /// Thread i writes draw record i, including when that record draws nothing.
 /// A record over the most a dispatch runs is a slot the title has not
@@ -364,6 +396,8 @@ impl Batch {
         unsafe { jobs.cast::<u32>().write_volatile(0) };
         // SAFETY: the list owns the scratch buffer.
         let out = aligned(unsafe { scratch.GetGPUVirtualAddress() })? + base;
+        // The next draw's bind starts its own zone, even on a repeated PSO.
+        crate::cardzones::own(list, crate::cardzones::MESH_CONVERSION);
         // SAFETY: an open list; our root signature and pipeline; live
         // buffers. The sources are read in the common state, ordered after
         // their writers by the title's barrier to execute-indirect (widened
@@ -431,6 +465,16 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::{JOBS, PASCAL_HANGS, SLOT, TABLE};
+
+    #[test]
+    fn occupancy_counts_empty_partial_and_full_tables() {
+        let mut counts = [0; JOBS as usize + 1];
+        assert_eq!(super::batch_totals(counts.into_iter()), [0; 4]);
+        counts[0] = 1;
+        counts[80] = 3;
+        counts[JOBS as usize] = 2;
+        assert_eq!(super::batch_totals(counts.into_iter()), [6, 752, 1536, 2]);
+    }
 
     #[test]
     fn recent_sources_promote_skip_expired_and_evict_in_order() {

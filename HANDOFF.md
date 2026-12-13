@@ -2,8 +2,8 @@
 
 ## Resume here
 
-Continue from `fix/1070-mesh-barrier` on the maintainer's fork. This branch includes
-the compact job table (`c15eab9`) and a buffer barrier for MeshEmu. The local package
+Continue from `fix/1070-mesh-profile` on the maintainer's fork. This branch includes
+the compact job table (`c15eab9`), buffer barrier (`7930546`) and optional profiling. The local package
 still uses [`7a8a3ba`](https://github.com/krambovic/pascalvodka/tree/7a8a3baa574ebd9c496d8cf636e18a6c28cc6b47)
 on `fix/1070-candidate-notes`. Check the checkout before editing. The isolated packaging
 clone points to a local checkout, so verify the fork URL before pushing.
@@ -64,6 +64,13 @@ rectangle cache invalidation. The new `corner_indirect_consumes_four_sources` te
 four simultaneous inputs, scratch growth, invalid records, 15 recordings and GPU statistics.
 Run this ignored test alone with `--nocapture`. Both versions passed. The measured difference
 was within the spread of repeated runs. See ISSUES.md for timings and scope.
+
+GPU timing log now separates conversion zones and measures unique job counts at batch
+retirement. Use `python -B scripts/tests/test_frame_report.py` for the CSV tests.
+The historic log recorded 77.9 draws per pass at 16,384 passes. It cannot establish
+the number of unique jobs. In the last 500 hitch entries the median GPU wait was
+44.35 ms and PSO wait was reported as 0.0 ms throughout. This was an older run with
+FSR 2x generation and a 960x544 render size. It is not a baseline for Balanced.
 
 ## Offline evidence
 

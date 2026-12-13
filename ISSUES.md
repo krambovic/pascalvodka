@@ -3,6 +3,19 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 mesh profiling
+
+**Candidate** on `fix/1070-mesh-profile`, based on `7930546`. The four-source fixture passed
+on the same host with `LARP_CARD_TIMES=0` and `1`. Every measured recording reported
+2,560 unique jobs in 32 batches (31.25% fill) when enabled and no samples when disabled.
+The profiled run measured 163.84 microseconds across 32 conversion zones and 313.44
+microseconds including point draws, medians after four warmups. This workload excludes
+the proxy and scene shaders. GPU test executable SHA-256
+`86df878f013c46e2cf22ef67038eb308568a276c79dcc0beb0ef1d1c01e603a2`.
+
+Four CSV tests passed. Historical output was byte-identical across four groups.
+A live profiled title log is still needed for end-to-end validation.
+
 ## GTX 1070 MeshEmu buffer barrier
 
 **Candidate** on `fix/1070-mesh-barrier`, based on `c15eab9`. The synthetic four-source

@@ -86,7 +86,10 @@ fn corner_indirect_consumes_four_sources() {
         state.corner_close();
         state.corner_place(&list, source, 0, 1).unwrap();
     }
+    state.corner_close();
+    crate::meshemu::take_batches();
     let mut samples = Vec::new();
+    let mut conversion_samples = Vec::new();
     for run in 0..15 {
         if run != 0 {
             list.reset();
@@ -115,6 +118,9 @@ fn corner_indirect_consumes_four_sources() {
                 }
                 // SAFETY: each pass initially sets a compute PSO. Restore the
                 // graphics PSO before fetching each live 16-byte draw record.
+                if i == 0 {
+                    crate::cardzones::own(&list, "synthetic point draws");
+                }
                 unsafe {
                     if i == 0 {
                         l.SetPipelineState(&pso);
@@ -122,6 +128,21 @@ fn corner_indirect_consumes_four_sources() {
                     l.ExecuteIndirect(sig, 1, &batch.scratch, at, None, 0);
                 }
             }
+        }
+        state.corner_close();
+        let metrics = crate::meshemu::take_batches();
+        if crate::cardzones::times() {
+            assert_eq!(
+                metrics,
+                [
+                    PASSES as u64,
+                    (PASSES * DRAWS) as u64,
+                    (PASSES * 256) as u64,
+                    0
+                ]
+            );
+        } else {
+            assert_eq!(metrics, [0; 4]);
         }
         // SAFETY: both timestamp slots and the statistics query are complete
         // before resolution. Their destination ranges do not overlap.
@@ -141,6 +162,16 @@ fn corner_indirect_consumes_four_sources() {
         list.note_gpu_work();
         list.close();
         host.execute(&[&list]);
+        if crate::cardzones::times() {
+            let (zones, ticks) = list.zones.conversion_sample();
+            // The first recording includes the three consecutive priming
+            // passes in the first conversion zone.
+            assert_eq!(zones, PASSES);
+            assert!(ticks > 0);
+            if run >= 4 {
+                conversion_samples.push(ticks as f64 * 1e6 / hz as f64);
+            }
+        }
         // SAFETY: execute waits for completion. Read owned copies before unmapping.
         let ([start, end], counts) = unsafe {
             let mut mapped = std::ptr::null_mut();
@@ -157,6 +188,13 @@ fn corner_indirect_consumes_four_sources() {
         }
     }
     list.release();
+    if !conversion_samples.is_empty() {
+        conversion_samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "Conversion zones median {:.2} us",
+            conversion_samples[conversion_samples.len() / 2]
+        );
+    }
     samples.sort_by(f64::total_cmp);
     eprintln!(
         "{PASSES} conversions x {DRAWS} draws, GPU median {:.2} us",
