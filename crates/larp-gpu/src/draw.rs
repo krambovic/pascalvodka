@@ -714,6 +714,15 @@ impl Asker {
     }
 }
 
+/// Table entries in shader order. The fallback scan already knows each
+/// slot is declared, so it can resolve the descriptor without searching the
+/// full resource list again. Never cache live descriptor values across draws.
+fn ambient_slots(used: &[UsedResource], kind: ResourceType) -> impl Iterator<Item = (u8, u32)> + '_ {
+    used.iter()
+        .filter(move |u| u.kind == kind && u.root == RootType::Table)
+        .map(|u| (u.slot, u.table_offset_dwords))
+}
+
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 /// Inline MRU span entries in a [`Memo`], matching any `[address, end)` inside
@@ -5511,10 +5520,7 @@ impl State {
             let view = crate::descriptor::view(table + u64::from(offset / 8) * 32)?;
             Some((view, word, host))
         };
-        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
-            t.used.iter().find(|u| {
-                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
-            })?;
+        let resolve_slot = |(slot, offset): (u8, u32)| {
             let (view, index, host) = at_slot(slot, offset)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
             let resource = match view {
@@ -5526,6 +5532,8 @@ impl State {
             let desc = unsafe { res.GetDesc() };
             Some((desc, host.gpu_handle(index)))
         };
+        // A fixed slot still needs its declaration checked before access.
+        let entry = |kind, at| ambient_slots(&t.used, kind).find(|&slot| slot == at).and_then(resolve_slot);
         // A depth-stencil texture's view of its stencil plane is no depth.
         let stencil_at = |(slot, offset): (u8, u32)| {
             let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
@@ -5564,11 +5572,9 @@ impl State {
         };
         // The first entry of `kind` the program reads whose resource fits.
         let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
-            t.used
-                .iter()
-                .filter(|u| u.kind == kind && u.root == RootType::Table)
-                .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
-                .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
+            ambient_slots(&t.used, kind)
+                .filter(|&at| kind != ResourceType::Srv || !stencil_at(at))
+                .filter_map(resolve_slot)
                 .find(|(d, _)| fits(d))
         };
         // Variants of the miss program bind the rays' image elsewhere than
@@ -5611,12 +5617,7 @@ impl State {
         let depth = match role {
             Role::Resolve => (if stencil_at(DEPTH) { None } else { entry(ResourceType::Srv, DEPTH) }).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
-                t.used
-                    .iter()
-                    .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
-                    .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
-                    .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
-                    .find(|(d, _)| depth_like(d) && size == Some((d.Width, d.Height)))
+                scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
             Role::Miss => {
                 let of = image.as_ref().map(|(d, _)| *d);
@@ -5659,7 +5660,7 @@ impl State {
                         .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
                         .map(|u| {
                             let at = (u.slot, u.table_offset_dwords);
-                            match entry(u.kind, at) {
+                            match resolve_slot(at) {
                                 Some((d, _)) => format!("{:?}{:?} {}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.Format.0, d.Dimension.0),
                                 None => format!("{:?}{:?} -", u.kind, at),
                             }
@@ -5682,7 +5683,7 @@ impl State {
                     .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
                     .map(|u| {
                         let at = (u.slot, u.table_offset_dwords);
-                        match entry(u.kind, at) {
+                        match resolve_slot(at) {
                             Some((d, _)) => {
                                 format!("{:?}{:?} {}x{}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Dimension.0)
                             }
@@ -9713,6 +9714,31 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_scan_keeps_table_kind_order_and_live_values() {
+        let used = |kind, root, slot, table_offset_dwords| UsedResource {
+            kind, root, slot, table_offset_dwords, lower_bound: 0, stride: 8, dwords: 8, user_data: 0,
+        };
+        use ResourceType::{Srv, Uav};
+        use RootType::{Descriptor, Table};
+        let entries = [
+            used(Srv, Descriptor, 0, 40),
+            used(Uav, Table, 0, 40),
+            used(Srv, Table, 1, 16),
+            used(Srv, Table, 0, 24),
+            used(Srv, Table, 0, 48),
+            used(Srv, Table, 0, 48),
+        ];
+        assert_eq!(ambient_slots(&entries, Srv).collect::<Vec<_>>(), [(1, 16), (0, 24), (0, 48), (0, 48)]);
+        assert_eq!(ambient_slots(&entries, Uav).collect::<Vec<_>>(), [(0, 40)]);
+        assert!(!ambient_slots(&entries, Srv).any(|at| at == (0, 40)));
+        let first = |live| ambient_slots(&entries, Srv)
+            .filter(|&at| at != (1, 16)) // stencil
+            .find(|&at| live || at != (0, 24));
+        assert_eq!(first(false), Some((0, 48)));
+        assert_eq!(first(true), Some((0, 24)));
+    }
 
     #[test]
     fn mesh_counters_preserve_totals_across_concurrent_drains() {

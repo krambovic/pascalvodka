@@ -3,6 +3,22 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## Ambient descriptor scan
+
+**Candidate** against `fe646d4`. Resolve and reflection fallbacks now walk the shader
+resource declarations once in order. The fixed slots still require a matching declaration.
+Descriptors, stencil views and dimensions are checked live on every dispatch. For N
+distinct matching declarations and a full scan, the former nested lookup could inspect
+N(N+1)/2 extra declarations. Historical fallback diagnostics showed 45 table entries
+including multiple kinds. They do not measure CPU time.
+
+A standalone model produced the same first matching slot in 50,000 synthetic comparisons
+covering mixed roots, kinds, duplicates, stencil rejection, missing views and no matches.
+The focused unit test also checks changed availability on a second lookup. Actual descriptor
+heap contents and frame cost remain unverified. Local comparison SHA-256
+`ed9c147f64f3eb26b21bbfba3f95cb589ed7b9754ef3eed2753f564d809f43c3`.
+GPU regression test SHA-256 `852b01664c309c9b446b5d4abfd95592de1934827d79fb8c3f5d6ad65bbb63fe`.
+
 ## Main render thread counters
 
 **Candidate** against `eee015e`. MeshEmu corner draws and omitted far shadow draws

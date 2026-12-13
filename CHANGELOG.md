@@ -2,6 +2,7 @@
 
 ### Candidate changes after Preview 1
 
+- Avoid repeated declaration scans when locating reflection and diffuse depth inputs.
 - Reduce contention between threads counting mesh draws and skipped shadow cascades.
 - Parallelize screen radiance capture and share reflection samples on the GTX 1070.
 - Reuse shared lighting data in the GTX 1070 ambient mean, gather and resolve shaders.
