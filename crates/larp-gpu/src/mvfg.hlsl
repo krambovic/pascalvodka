@@ -69,9 +69,31 @@ float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscal
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
-[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+#ifdef MVFG_TILE
+// Each 8x8 group needs a two-texel halo for the edge search. The complete
+// group participates, including lanes outside a partial last tile.
+groupshared float tileDepth[144];
+groupshared float2 tileMotion[144];
+int tileIndex(int2 local) { return (local.y + 2) * 12 + local.x + 2; }
+#define PREP_DEPTH(q) tileDepth[tileIndex((q) - origin)]
+#define PREP_MOTION(q) tileMotion[tileIndex((q) - origin)]
+#else
+#define PREP_DEPTH(q) rzB(q)
+#define PREP_MOTION(q) mB(q)
+#endif
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const int2 o = int2(id.xy);
+#ifdef MVFG_TILE
+    const int2 origin = o & ~7;
+    for (uint k = lane; k < 144; k += 64)
+    {
+        const int2 src = origin + int2(k % 12, k / 12) - 2;
+        tileDepth[k] = rzB(src);
+        tileMotion[k] = mB(src);
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
     float bd = -1.0;
@@ -80,11 +102,11 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
         for (int dx = -1; dx <= 1; ++dx)
         {
             const int2 q = o + int2(dx, dy);
-            const float d = rzB(q);
+            const float d = PREP_DEPTH(q);
             if (d > bd)
             {
                 bd = d;
-                bm = mB(q);
+                bm = PREP_MOTION(q);
             }
         }
     // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
@@ -100,8 +122,8 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
         for (int i = 0; i < 17; ++i)
         {
             const int2 q = o + (i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)));
-            ms[i] = mB(q);
-            ds[i] = rzB(q);
+            ms[i] = PREP_MOTION(q);
+            ds[i] = PREP_DEPTH(q);
             if (i > 0 && max(ds[i], 0.0) < fd)
             {
                 fd = max(ds[i], 0.0);

@@ -444,6 +444,14 @@ pub fn prepare() -> Vec<String> {
         });
     }
     let ((generator, start), asked) = (wanted(), asked());
+    // Reuse the same device and OnceLock as the first generated frame. Run
+    // during loading only if MVFG is selected and actually available.
+    if start > 0 && matches!(generator, Generator::Mvfg)
+        && std::env::var("LARP_MVFG_PREWARM").as_deref() == Ok("1")
+    {
+        let ready = crate::mvfg::interface_ready();
+        lines.push(format!("MVFG loading-time pipeline preparation: ready={ready}"));
+    }
     let name = generator.name();
     lines.push(format!(
         "frame generation {}; changed in the layer's menu, made at the first present it is on for",

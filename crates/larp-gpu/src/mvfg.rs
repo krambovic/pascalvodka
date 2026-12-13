@@ -148,6 +148,20 @@ fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
+fn pass_source(pass: usize, tiled: bool) -> String {
+    let variant = if tiled && pass == 1 { "#define MVFG_TILE 1\n" } else { "" };
+    format!("#define PASS {pass}\n{variant}{SOURCE}")
+}
+
+#[cfg(test)]
+#[test]
+fn compile_motion_preparation_variants() {
+    for tiled in [false, true] {
+        let source = pass_source(1, tiled);
+        crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+    }
+}
+
 impl Shared {
     fn new(device: &ID3D12Device) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
@@ -216,8 +230,9 @@ impl Shared {
         };
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
+        let tiled = std::env::var("LARP_MVFG_FAST").as_deref() == Ok("1");
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let source = pass_source(pass, tiled);
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
@@ -231,7 +246,7 @@ impl Shared {
             .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
             pipelines.push(pso);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        tracing::info!(tiled, ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
