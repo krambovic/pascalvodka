@@ -101,8 +101,8 @@ impl Record {
     /// `at` points at a whole subobject of type `kind`, `size` bytes long.
     pub(crate) unsafe fn subobject(&mut self, kind: u32, at: *const u8, size: usize) {
         let Some(state) = &mut self.state else { return };
-        let mut data = Vec::new();
-        if kind == INPUT_LAYOUT {
+        let data = if kind == INPUT_LAYOUT {
+            let mut data = Vec::new();
             // SAFETY: an input layout's description lies at +8; its
             // elements and their names are the title's, alive for the call.
             unsafe {
@@ -128,20 +128,25 @@ impl Record {
                     }
                 }
             }
+            Cow::Owned(data)
         } else {
+            // Only input layouts need repacking. Copy plain fields straight into the record.
             // SAFETY: the caller's subobject; its data begins at +4.
-            data.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
-        }
+            Cow::Borrowed(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) })
+        };
+        state.reserve(8 + data.len());
         state.extend_from_slice(&kind.to_le_bytes());
         state.extend_from_slice(&(data.len() as u32).to_le_bytes());
         state.extend_from_slice(&data);
     }
 
     fn body(&self) -> Vec<u8> {
-        let mut body = vec![self.count];
+        let state = self.state.as_deref().unwrap_or_default();
+        let mut body = Vec::with_capacity(2 + self.shaders.len() + state.len());
+        body.push(self.count);
         body.extend_from_slice(&self.shaders);
         body.push(u8::from(self.state.is_some()));
-        body.extend_from_slice(self.state.as_deref().unwrap_or_default());
+        body.extend_from_slice(state);
         body
     }
 }
@@ -928,6 +933,23 @@ mod stream_tests {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    #[test]
+    fn plain_subobjects_preserve_cache_bytes_after_the_stream_is_reused() {
+        let mut record = Record::new(true);
+        let mut expected = vec![0, 1]; // No shaders, stream present.
+        let mut source = [0u8; 336];
+        for (kind, fill) in [(9u32, 0x2a), (8, 0xa5), (9, 0x49)] {
+            let (size, _) = super::super::subobject(kind).unwrap();
+            source[..4].copy_from_slice(&kind.to_le_bytes());
+            source[4..size].fill(fill);
+            // SAFETY: the buffer contains a complete inline subobject of this kind.
+            unsafe { record.subobject(kind, source.as_ptr(), size) };
+            expected.extend(subobject(kind, &source[4..size]));
+        }
+        source.fill(0);
+        assert_eq!(record.body(), expected);
     }
 
     #[test]
