@@ -1015,31 +1015,62 @@ uint pack(float3 c) {
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
 #ifdef RAISE_1070
-groupshared float4 tile_red[16], tile_green[16], tile_blue[16];
+groupshared float4 tile_red[36], tile_green[36], tile_blue[36];
+groupshared float tile_pz[36];
+groupshared float tile_z[324];
+float3 seen_z(int2 p, float2 size, float z) {
+    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+}
 #endif
 [RootSignature(RS)]
+#ifdef RAISE_1070
+[numthreads(16, 16, 1)]
+#else
 [numthreads(8, 8, 1)]
+#endif
 void raise(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 group : SV_GroupID) {
     float2 size = float2(width, height);
 #ifdef RAISE_1070
     // Include the lowest dither offset with a small rounding margin.
     // Clamp the loads, not the tile origin: edge slots can repeat a point.
-    int2 origin = int2(floor((float2(group.xy * 8) + 0.5) / size * float2(PX, PY) - 0.751));
-    if (li < 16) {
-        int2 q = clamp(origin + int2(li & 3, li >> 2), int2(0, 0), int2(PX, PY) - 1);
+    int2 origin = int2(floor((float2(group.xy * 16) + 0.5) / size * float2(PX, PY) - 0.751));
+    if (li < 36) {
+        int2 q = clamp(origin + int2(li % 6, li / 6), int2(0, 0), int2(PX, PY) - 1);
         uint a = (q.y * PX + q.x) * 3;
         tile_red[li] = points[a];
         tile_green[li] = points[a + 1];
         tile_blue[li] = points[a + 2];
+        tile_pz[li] = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+    }
+    int2 z_origin = int2(group.xy * 16) - 1;
+    {
+        int2 zp = clamp(z_origin + int2(li % 18, li / 18), int2(0, 0), int2(size) - 1);
+        tile_z[li] = min(near / max(depth.Load(int3(zp, 0)), 1e-7), 1000.0);
+    }
+    if (li < 68) {
+        uint zi = li + 256;
+        int2 zp = clamp(z_origin + int2(zi % 18, zi / 18), int2(0, 0), int2(size) - 1);
+        tile_z[zi] = min(near / max(depth.Load(int3(zp, 0)), 1e-7), 1000.0);
     }
     // Even lanes outside the last partial group must reach this barrier.
     GroupMemoryBarrierWithGroupSync();
 #endif
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
+#ifdef RAISE_1070
+    uint2 lp = uint2(li & 15, li >> 4) + 1;
+    uint zi0 = lp.y * 18 + lp.x;
+    float3 c = seen_z(p, size, tile_z[zi0]);
+    float3 l = seen_z(p + int2(-1, 0), size, tile_z[zi0 - 1]);
+    float3 r = seen_z(p + int2(1, 0), size, tile_z[zi0 + 1]);
+    float3 u = seen_z(p + int2(0, -1), size, tile_z[zi0 - 18]);
+    float3 d = seen_z(p + int2(0, 1), size, tile_z[zi0 + 18]);
+#else
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+#endif
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -1076,16 +1107,19 @@ void raise(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 group 
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
-        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
 #ifdef RAISE_1070
         int2 offset = g0 + int2(k & 1, k >> 1) - origin;
-        uint slot = offset.y * 4 + offset.x;
+        uint slot = offset.y * 6 + offset.x;
+        float z = tile_pz[slot];
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         sr += w * tile_red[slot];
         sg += w * tile_green[slot];
         sb += w * tile_blue[slot];
 #else
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
@@ -1096,7 +1130,8 @@ void raise(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 group 
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    float3 cell_mean = cells[CELLS].rgb;
+    found = lerp(found, cell_mean, 0.2) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     // No colour runs away on its own (`hue`).
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
@@ -1130,7 +1165,10 @@ void raise(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 group 
     // title's own light, steady, is kept instead of an estimate that follows
     // what the screen shows (driving, 7/12); the top above stays whole, for
     // rooms by day lit by the sky the rays find through walls.
-    float3 now = max(was, found * least * lit_share());
+    float cm = dot(max(cell_mean, 0.0), LUMA);
+    cm = isnan(cm) || isinf(cm) ? 0.0 : cm;
+    float lit_s = knee > 0.0 ? knee / (knee + cm) : 1.0;
+    float3 now = max(was, found * least * lit_s);
     // A floor of its own, not from the screen (`night`): a place outdoors at
     // night that nothing on the screen lights was left black (7/12, by the
     // canal behind Jason's house). Faintly cool, as moonlight; shaded in the
@@ -1214,10 +1252,10 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-// The first and last lanes span at most 7 / 4.8 + 0.501 < 2 grid
+// The first and last lanes of a 16x16 group span at most 15 / 4.8 + 0.501 < 4 grid
 // intervals per axis including dither. Flooring and adding the second
-// bilinear neighbor therefore needs at most four slots. Constant lighting
-// skips gather, so its points must never be prefetched.
+// bilinear neighbor therefore needs at most six slots per axis (36 total). Constant
+// lighting skips gather, so its points must never be prefetched.
 fn can_tile_raise([w, h]: [u32; 2], constant: f32) -> bool {
     constant == 0.0 && w >= 768 && h >= 432
 }
@@ -1228,8 +1266,11 @@ impl Pass {
         self.reflect_tiled.as_ref().filter(|_| w >= 400 && h >= 225).unwrap_or(&self.reflect)
     }
 
-    fn raise_for(&self, size: [u32; 2], constant: f32) -> &ID3D12PipelineState {
-        self.raise_tiled.as_ref().filter(|_| can_tile_raise(size, constant)).unwrap_or(&self.raise)
+    fn raise_for(&self, size: [u32; 2], constant: f32) -> (&ID3D12PipelineState, [u32; 2]) {
+        match self.raise_tiled.as_ref().filter(|_| can_tile_raise(size, constant)) {
+            Some(pso) => (pso, [16, 16]),
+            None => (&self.raise, [8, 8]),
+        }
     }
 }
 
@@ -1865,8 +1906,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     GATHERED.store(true, Ordering::Relaxed);
                     gathered_for(views, false);
                 }
-                let raise = pass.raise_for(views.depth_size, constant);
-                run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                let (raise, [rx, ry]) = pass.raise_for(views.depth_size, constant);
+                run(raise, views.size[0].div_ceil(rx), views.size[1].div_ceil(ry), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
