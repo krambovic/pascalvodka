@@ -2,8 +2,8 @@
 
 ## Resume here
 
-Continue from `fix/1070-mesh-profile` on the maintainer's fork. This branch includes
-the compact job table (`c15eab9`), buffer barrier (`7930546`) and optional profiling. The local package
+Continue from `fix/1070-diagnostics` on the maintainer's fork. This branch includes
+the compact job table (`c15eab9`), buffer barrier (`7930546`) and optional profiling (`7a9d33d`). The local package
 still uses [`7a8a3ba`](https://github.com/krambovic/pascalvodka/tree/7a8a3baa574ebd9c496d8cf636e18a6c28cc6b47)
 on `fix/1070-candidate-notes`. Check the checkout before editing. The isolated packaging
 clone points to a local checkout, so verify the fork URL before pushing.
@@ -71,6 +71,14 @@ The historic log recorded 77.9 draws per pass at 16,384 passes. It cannot establ
 the number of unique jobs. In the last 500 hitch entries the median GPU wait was
 44.35 ms and PSO wait was reported as 0.0 ms throughout. This was an older run with
 FSR 2x generation and a 960x544 render size. It is not a baseline for Balanced.
+
+## Diagnostic build
+
+A supplemental check exposed an unresolved `larp_core` import in `askwhy.rs` (E0433).
+The GPU crate now enables the existing workspace dependency only with `diagnostics`.
+Both `cargo check --release --locked -p larp --features diagnostics` and
+`cargo test --locked -p larp-gpu --features diagnostics` passed (598 passed, 23 ignored).
+The launcher GPU timing option works in a normal build.
 
 ## Offline evidence
 
