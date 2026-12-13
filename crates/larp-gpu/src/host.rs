@@ -5360,6 +5360,16 @@ enum Late {
     Signal(crate::fence::FenceRef, u64),
 }
 
+/// Graphics sends wait for the newest live compute flight regardless of
+/// what it touches. Write marks and other signals are not flight ends.
+fn newest_compute_fence(items: &[Late], done: u64, waited: u64) -> Option<u64> {
+    let floor = done.max(waited);
+    items.iter().rev().find_map(|item| match item {
+        Late::Run(f) if f.queue == crate::queues::COMPUTE && f.fence > floor => Some(f.fence),
+        _ => None,
+    })
+}
+
 struct Line {
     line: Vec<Late>,
     /// The title memory the flights' shaders and read-backs may write
@@ -9095,11 +9105,11 @@ impl Host {
         let declared: Vec<Declared> =
             back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
         // The compute flights in the air the sends below go behind
-        // ([`Host::graphics_send`]): the newest, and the host copies they
-        // name (`None`: one of them is not known). Taken before the order of
+        // ([`Host::graphics_send`]): the newest, and for diagnostics the host
+        // copies they name (`None`: unknown). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
         let air = self
-            .flights(crate::queues::COMPUTE, 0, |flights, waited| {
+            .compute_send_info(None, |flights, waited| {
                 let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
                 let latest = live.last()?.0;
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
@@ -9112,8 +9122,7 @@ impl Host {
                     }
                 }
                 Some((latest, named))
-            })
-            .flatten();
+            });
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -10363,20 +10372,23 @@ impl Host {
         latest > floor.max(done)
     }
 
+    /// Sample completion and the other queue's wait before taking the line lock.
+    fn flight_bounds(&self, of: usize, floor: u64) -> Option<(u64, u64)> {
+        let latest = self.signalled[of].load(Ordering::Acquire);
+        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
+        // SAFETY: a plain query.
+        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let floor = floor.max(done);
+        (latest > floor).then_some((floor, waited))
+    }
+
     /// The flights of host queue `of` the card may still be running whose
     /// fence value is above `floor`, oldest first, each with what it
     /// touches (`None`: not known), given to `f` under the line's lock,
     /// with the value of `of`'s fence the other queue was told to wait for
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
-        let latest = self.signalled[of].load(Ordering::Acquire);
-        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
-        let floor = floor.max(done);
-        if latest <= floor {
-            return None;
-        }
+        let (floor, waited) = self.flight_bounds(of, floor)?;
         let line = line();
         let flights: Vec<(u64, Option<&Touch>)> = line
             .line
@@ -10392,6 +10404,21 @@ impl Host {
         Some(f(&flights, waited))
     }
 
+    /// Only diagnostics distinguish a named dependency from a possible
+    /// heap read. Otherwise keep pending touches lazy and take just the
+    /// fence, using the same conservative classification as an unknown touch.
+    fn compute_send_info<D>(
+        &self,
+        unknown: D,
+        diagnose: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> Option<(u64, D)>,
+    ) -> Option<(u64, D)> {
+        if cfg!(feature = "diagnostics") {
+            return self.flights(crate::queues::COMPUTE, 0, diagnose).flatten();
+        }
+        let (done, waited) = self.flight_bounds(crate::queues::COMPUTE, 0)?;
+        newest_compute_fence(&line().line, done, waited).map(|fence| (fence, unknown))
+    }
+
     /// Before a send of the layer's to the graphics queue (title bytes,
     /// textures, tile mappings, copies on the card): behind every compute
     /// flight in the air, as what the title's shaders read through views
@@ -10401,12 +10428,12 @@ impl Host {
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+        let decided = self.compute_send_info(true, |flights, waited| {
             let live = |fence| fence > waited;
             let latest = flights.iter().rev().find(|f| live(f.0))?.0;
             Some((latest, flights.iter().any(|(fence, t)| live(*fence) && t.is_none_or(&touches))))
         });
-        if let Some(Some((latest, named))) = decided {
+        if let Some((latest, named)) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
             if self.order(crate::queues::GRAPHICS, latest, why) && !named {
                 crate::queues::untold_send(kind);
@@ -18225,6 +18252,58 @@ mod lazy_touch_and_submit_tests {
             linear_push_declared(&mut linear_fuzz, key, range);
         }
         assert_eq!(fast_fuzz, linear_fuzz);
+    }
+
+    #[test]
+    fn compute_send_fence_matches_live_flights_without_building_touches() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let run = |queue, fence| Late::Run(Flight {
+            number: fence,
+            queue,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: Some(FlightTouch::Pending {
+                noted: PreludeNotes::default(),
+                from: 0,
+                built: std::sync::OnceLock::new(),
+            }),
+            layers: Vec::new(),
+            sent_at: Default::default(),
+        });
+        let items = [
+            run(GRAPHICS, 11),
+            run(COMPUTE, 3),
+            Late::Write(0, crate::queue::Written::Value(1), 8, 2),
+            run(COMPUTE, 7),
+            Late::Write(0, crate::queue::Written::Value(2), 8, 6),
+            run(GRAPHICS, 12),
+        ];
+        for end in 0..=items.len() {
+            let prefix = &items[..end];
+            for done in [0, 2, 3, 6, 7, u64::MAX] {
+                for waited in [0, 3, 5, 7, 9] {
+                    let mut expected = None;
+                    for item in prefix {
+                        if let Late::Run(f) = item
+                            && f.queue == COMPUTE && f.fence > done && f.fence > waited
+                        {
+                            expected = Some(f.fence);
+                        }
+                    }
+                    assert_eq!(newest_compute_fence(prefix, done, waited), expected);
+                }
+            }
+        }
+        for item in &items {
+            if let Late::Run(f) = item {
+                assert!(matches!(&f.touch, Some(FlightTouch::Pending { built, .. }) if built.get().is_none()));
+            }
+        }
     }
 
     #[test]
