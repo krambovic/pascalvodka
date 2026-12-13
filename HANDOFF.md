@@ -1,6 +1,32 @@
 # GTX 1070 handoff · 2026-12-13
 
-## Latest checkpoint (2026-12-13, 20:34 UTC)
+## Latest checkpoint (2026-12-13, local main)
+
+Resumed from `8909e54`. Keep the boundaries and build instructions below.
+The previous pause and the first two next-work items are superseded.
+All commits remain local. No title, launcher, installer, packaging or push.
+
+- `5bb4a35` limits recoverable mip readback failures to recording before
+  submission or mapping after completion. A failed fence signal or event
+  registration after submission now takes the fatal GPU path before the
+  destination can be dropped or the allocator reused.
+- `83b97a4` captures the Windows error on WAIT_FAILED for both watchdog
+  and fallback waits. The two queue timing threads have separate waits.
+- `e0d6ee2` checks Texture2D UAV mip and plane at words 2 and 3. The new
+  regression failed on the old predicate with nonzero inactive words and
+  now passes. Gemini remains at `dcaa8f9`. HLSL and bindings are unchanged.
+- Offline single-threaded larp-gpu library run **621 passed, 0 failed,
+  27 ignored**. Release check with diagnostics and git diff --check passed.
+  No driver fault was injected. No new GPU timings or in-title validation.
+  The earlier portable and synthetic results belong to earlier revisions.
+
+Next, cover post-submit failures with an isolated fault-injection test.
+Recheck Gemini status before shader integration and retain the output and
+timing requirements from items 3 and 4 below.
+
+AI assistance: Codex · GPT-6 · implementation and offline checks
+
+## Previous checkpoint (2026-12-13, 20:34 UTC)
 
 **Work is paused at the maintainer's request.** All six Codex subagents have
 finished or been stopped; no further Codex work or recurring checks were started.
