@@ -226,7 +226,23 @@ static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 fn needs_room(pool: &Pool) -> bool {
     pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
-        && pool.heaps.iter().flatten().flat_map(|h| h.free.values()).map(|n| n / MOST).sum::<u64>() < 2
+        && !has_upload_reserve(pool.heaps.iter().flatten().map(|h| (h.free_bytes, &h.free)))
+}
+
+fn has_upload_reserve<'a>(heaps: impl Iterator<Item = (u64, &'a BTreeMap<u64, u64>)>) -> bool {
+    let mut pieces = 0;
+    for (bytes, ranges) in heaps {
+        if bytes < MOST {
+            continue;
+        }
+        for len in ranges.values() {
+            pieces += len / MOST;
+            if pieces >= 2 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn request_growth(device: &ID3D12Device) {
@@ -311,6 +327,29 @@ fn retire_uploads(heaps: Vec<Heap>) {
     }
 }
 
+/// Only walk a free tree if the heap has enough bytes and can beat the
+/// current candidate. Equal totals keep the first heap, as before.
+fn fullest_fit<'a>(
+    heaps: impl Iterator<Item = (usize, u64, &'a BTreeMap<u64, u64>)>,
+    len: u64,
+) -> Option<(usize, u64, u64)> {
+    let mut best = None;
+    let mut best_free = u64::MAX;
+    for (i, free_bytes, ranges) in heaps {
+        if free_bytes < len || free_bytes >= best_free {
+            continue;
+        }
+        if let Some((&at, &n)) = ranges.iter().find(|&(_, &n)| n >= len) {
+            best = Some((i, at, n));
+            if free_bytes == len {
+                break;
+            }
+            best_free = free_bytes;
+        }
+    }
+    best
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -330,17 +369,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        let heaps = pool.heaps.iter().enumerate().filter_map(|(i, slot)| {
+            let h = slot.as_ref()?;
+            Some((i, h.free_bytes, &h.free))
+        });
+        if let Some((i, at, n)) = fullest_fit(heaps, len)
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.remove(&at);
@@ -533,6 +566,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fragmented_heap_search_matches_exhaustive_first_fit_and_reserve() {
+        let mut seed = 0x1070_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            u64::from(seed >> 16)
+        };
+        for _ in 0..256 {
+            let heaps: Vec<_> = (0..next() % 32).map(|i| {
+                let mut free = BTreeMap::new();
+                let mut at = 0;
+                for _ in 0..next() % 12 {
+                    let n = (1 + next() % 8) * (MOST / 4);
+                    if at + n > HEAP { break; }
+                    free.insert(at, n);
+                    at += n + STEP;
+                }
+                (i as usize * 2, free.values().sum::<u64>(), free)
+            }).collect();
+            let iter = || heaps.iter().map(|(i, bytes, free)| (*i, *bytes, free));
+            for len in [STEP, MOST / 4, MOST / 2, MOST, HEAP] {
+                let expected = iter().filter_map(|(i, total, free)| {
+                    let (&at, &n) = free.iter().find(|&(_, &n)| n >= len)?;
+                    Some((total, i, at, n))
+                }).min_by_key(|r| r.0).map(|(_, i, at, n)| (i, at, n));
+                assert_eq!(fullest_fit(iter(), len), expected);
+            }
+            let count = iter().flat_map(|(_, _, f)| f.values()).map(|n| n / MOST).sum::<u64>();
+            assert_eq!(has_upload_reserve(iter().map(|(_, size, f)| (size, f))), count >= 2);
+        }
+    }
+
+    #[test]
+    fn exact_fit_stops_after_first_tie_and_fragments_do_not_form_a_reserve() {
+        let split = BTreeMap::from([(0, MOST / 2), (MOST, MOST / 2)]);
+        let exact = BTreeMap::from([(STEP, MOST)]);
+        let heaps = [(0, MOST, &split), (2, MOST, &exact), (3, MOST, &exact)];
+        let mut seen = 0;
+        let found = fullest_fit(heaps.into_iter().inspect(|_| seen += 1), MOST);
+        assert_eq!(found, Some((2, STEP, MOST)));
+        assert_eq!(seen, 2);
+        assert!(!has_upload_reserve([(MOST, &split), (MOST, &exact)].into_iter()));
+        assert!(has_upload_reserve([(2 * MOST, &BTreeMap::from([(0, 2 * MOST)]))].into_iter()));
+    }
+
+    #[test]
     fn upload_growth_does_not_gate_other_heap_kinds_or_uncoordinated_requests() {
         let result = take_or_grow(Kind::Upload, true, || None, || {
             // Simulate a driver callback while the upload heap is being created.
@@ -683,7 +761,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = size.max(1).next_multiple_of(STEP);
+    let len = size.max(1).checked_next_multiple_of(STEP)?;
     if len > MOST {
         return None;
     }
