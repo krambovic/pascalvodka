@@ -2101,13 +2101,29 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 const DRAW_COUNTER_SHARDS: usize = 16;
 
 #[repr(align(128))]
+#[derive(Default)]
 struct DrawCounterShard {
     drawn: AtomicU64,
     dispatched: AtomicU64,
+    corners: AtomicU64,
+    shadows_left_out: AtomicU64,
+}
+
+impl DrawCounterShard {
+    #[inline]
+    fn corner(&self) {
+        self.corners.fetch_add(1, Ordering::Relaxed);
+        self.drawn.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 static DRAW_COUNTERS: [DrawCounterShard; DRAW_COUNTER_SHARDS] = [const {
-    DrawCounterShard { drawn: AtomicU64::new(0), dispatched: AtomicU64::new(0) }
+    DrawCounterShard {
+        drawn: AtomicU64::new(0),
+        dispatched: AtomicU64::new(0),
+        corners: AtomicU64::new(0),
+        shadows_left_out: AtomicU64::new(0),
+    }
 }; DRAW_COUNTER_SHARDS];
 
 #[inline]
@@ -2137,9 +2153,14 @@ fn inc_dispatched() {
     my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Mesh draws to far shadow cascades left out since the last frame line
-/// ([`State::far_shadow_mesh`]).
-static SHADOW_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+/// Lifetime count, read only on the sparse MeshEmu progress lines.
+pub(crate) fn corner_draws() -> u64 {
+    DRAW_COUNTERS.iter().map(|s| s.corners.load(Ordering::Relaxed)).sum()
+}
+
+fn take_shadows(shards: &[DrawCounterShard]) -> u64 {
+    shards.iter().map(|s| s.shadows_left_out.swap(0, Ordering::Relaxed)).sum()
+}
 
 /// `LARP_SKIP_SHADOW_MESH`: the sun's shadow cascades whose mesh draws are
 /// kept (the nearest ones), `None` for all of them (unset, `0`, `off`).
@@ -2166,9 +2187,9 @@ fn far_shadow_keep() -> Option<u32> {
     })
 }
 
-/// The frame line's part for [`SHADOW_LEFT_OUT`], if any are left out.
+/// Each skipped shadow belongs to one reporting interval, even during a drain.
 pub(crate) fn shadow_line(frames: f64) {
-    let left_out = SHADOW_LEFT_OUT.swap(0, Ordering::Relaxed);
+    let left_out = take_shadows(&DRAW_COUNTERS);
     if left_out != 0 && frames > 0.0 {
         tracing::info!("shadows: {:.0} mesh draws a frame left out in far cascades", left_out as f64 / frames);
     }
@@ -6522,7 +6543,7 @@ impl State {
         if !self.skip_shadow_mesh {
             return false;
         }
-        SHADOW_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        my_counter_shard().shadows_left_out.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -8662,8 +8683,7 @@ impl State {
                     // buffer is the list's, the signature cached.
                     let batch = self.corner.as_ref().expect("corner_place opened the batch");
                     unsafe { list.list.ExecuteIndirect(draw, 1, &batch.scratch, at, None, 0) };
-                    crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
-                    inc_drawn();
+                    my_counter_shard().corner();
                     return true;
                 }
             }
@@ -9693,6 +9713,33 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_counters_preserve_totals_across_concurrent_drains() {
+        let shards = [DrawCounterShard::default(), DrawCounterShard::default()];
+        let mut shadows = 0;
+        std::thread::scope(|scope| {
+            for i in 0..6 {
+                let shard = &shards[i % shards.len()];
+                scope.spawn(move || {
+                    for _ in 0..4096 {
+                        shard.corner();
+                        shard.shadows_left_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            for _ in 0..128 {
+                shadows += take_shadows(&shards);
+            }
+        });
+        assert_eq!(shadows + take_shadows(&shards), 6 * 4096);
+        assert_eq!(take_shadows(&shards), 0);
+        for shard in shards {
+            assert_eq!(shard.drawn.into_inner(), 3 * 4096);
+            assert_eq!(shard.corners.into_inner(), 3 * 4096);
+            assert_eq!(shard.dispatched.into_inner(), 0);
+        }
+    }
 
     #[test]
     fn shadow_cascades_distinguish_near_cells_and_standalone_lights() {

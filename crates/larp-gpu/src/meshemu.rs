@@ -128,10 +128,8 @@ pub(crate) fn corner(pso: &ID3D12PipelineState) -> u32 {
     }
 }
 
-/// Indirect mesh executions recorded as corner draws, and passes that
-/// converted their records, since the start.
-pub(crate) static DRAWN: AtomicU64 = AtomicU64::new(0);
-pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
+/// Conversion passes since startup. Per-draw totals live in the draw shards.
+static PASSES: AtomicU64 = AtomicU64::new(0);
 
 /// The jobs of one pass.
 const JOBS: u32 = 256;
@@ -422,7 +420,7 @@ impl Batch {
         list.bump_indirect_epoch();
         let passes = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
         if passes.is_power_of_two() || passes.is_multiple_of(50_000) {
-            let drawn = DRAWN.load(Ordering::Relaxed);
+            let drawn = crate::draw::corner_draws();
             tracing::info!(
                 passes,
                 drawn,

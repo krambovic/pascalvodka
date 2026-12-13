@@ -3,6 +3,33 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## Main render thread counters
+
+**Candidate** against `eee015e`. MeshEmu corner draws and omitted far shadow draws
+use the existing 16 padded counter shards. Each worker uses the same shard as for
+normal draws. Lifetime totals are summed for logging. Shadow counters drain once per
+report interval. A racing increment can appear in the next interval. No shadow
+selection, drawing or synchronization rules changed.
+
+A local optimized Rust microbenchmark on the i5-9400F replayed 500,000 counter updates
+per worker, three corner draws per omitted shadow, alternating build order. Each pair
+checked the exact totals. Median wall nanoseconds per update across workers over 13
+iterations after two warmups, including the two worker barriers and excluding thread
+creation. No GPU commands, frame simulation or title launch.
+
+| Workers | Original | Sharded |
+|---:|---:|---:|
+| 1 | 7.97 | 8.08 |
+| 2 | 18.67 | 4.06 |
+| 4 | 19.48 | 2.07 |
+| 6 | 19.61 | 1.57 |
+
+Single-worker results overlapped. These synthetic contention levels may exceed actual
+recording. The concurrent drain test also covers six writers sharing two shards.
+Both D3D12 MeshEmu tests passed with timing enabled. CPU harness SHA-256
+`6ff6846f2892534dd54ad0096299ef5a937804ecb1a0c2205e40ab12971866d5`.
+GPU test SHA-256 `83e0b14b7dbbfe2ad4617909d653e7ae0f3b191857a1c37cb36df586a2e3eb43`.
+
 ## GTX 1070 screen radiance capture
 
 **Candidate** against `3147d40`. Five lanes per cell read the 5 by 5 grid in columns.
