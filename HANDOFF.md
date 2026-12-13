@@ -2,7 +2,11 @@
 
 ## Resume here
 
-Continue on `main` tracking the maintainer's `origin/main`. The fork integrated the 26
+Read [COORDINATION.md](COORDINATION.md) for ownership and the shared local status notes.
+Codex integrates on `main`. Gemini uses the separate `gemini/shaders` worktree.
+In both checkouts use the parallel environment helper before a build or GPU test.
+
+Codex continues on `main` tracking the maintainer's `origin/main`. The fork integrated the 26
 existing commits through `f984982` by fast-forward, preserving their hashes. The local
 build uses [`ef854f1`](https://github.com/krambovic/pascalvodka/tree/ef854f10986ceb3b39998a9f21b59267f52f9dc6).
 The old preview branch can still appear as the default in GitHub.
