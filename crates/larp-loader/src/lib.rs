@@ -24,6 +24,7 @@
 pub mod callhook;
 mod console_insn;
 mod crash;
+mod runinfo;
 mod parachute_guard;
 mod detour;
 pub mod ps5_rumble;
@@ -42,6 +43,7 @@ mod tls;
 mod tls_watch;
 mod windows;
 
+pub use runinfo::record_run;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     report_unhandled_crashes,

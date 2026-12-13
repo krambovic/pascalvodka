@@ -96,6 +96,7 @@ extern "C" fn detach_all() {
         attached.into_iter().rev().partition(|i| i.info().is_dll());
     tracing::info!(
         images = dlls.len() + exes.len(),
+        run = crate::runinfo::context(),
         "process exit: ending other threads, detaching title images"
     );
     EXITING.store(true, Ordering::SeqCst);

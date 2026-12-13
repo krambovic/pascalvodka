@@ -254,6 +254,7 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
+    larp_loader::record_run(env!("VODKA_BUILD_ID"), matches!(console, Console::SeriesS));
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();

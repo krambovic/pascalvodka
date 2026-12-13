@@ -1,3 +1,5 @@
+mod crash_tail;
+
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
@@ -595,6 +597,8 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
 }
 
 struct RunReport {
+    pid: u32,
+    play_log: Option<crash_tail::PlayLog>,
     exit: ExitStatus,
     unknown_prepare: bool,
     compatibility_mode: bool,
@@ -727,7 +731,7 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
+                            diagnose_exit(kind, &report)
                         }
                     }
                     Err(error) => {
@@ -803,7 +807,15 @@ impl Runner {
     fn execute(&self, mut command: Command, output: &mut Output, minimize_window: bool) -> Result<RunReport> {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
+        // Only Play installs the title crash logger. Profile and shader
+        // retries have distinct children and must rely on their own output.
+        let play_log = if output.status.kind == Kind::Play {
+            crash_tail::PlayLog::before_spawn(&command)
+        } else {
+            None
+        };
         let mut child = command.spawn().context("Starting vodka.exe")?;
+        let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
@@ -904,6 +916,8 @@ impl Runner {
         }
         self.active.lock().unwrap().child = None;
         Ok(RunReport {
+            pid,
+            play_log,
             exit: exit.unwrap(),
             unknown_prepare,
             compatibility_mode: false,
@@ -913,38 +927,11 @@ impl Runner {
     }
 }
 
-fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
-    let mut candidates = Vec::new();
-    if !data_dir.as_os_str().is_empty() {
-        candidates.push(data_dir.join("7952987A").join("crashes.log"));
-    }
-    if let Ok(default_dir) = config::data_dir(root) {
-        candidates.push(default_dir.join("7952987A").join("crashes.log"));
-    }
-    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
-        return String::new();
-    };
-    let Ok(meta) = fs::metadata(&path) else {
-        return String::new();
-    };
-    if let Ok(modified) = meta.modified()
-        && modified.elapsed().is_ok_and(|age| age > Duration::from_secs(120))
-    {
-        return String::new();
-    }
-    let Ok(text) = fs::read_to_string(&path) else {
-        return String::new();
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(24);
-    lines[start..].join("\n")
-}
-
-fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+fn diagnose_exit(kind: Kind, report: &RunReport) -> String {
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.exit.code(), panic);
     }
-    let mut tail = read_recent_crash_tail(root, data_dir);
+    let mut tail = report.play_log.as_ref().and_then(|log| log.read(report.pid)).unwrap_or_default();
     for line in &report.fault {
         tail.push('\n');
         tail.push_str(line);

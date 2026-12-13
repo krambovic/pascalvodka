@@ -66,7 +66,7 @@ fn append_to_log(text: &str) {
         .map_or(0, |d| d.as_secs());
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = crate::runinfo::write_report(&mut f, now, std::process::id(), crate::runinfo::context(), text);
     }
 }
 
