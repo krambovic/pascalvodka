@@ -530,10 +530,10 @@ pub(crate) struct Dispatched {
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
-struct InputCopies {
-    depth: ID3D12Resource,
-    vectors: ID3D12Resource,
-    made_for: [D3D12_RESOURCE_DESC; 2],
+pub(crate) struct InputCopies {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) made_for: [D3D12_RESOURCE_DESC; 2],
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -637,7 +637,7 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 }
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
-/// If all six are held by lists or presents, this frame skips generation.
+/// If every slot is held by lists, history or presents, this frame skips generation.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
@@ -1599,6 +1599,7 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut previous_inputs = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
@@ -1671,8 +1672,7 @@ pub(crate) fn present(
                             list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
                         }
                         let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
+                            inputs: &inputs.copies,
                             picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
@@ -1683,7 +1683,10 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(previous) => previous_inputs = previous,
+                            Err(why) => failure = Some(why),
+                        }
                         if let Some(bare) = bare {
                             if failure.is_none() {
                                 failure = crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format).err();
@@ -1703,7 +1706,8 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless)));
+    // MVFG reads two generations. The old pair becomes reusable only after this list finishes.
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), previous_inputs, feature.clone(), hudless)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

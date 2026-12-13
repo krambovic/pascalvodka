@@ -9,9 +9,8 @@
 //! the same place in both where the title's motion does not describe what is shown (shading that stays in place on
 //! screen, text outside the interface plane).
 //!
-//! It is given what FSR's generation is given ([`Frame`]) and keeps the rest itself: the frame before's picture,
-//! depth and motion vectors, copied at the end of each generation into textures of its own. The first frame after it
-//! is made, or after a reset, has no frame before: the generated frames are the title's picture.
+//! History keeps the previous frame's pooled depth and motion inputs and a private copy of its picture.
+//! On first use, reset or a change of input layout, generated frames show the current picture.
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
@@ -21,7 +20,9 @@
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::dlssfg::InputCopies;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -109,9 +110,8 @@ const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
 /// What one generation is given.
 pub(crate) struct Frame<'a> {
-    /// Our copies of the frame's depth and motion vectors, in the state of a shader's read outside the pixel stage.
-    pub depth: &'a ID3D12Resource,
-    pub vectors: &'a ID3D12Resource,
+    /// Pooled inputs in the non-pixel shader read state.
+    pub inputs: &'a Arc<InputCopies>,
     /// The title's picture, in the same state; and the generated ones' textures, in the state of unordered access.
     /// Each is left as it was.
     pub picture: &'a ID3D12Resource,
@@ -262,15 +262,12 @@ impl Shared {
     }
 }
 
-/// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
-/// scale; `valid` once a generation has copied them.
+/// The pool cannot overwrite these inputs while an Arc is held.
 struct History {
     picture: ID3D12Resource,
-    depth: Option<ID3D12Resource>,
-    vectors: Option<ID3D12Resource>,
+    inputs: Option<Arc<InputCopies>>,
     render: [u32; 2],
     vectors_scale: [f32; 2],
-    valid: bool,
 }
 
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
@@ -395,11 +392,9 @@ impl Context {
             level_size,
             history: Mutex::new(History {
                 picture,
-                depth: None,
-                vectors: None,
+                inputs: None,
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
-                valid: false,
             }),
             memory,
         })
@@ -407,7 +402,12 @@ impl Context {
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
     /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// The caller must hold the returned inputs through this list's completion fence.
+    pub(crate) fn generate(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+    ) -> Result<Option<Arc<InputCopies>>, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -419,34 +419,14 @@ impl Context {
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
-        // when theirs change.
-        let like = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let mut d = unsafe { r.GetDesc() };
-            d.Alignment = 0;
-            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            d
-        };
-        let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
-            ours.as_ref().is_some_and(|o| {
-                // SAFETY: live resources.
-                let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
-                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-            })
-        };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
-            history.valid = false;
-        }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
-            return Err("no copies of the frame before".to_owned());
-        };
-        let show_b = !history.valid || f.reset;
+        let previous = history.inputs.as_ref().filter(|a| !f.reset && a.made_for == f.inputs.made_for);
+        let show_b = previous.is_none();
+        // On a reset the resolve shader only reads B. Bind valid views for A too.
+        let a = previous.unwrap_or(f.inputs);
+        let [depth, vectors] = &f.inputs.made_for;
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
@@ -457,8 +437,8 @@ impl Context {
         if show_b {
             flags |= F_SHOW_B;
         }
-        let a_render = if history.valid { history.render } else { f.render };
-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        let a_render = if show_b { f.render } else { history.render };
+        let a_scale = if show_b { f.vectors_scale } else { history.vectors_scale };
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
@@ -496,20 +476,16 @@ impl Context {
             // SAFETY: a live resource and a slot of our heap.
             unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at) };
         };
-        let format_of = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            unsafe { r.GetDesc() }.Format
-        };
         let mut tables = Vec::with_capacity(count);
         for k in 0..count {
             let slot = (first + k as u32) % TABLES * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
             srv(&history.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
-            srv(f.depth, format_of(f.depth), cpu(2));
-            srv(f.vectors, format_of(f.vectors), cpu(3));
-            srv(&depth_a, format_of(&depth_a), cpu(4));
-            srv(&vectors_a, format_of(&vectors_a), cpu(5));
+            srv(&f.inputs.depth, depth.Format, cpu(2));
+            srv(&f.inputs.vectors, vectors.Format, cpu(3));
+            srv(&a.depth, depth.Format, cpu(4));
+            srv(&a.vectors, vectors.Format, cpu(5));
             uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
@@ -575,32 +551,115 @@ impl Context {
                 }
                 dispatch(RESOLVE, table, &c, f.size);
             }
-            // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(to, from);
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
-            };
-            copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            // Depth and motion are already in the input pool. Only the picture needs a copy.
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&history.picture, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(&history.picture, f.picture);
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&history.picture, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+            ]);
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
-        history.valid = true;
-        Ok(())
+        Ok(history.inputs.replace(Arc::clone(f.inputs)))
     }
 }
 
 /// Whether [`interface`] can run: its shader compiled (the first call compiles it).
 pub(crate) fn interface_ready() -> bool {
     crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 for motion history readback"]
+fn pooled_history_survives_until_completion_and_resets() {
+    use crate::hostmem::Pool;
+    const SIZE: [u32; 2] = [64, 17];
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const BYTES: u64 = 256 * SIZE[1] as u64;
+    let host = crate::host::host().unwrap();
+    let context = Context::make(SIZE, FORMAT, SIZE).unwrap();
+    let desc = texture_desc(SIZE, FORMAT, D3D12_RESOURCE_FLAG_NONE);
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let output = make_resource(&texture_desc(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), uav, "output").unwrap();
+    let read = host.read_back_buffer(Pool::ReadBack, BYTES).unwrap();
+    let placed = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: the location borrows the buffer until the copy is recorded.
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: FORMAT, Width: SIZE[0], Height: SIZE[1], Depth: 1, RowPitch: 256,
+                },
+            },
+        },
+    };
+    let tex = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: the location borrows the texture until the copy is recorded.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let mut last = std::sync::Weak::new();
+    for (color, reset, expected) in [(32, false, 32), (160, false, 96), (224, true, 224), (96, false, 160)] {
+        let recording = host.new_list().unwrap();
+        let list = &recording.list;
+        let mut uploads = Vec::new();
+        let mut solid = |value| {
+            let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+            let image = make_resource(&desc, dst, "solid input").unwrap();
+            let (buffer, data) = host.upload_buffer(Pool::Upload, BYTES).unwrap();
+            // SAFETY: 64 RGBA pixels per 256-byte row. Uploads live through execution.
+            unsafe {
+                data.write_bytes(value, BYTES as usize);
+                list.CopyTextureRegion(&tex(&image), 0, 0, 0, &placed(&buffer), None);
+                list.ResourceBarrier(&[transition(&image, dst, HISTORY_REST)]);
+            }
+            uploads.push(buffer);
+            image
+        };
+        let inputs = Arc::new(InputCopies { depth: solid(255), vectors: solid(0), made_for: [desc; 2] });
+        let picture = solid(color);
+        let frame = Frame {
+            inputs: &inputs, picture: &picture, outputs: std::slice::from_ref(&output),
+            size: SIZE, format: FORMAT, render: SIZE, vectors_scale: [1.0; 2],
+            planes: [0.1, 1000.0], depth_inverted: true, reset,
+        };
+        let retired = context.generate(list, &frame).unwrap();
+        assert_eq!(last.upgrade().is_some(), retired.is_some());
+        if let Some(old) = &retired {
+            assert!(last.ptr_eq(&Arc::downgrade(old)));
+        }
+        // SAFETY: output and readback are the same size, with a matching footprint.
+        unsafe {
+            let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            list.ResourceBarrier(&[transition(&output, uav, src)]);
+            list.CopyTextureRegion(&placed(&read), 0, 0, 0, &tex(&output), None);
+            list.ResourceBarrier(&[transition(&output, src, uav)]);
+        }
+        recording.note_gpu_work();
+        recording.close();
+        host.execute(&[&recording]);
+        recording.release();
+        drop(retired);
+        assert!(last.upgrade().is_none());
+        last = Arc::downgrade(&inputs);
+        // SAFETY: execute waits for the readback. Inspect only the mapped bytes.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut data)).unwrap();
+            let pixels = std::slice::from_raw_parts(data.cast::<u8>(), BYTES as usize);
+            let matches = pixels.chunks_exact(4).all(|p| p[..3] == [expected; 3] && p[3] == color);
+            read.Unmap(0, Some(&D3D12_RANGE::default()));
+            assert!(matches, "expected RGB {expected} for input {color}");
+        }
+    }
 }
 
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:
