@@ -9574,8 +9574,8 @@ impl Host {
         // SAFETY: the list's last run was waited for under this lock; a live
         // texture and buffer, footprints inside the buffer, subresources of
         // the texture; the fence and the event are ours.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+        let recorded = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 for (sub, footprint) in parts {
@@ -9592,19 +9592,26 @@ impl Host {
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
                 list.Close()?;
-                let graphics = &self.queues[crate::queues::GRAPHICS];
-                crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
-                self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
-                let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
-                Ok(())
+                list.cast()
             })()
         };
-        if let Err(e) = ran {
-            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
-            return None;
+        let commands = recorded.map_err(|e| {
+            tracing::warn!(error = %e, "mips: a level readback could not be recorded");
+        }).ok()?;
+        // SAFETY: the list is closed. After submission we cannot return None
+        // and drop the buffer or reuse the allocator until the fence completes.
+        unsafe {
+            let graphics = &self.queues[crate::queues::GRAPHICS];
+            crate::residency::execute(graphics, &[Some(commands)]);
+            graphics.Signal(fence, sent)
+                .unwrap_or_else(|e| fail(format_args!("mip readback fence signal failed ({e})")));
+            self.card_sent(crate::queues::GRAPHICS);
+            fence.SetEventOnCompletion(sent, event)
+                .unwrap_or_else(|e| fail(format_args!("mip readback fence event registration failed ({e})")));
+        }
+        {
+            let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+            wait_card(event, "a mip level read back");
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
