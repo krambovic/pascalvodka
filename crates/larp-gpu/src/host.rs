@@ -5441,7 +5441,7 @@ impl Line {
                     .chain(flight.backs.iter().copied())
                     .chain(closed_in_line(&flight.closed).map(|(_, a, b)| (a, b))),
             );
-            join_copy_ranges(
+            add_flight_ranges(
                 &mut self.by_copy,
                 flight.back
                     .iter()
@@ -6360,6 +6360,10 @@ fn join_copy_ranges(
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+    coalesce_copy_ranges(ranges);
+}
+
+fn coalesce_copy_ranges(ranges: &mut Vec<(usize, usize, usize)>) {
     ranges.sort_unstable();
     let mut kept = 0;
     for i in 0..ranges.len() {
@@ -6372,6 +6376,48 @@ fn join_copy_ranges(
         }
     }
     ranges.truncate(kept);
+}
+
+/// The live owner index is already sorted and joined. For a small update
+/// locate its overlap directly instead of sorting the entire index again.
+/// Bound the number of tail shifts before switching to the bulk merge.
+fn add_flight_ranges(
+    ranges: &mut Vec<(usize, usize, usize)>,
+    more: impl Iterator<Item = (usize, usize, usize)>,
+) {
+    let old_len = ranges.len();
+    ranges.extend(more.filter(|&(_, a, b)| a < b));
+    let count = ranges.len() - old_len;
+    if count == 0 {
+        return;
+    }
+    if old_len < 16 || count > 4 {
+        return coalesce_copy_ranges(ranges);
+    }
+    let mut batch = [(0, 0, 0); 4];
+    batch[..count].copy_from_slice(&ranges[old_len..]);
+    ranges.truncate(old_len);
+    for &(owner, from, to) in &batch[..count] {
+        // Ends increase within each owner. An adjacent range must join.
+        let pos = ranges.partition_point(|&(o, _, b)| (o, b) < (owner, from));
+        if pos == ranges.len() {
+            ranges.push((owner, from, to));
+            continue;
+        }
+        let (o, a, _) = ranges[pos];
+        if o != owner || a > to {
+            ranges.insert(pos, (owner, from, to));
+            continue;
+        }
+        let mut end = pos + 1;
+        while end < ranges.len() && ranges[end].0 == owner && ranges[end].1 <= to {
+            end += 1;
+        }
+        ranges[pos] = (owner, a.min(from), to.max(ranges[end - 1].2));
+        if end > pos + 1 {
+            ranges.drain(pos + 1..end);
+        }
+    }
 }
 
 /// Reuse both line indexes. Joining within an owner first preserves the
@@ -18367,6 +18413,36 @@ mod lazy_touch_and_submit_tests {
                     let expected = if n == 0 && !line.is_empty() { Err(fences[0].unwrap()) } else { Ok(n) };
                     assert_eq!(landable(line, completed), expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn flight_range_updates_match_full_sort_for_aliases_bridges_and_large_batches() {
+        let mut seed = 0x1070_4eafu32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as usize
+        };
+        for size in [0, 1, 15, 16, 17, 64, 256] {
+            let mut live = Vec::new();
+            join_copy_ranges(&mut live, (0..size).map(|i| (i % 5, i * 8, i * 8 + 4)));
+            let mut expected = live.clone();
+            for step in 0..300 {
+                let mut batch = Vec::new();
+                for _ in 0..[1, 2, 4, 5, 0, 3, 32][step % 7] {
+                    let a = next() % 4096;
+                    batch.push((next() % 8, a, a + next() % 13));
+                }
+                if step == 1 {
+                    batch = vec![(0, 4, 80), (1, 0, 8), (0, 0, 0), (1, 20, 10)];
+                }
+                if step == 299 {
+                    batch = vec![(0, 0, usize::MAX), (7, usize::MAX - 1, usize::MAX)];
+                }
+                join_copy_ranges(&mut expected, batch.iter().copied());
+                add_flight_ranges(&mut live, batch.into_iter());
+                assert_eq!(live, expected, "initial size {size}, update {step}");
             }
         }
     }
