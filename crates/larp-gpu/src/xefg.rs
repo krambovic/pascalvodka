@@ -138,6 +138,13 @@ struct Api {
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
 }
 
+mod live;
+pub(crate) use live::Mode;
+
+// Only consulted while the Intel chain presents. Pausing does not replace
+// the chain, release its resources or let another generator take over.
+pub(crate) static LIVE: live::Controls = live::Controls::new();
+
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
@@ -515,6 +522,12 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     };
+    // Consume this frame's inputs even while paused: never tag stale copies
+    // when the user turns generation back on. Keep the XeLL marker sequence.
+    if LIVE.mode() != Mode::On {
+        set_enabled(api, r, false);
+        return None;
+    }
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
         | (if input.vectors_jittered { INIT_JITTERED_MV } else { 0 })
         | (if input.vectors_at_output { INIT_HIGH_RES_MV } else { 0 });

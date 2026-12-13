@@ -260,6 +260,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    crate::xefg::LIVE.generation(crate::xefg::presents(), count);
     wanted().1
 }
 
@@ -274,6 +275,7 @@ pub fn ask_generator(which: Option<u32>) {
         },
         Relaxed,
     );
+    crate::xefg::LIVE.generator(crate::xefg::presents(), which);
 }
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
@@ -290,15 +292,22 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
     if crate::xefg::presents() {
+        match crate::xefg::LIVE.mode() {
+            crate::xefg::Mode::Off => return String::new(),
+            crate::xefg::Mode::Switched => {
+                return "XeSS frame generation is off. Restart to use the selected generator.".to_owned();
+            }
+            crate::xefg::Mode::On => {}
+        }
         let cap_note = match crate::xefg::capped() {
             Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs â€” 3x/4x require Intel Arc)"),
             None => String::new(),
         };
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
+                format!("Intel XeSS {version} {shown}x generates (multiplier chosen at startup){cap_note}.")
             }
-            None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
+            None => format!("Intel XeSS frame generation is on (multiplier chosen at startup){cap_note}, waiting for the upscaler's frames."),
         };
     }
     let asked = asked();
