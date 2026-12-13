@@ -206,7 +206,10 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, bool)>, failed: &mut V
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    // A cached build script can be reused by an isolated packaging checkout.
+    // Resolve the current package directory at execution, not compilation.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR");
+    let repo = Path::new(&manifest).ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
