@@ -1,6 +1,41 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, local candidate on 2b57296)
+## Latest checkpoint (2026-12-14, AURA source ports)
+
+Reviewed AURA v1.0.3 at e0a28e2402cac47ba6907fdcc3ccfb3b68fc4e55 against
+vodka-oldGPUs 71ceec3. Keep MeshEmu and Balanced as defaults and NoMesh
+as a separate runtime. No AURA binaries, DXIL, configuration, save data,
+trainer or driver-profile scripts were copied. Do not start the title or
+its GUI without the maintainer changing that instruction.
+
+- Reuse the warm manifest across safe runtime path changes; preserve the
+  actual cache location and shader/runtime identities.
+- Respect explicit software RT off values. Let the F10 control pause live
+  XeSS generation on its existing swap chain; backend/multiplier changes
+  still need a restart.
+- Attach sanitized build and console context to crash reports. Only read
+  the new complete record for the current Play child's PID.
+- Tiered WDDM resource hints, plain Present pacing and bounded object detail
+  require separate opt-in flags. See README. The last two change cadence
+  and picture quality respectively; this is not an FPS claim.
+- Leave the already-present NVIDIA USER_ZERO, native streaming-pool/backoff,
+  alias heap priority, compilation guard, and GPU fence policies intact.
+
+Verified code tree 5ffda36f7c8ef0552ae900e45692e5b580979768 on Windows:
+652 GPU library, 315 HLE, 37 loader and 182 shader tests, plus 14 launcher
+process tests, zero failures. The offline release core check with diagnostics
+passed. On NVIDIA GeForce GTX 1070 three separate D3D12 checks passed:
+priority off [0,0,0,0], on [1,2,1,0] (critical/elevated/low/failed)
+with an alias that did not retag its heap, and async paging/fence reuse
+with priorities on. These fixtures do not establish in-title visuals, frame
+rate, live Intel runtime behavior or long-session stability.
+
+The separate desktop launch package is still based on 71ceec3
+(build ID 71ceec3839fc-20261213231633). It is not a build of this AURA
+series. Existing settings, caches, game files and Gemini's worktree
+were left intact.
+
+## Previous checkpoint (2026-12-14, local candidate on 2b57296)
 
 **Resume here.** Local main was 25 commits ahead of origin/main before this
 uncommitted patch. Preserve the working tree. No branch, push, package,
