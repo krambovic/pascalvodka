@@ -935,6 +935,118 @@ mod stream_tests {
         out
     }
 
+    // Only the serial target discovery in make::listed, not file I/O, PSO creation or queueing.
+    #[test]
+    #[ignore = "CPU-only quad-target discovery A/B; run separately with --nocapture"]
+    fn time_quad_target_discovery() {
+        use std::time::Instant;
+
+        const COUNT: u32 = 8192;
+
+        fn candidate(
+            list: &[Listed],
+            mut selected: impl FnMut(&str) -> bool,
+            mut decode: impl FnMut(&[u8]) -> Option<GraphicsState>,
+        ) -> HashSet<String> {
+            // Keep at most 32 shared states per window. The list owns the interned
+            // streams for this scan; never pin an Arc through the replay index.
+            let mut recent = HashMap::new();
+            let mut targets = HashSet::new();
+            for window in list.chunks(1024) {
+                recent.clear();
+                for item in window {
+                    let Some(stream) = &item.state else { continue };
+                    let id = Rc::as_ptr(stream);
+                    let single;
+                    let graphics: &Option<GraphicsState> = if Rc::strong_count(stream) == 1
+                        || (recent.len() == 32 && !recent.contains_key(&id))
+                    {
+                        single = decode(&stream.bytes);
+                        &single
+                    } else {
+                        recent.entry(id).or_insert_with(|| decode(&stream.bytes))
+                    };
+                    if let Some(g) = graphics
+                        && selected(&record_key(&item.shaders, Some(g)))
+                    {
+                        targets.insert(g.target_set());
+                    }
+                }
+            }
+            targets
+        }
+
+        let mut layout = 1u32.to_le_bytes().to_vec();
+        layout.extend_from_slice(&8u32.to_le_bytes());
+        layout.extend_from_slice(b"POSITION");
+        for field in [0u32, 28, 0, 0, 0, 0] {
+            layout.extend_from_slice(&field.to_le_bytes());
+        }
+        let base = subobject(INPUT_LAYOUT, &layout);
+        // High reuse, more interleaved streams than cache entries, and all unique.
+        // Per 1024 records, the 40-shape case decodes 32 cached plus 25 * 8 uncached.
+        for (shapes, expected_decodes) in [(8, 64), (40, 1856), (COUNT, COUNT)] {
+            let mut file = TAG.to_vec();
+            for i in 0..COUNT {
+                let shape = i % shapes;
+                let mut state = base.clone();
+                state.extend(subobject(9, &shape.to_le_bytes()));
+                state.extend(subobject(16, &[40u32, 45][shape as usize % 2].to_le_bytes()));
+                push(&mut file, u64::from(i), Some(&state));
+            }
+            push(&mut file, u64::from(COUNT), None);
+            let (list, whole) = parse(&file);
+            assert_eq!(whole, file.len() as u64);
+            let graphics = &list[..COUNT as usize];
+            let keys: HashSet<_> = graphics.iter().step_by(182).map(Listed::key).collect();
+            let legacy = || -> HashSet<String> {
+                list.iter()
+                    .filter(|item| keys.contains(&item.key()))
+                    .filter_map(|item| Some(item.graphics()?.target_set()))
+                    .collect()
+            };
+            let expected = legacy();
+            assert_eq!(expected.len(), 1);
+            let mut ordered = graphics.iter().map(Listed::key);
+            let mut decoded = 0;
+            let actual = candidate(
+                &list,
+                |key| {
+                    assert_eq!(Some(key), ordered.next().as_deref());
+                    keys.contains(key)
+                },
+                |bytes| {
+                    decoded += 1;
+                    Stream::decode(bytes)
+                },
+            );
+            assert!(ordered.next().is_none());
+            assert_eq!(actual, expected);
+            assert_eq!(decoded, expected_decodes);
+
+            // One warmup block, then four ABBA blocks. Keep checks outside each timed interval.
+            let mut samples = [Vec::new(), Vec::new()];
+            for trial in 0..20 {
+                let mode = [0, 1, 1, 0][trial % 4];
+                let start = Instant::now();
+                let targets = if mode == 0 {
+                    legacy()
+                } else {
+                    candidate(&list, |key| keys.contains(key), Stream::decode)
+                };
+                let us = start.elapsed().as_micros();
+                assert_eq!(targets, expected);
+                if trial >= 4 {
+                    samples[mode].push(us);
+                }
+            }
+            eprintln!(
+                "quad discovery: {COUNT} graphics, {shapes} shapes, {decoded} candidate decodes, \
+                 us [legacy, candidate]: {samples:?}"
+            );
+        }
+    }
+
     #[test]
     fn plain_subobjects_preserve_cache_bytes_after_the_stream_is_reused() {
         let mut record = Record::new(true);
