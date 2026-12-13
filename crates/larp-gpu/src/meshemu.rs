@@ -32,7 +32,7 @@
 //!   patch puts its corner pipeline there. `LARP_MESH_CORNER=0`: not asked,
 //!   every mesh draw goes the patch's three-step way.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -258,18 +258,25 @@ fn make() -> windows::core::Result<Pass> {
     }
 }
 
-/// The host copies indirect records were read from last: what a pass opens
-/// with besides the one of the execution that opens it, as the executions
-/// after it may read theirs from another one.
-static RECENT: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+// A batch reads the triggering buffer and at most three other recent
+// buffers. Keep weak references so the cache cannot pin retired shadows.
+static RECENT: Mutex<[Weak<crate::shadow::Shadow>; SOURCES]> = Mutex::new([const { Weak::new() }; SOURCES]);
 
-/// [`RECENT`] that live, `first` put in front of them; the others.
-fn recent(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
-    let mut copies = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    let live: Vec<_> =
-        copies.iter().filter_map(std::sync::Weak::upgrade).filter(|c| c.id() != first.id()).collect();
-    *copies = std::iter::once(first).chain(&live).take(SOURCES).map(std::sync::Arc::downgrade).collect();
-    live.iter().map(|c| (c.id(), c.buffer.clone())).collect()
+fn recent<T>(copies: &mut [Weak<T>; SOURCES], first: &Arc<T>) -> [Option<Arc<T>>; SOURCES - 1] {
+    let mut previous = std::mem::take(copies).into_iter();
+    copies[0] = Arc::downgrade(first);
+    std::array::from_fn(|i| {
+        for weak in previous.by_ref() {
+            if weak.ptr_eq(&copies[0]) {
+                continue;
+            }
+            if let Some(copy) = weak.upgrade() {
+                copies[i + 1] = weak;
+                return Some(copy);
+            }
+        }
+        None
+    })
 }
 
 /// The records converted by one pass: its table in upload memory, which the
@@ -346,11 +353,11 @@ impl Batch {
         let mut ids = [0u64; SOURCES];
         let mut sources = [gpu(&first.buffer)?; SOURCES];
         ids[0] = first.id();
-        for (i, (id, buffer)) in recent(first).iter().take(SOURCES - 1).enumerate() {
-            if let Some(at) = gpu(buffer) {
-                // Read only if a job names it; kept alive for the list.
-                list.keep(buffer);
-                (ids[i + 1], sources[i + 1]) = (*id, at);
+        let others = recent(&mut RECENT.lock().unwrap_or_else(|e| e.into_inner()), first);
+        for (i, copy) in others.into_iter().flatten().enumerate() {
+            if let Some(at) = gpu(&copy.buffer) {
+                list.keep(&copy.buffer);
+                (ids[i + 1], sources[i + 1]) = (copy.id(), at);
             }
         }
         // SAFETY: the list's own upload memory, written before it runs.
@@ -421,6 +428,24 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::{JOBS, PASCAL_HANGS, SLOT, TABLE};
+
+    #[test]
+    fn recent_sources_promote_skip_expired_and_evict_in_order() {
+        use std::sync::Arc;
+        let mut copies = Default::default();
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(Arc::new);
+        let mut update = |first: &Arc<i32>| super::recent(&mut copies, first).map(|p| p.map(|x| *x));
+        assert_eq!(update(&a), [None; 3]);
+        assert_eq!(update(&b), [Some(1), None, None]);
+        assert_eq!(update(&a), [Some(2), None, None]);
+        drop(b);
+        assert_eq!(update(&c), [Some(1), None, None]);
+        update(&d);
+        update(&e);
+        assert_eq!(update(&a), [Some(5), Some(4), Some(3)]);
+        assert_eq!(update(&Arc::new(6)), [Some(1), Some(5), Some(4)]);
+        assert_eq!(update(&c), [Some(1), Some(5), Some(4)]);
+    }
 
     #[test]
     fn the_hangs_are_shader_hashes() {
