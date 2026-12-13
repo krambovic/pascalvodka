@@ -3811,7 +3811,7 @@ function drawUpdateUi(): void {
       railBtn.title = `VODKA v${updateInfo.latestVersion} is available — click to install`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `VODKA v${version} — check for updates (GitHub · krambovic/pascalvodka)`
+      railBtn.title = `VODKA v${version} — check for updates (GitHub · krambovic/vodka-oldGPUs)`
     }
   }
 
@@ -4443,7 +4443,7 @@ function mountShell(): void {
                 <span class="rail-link-text"><strong>Support VODKA</strong><small>Buy me a Ko-fi</small></span>
               </button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub · krambovic/pascalvodka)">
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub · krambovic/vodka-oldGPUs)">
               <span class="rail-update-ver">v0.2.0</span>
               <span class="rail-update-label">Check updates</span>
             </button>

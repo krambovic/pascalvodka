@@ -16,7 +16,7 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-pub const REPO: &str = "krambovic/pascalvodka";
+pub const REPO: &str = "krambovic/vodka-oldGPUs";
 pub const ASSET_NAME: &str = "vodka-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -574,26 +574,30 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     Ok((launcher_bytes, installed_vodka_exe))
 }
 
+// The standard archive replaces both the configured runner and the running launcher.
+// Neither may belong to a separate NoMesh build, even if its marker is a broken link.
+fn ensure_standard_update_targets(install_dir: &Path, launcher_dir: &Path) -> Result<()> {
+    for dir in [install_dir, launcher_dir] {
+        let marker = dir.join("nomesh-manifest.json");
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => bail!("Cannot install a standard update over NoMesh in {}", dir.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("Checking {}", marker.display())),
+        }
+    }
+    Ok(())
+}
+
 /// Download, SHA-256 verify, extract, self-replace, and relaunch VODKA from the latest GitHub Release.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let launcher_dir = current_exe.parent().context("Could not determine VODKA install directory")?;
+    let install_dir = core_exe.parent().unwrap_or(launcher_dir).to_owned();
+    ensure_standard_update_targets(&install_dir, launcher_dir)?;
     let info = check()?;
     if !info.update_available {
         bail!("VODKA v{} is already up to date", info.current_version);
     }
-
-    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let install_dir = if !core_exe.as_os_str().is_empty() {
-        core_exe
-            .parent()
-            .map(Path::to_owned)
-            .or_else(|| current_exe.parent().map(Path::to_owned))
-            .context("Could not determine VODKA install directory")?
-    } else {
-        current_exe
-            .parent()
-            .map(Path::to_owned)
-            .context("Could not determine VODKA install directory")?
-    };
 
     let client = http_client(Duration::from_secs(300))?;
     let temp = download_verified_zip(app, &client, &info, &install_dir)?;
@@ -605,6 +609,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
         0,
         None,
     );
+    ensure_standard_update_targets(&install_dir, launcher_dir)?;
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
     let (launcher_bytes, installed_vodka_exe) = apply_archive(archive_file, &install_dir)?;
     drop(temp);
@@ -652,6 +657,16 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn standard_update_rejects_nomesh_runner_or_launcher() {
+        let standard = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        ensure_standard_update_targets(standard.path(), other.path()).unwrap();
+        fs::write(other.path().join("nomesh-manifest.json"), b"").unwrap();
+        assert!(ensure_standard_update_targets(standard.path(), other.path()).is_err());
+        assert!(ensure_standard_update_targets(other.path(), standard.path()).is_err());
+    }
 
     #[test]
     fn semver_ordering_handles_v_prefix_and_prereleases() {
@@ -776,12 +791,12 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/krambovic/pascalvodka/releases/download/v0.2.0/vodka-win64.zip"
+            "https://github.com/krambovic/vodka-oldGPUs/releases/download/v0.2.0/vodka-win64.zip"
         ));
         assert!(allowed_update_url(
             "https://objects.githubusercontent.com/abc/vodka-win64.zip"
         ));
-        assert!(!allowed_update_url("http://github.com/krambovic/pascalvodka"));
+        assert!(!allowed_update_url("http://github.com/krambovic/vodka-oldGPUs"));
         assert!(!allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));

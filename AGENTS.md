@@ -17,7 +17,7 @@ Do not start the title or launcher in either checkout.
 
 Read [HANDOFF.md](HANDOFF.md) before resuming the GTX 1070 work. Check `git status -sb`,
 `git rev-parse HEAD` and the remote URLs first. For the maintainer's personal GTX 1070 fork,
-`main` tracks `origin/main` at `https://github.com/krambovic/pascalvodka.git`.
+`main` tracks `origin/main` at `https://github.com/krambovic/vodka-oldGPUs.git`.
 The original `feature/gtx1070` preview and the earlier `fix/1070-*` work are included.
 The fork workflow here takes precedence over the upstream contribution rules below.
 
@@ -136,7 +136,7 @@ enough; it is not a credential. If you used nothing, say `none`.
 
 - [ ] `cargo check --release -p larp` and the workspace tests pass (note the known Windows-only failure).
 - [ ] In-game run on the GTX 1080 Ti at the documented spot: base fps within noise of the baseline, no device
-      removal, `with_miss_form=5`, draws dropped back to 0 after the pipeline cache settles.
+      removal, `with_miss_form=11`, draws dropped back to 0 after the pipeline cache settles.
 - [ ] Any change claimed for another card (RX 580, Arc, non-AVX2 CPU) has a log from that card.
 - [ ] `CHANGELOG.md` entry, version bumped in all four places, README updated where numbers moved.
 - [ ] Release zip built, extracted clean, `scripts/check-install.ps1` passes, hash verified after upload.

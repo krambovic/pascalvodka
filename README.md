@@ -1,16 +1,152 @@
-# PascalVODKA GTX 1070 Edition
+# vodka-oldGPUs
 
-Experimental fork of [CheatoOfficial/pascalvodka at 38f857f](https://github.com/CheatoOfficial/pascalvodka/tree/38f857fdbfc36da545080551413e8a7ffa3c0986).
-The first build targets a GTX 1070 8 GiB, six-thread i5-9400F, 16 GiB RAM and 1080p.
-In-game performance and visual validation are pending. The measurements below the fork notes are inherited from upstream.
+An Xbox Series compatibility layer for Windows x64, focused on older GPUs
+such as NVIDIA's Pascal cards. It translates graphics work to Direct3D 12
+and provides alternatives to native mesh shaders and hardware ray tracing. **Start with MeshEmu.** NoMesh is a separate, experimental option.
+
+This is an unofficial project derived from
+[PascalVODKA at 38f857f](https://github.com/CheatoOfficial/pascalvodka/tree/38f857fdbfc36da545080551413e8a7ffa3c0986),
+[VODKA](https://github.com/skuza-oss/vodka), [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10)
+and [larp](https://github.com/larpcity/larp). It contains no copy of the title.
+Supply your own files and keep them outside this repository.
+
+[License and credits](#license-and-credits) · [Build from source](#build-from-source) · [Report a problem](#compatibility-and-contributions)
+
+## Hardware and limitations
+
+| Hardware | Status in this project |
+|---|---|
+| Desktop GTX 1070, 8 GiB (`10de:1b81`) | Primary test card. Offline D3D12 checks passed on Windows 11 with an i5-9400F and 16 GiB RAM. |
+| Other GTX 10-series cards | Design targets. The 1070-specific settings do not automatically apply to every Pascal card. |
+| Other older GPUs | Experimental. No compatibility or performance claim for untested adapters, drivers or VRAM sizes. |
+
+The standard Windows build targets an **x86-64-v3 CPU** (including AVX2).
+The graphics device must support D3D12 feature level 12.0, Shader Model 6.6,
+enhanced barriers, `ID3D12Device10` and `ID3D12GraphicsCommandList7`. Keep the
+packaged Agility runtime in `D3D12\`. Mesh emulation cannot replace those
+features.
+
+## Quick start
+
+1. [Build this checkout](#build-from-source) or use a portable archive from
+   the same revision. An upstream PascalVODKA ZIP is a different build.
+2. Compare `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip` with the matching
+   `SHA256SUMS.txt`. Extract into a **new writable folder** outside the title
+   and any existing installation. Keep your previous folder for rollback.
+3. For the standard MeshEmu package, run the following in PowerShell from the
+   extracted folder. The first command checks the portable layout without
+   downloading anything. The second downloads the pinned FidelityFX files
+   for the GTX 1070 presets. The last checks the installation. None starts
+   the title.
+
+```powershell
+.\scripts\check-install.ps1 -PortableOnly
+.\scripts\get-runtimes.ps1 -Components FSR
+.\scripts\check-install.ps1
+```
+
+A successful file check does not test the GPU or confirm that the title
+will start. `Install.cmd` is **not** a check: it can start the title.
+
+## Choosing a renderer
+
+| Mode | When to use it |
+|---|---|
+| **MeshEmu** (default) | The standard portable package. Keep its `d3d12.dll`, `tools\` and `meshemu\` files together with `vodka.exe`. |
+| **NoMesh** (experimental) | A separate build based on [cgz12345/larp-nomesh-patch](https://github.com/cgz12345/larp-nomesh-patch/tree/2a724bba509957cdc76980daaeb6b5ef175f8706). Removing the MeshEmu proxy does not produce a NoMesh build. |
+
+### Separate renderer folders
+
+The standard ZIP contains **MeshEmu only**. To compare renderers, create
+a writable parent folder outside the source checkout. Extract the standard
+ZIP into `renderers\meshemu\` under that parent, with `vodka.exe` directly
+inside it. Set up FSR there as shown above. Leave `renderers\nomesh\`
+absent until the separate build is ready.
+
+Run the selector from the **source checkout**. Replace the example paths
+with your own. The checks below do not start a launcher or the title.
+
+```powershell
+$root = 'D:\vodka-oldGPUs'
+.\scripts\select-renderer.ps1 -Root $root -Renderer MeshEmu -DryRun
+.\scripts\select-renderer.ps1 -Root $root -Renderer MeshEmu -PrepareOnly
+```
+
+`-DryRun` only checks the selection. `-PrepareOnly` creates a missing
+portable `launcher-config.json` for MeshEmu. Without either switch,
+selecting MeshEmu opens its GUI.
+
+**NoMesh is core-only.** It does not include the MeshEmu launcher.
+The script applies the pinned NoMesh v0.8.5 changes to VODKA v0.7.0,
+not to the current MeshEmu checkout. Do not assume both builds contain
+the same GTX 1070 optimizations.
+
+Use Windows x64 PowerShell 7.2 or newer, Git, Python 3 and a local checkout
+of the pinned NoMesh source. The project checkout needs the Git history
+between VODKA `8c65543` and `ad61e45`; use `-VodkaSource` to point to a
+different local repository with that history. The scratch folder must
+already exist outside both source trees and the runtime folder.
+
+```powershell
+$source = 'D:\src\larp-nomesh-patch'
+$scratch = 'D:\build\nomesh'
+.\scripts\prepare-nomesh.ps1 -Root $root -Source $source -DryRun
+```
+
+`-DryRun` checks the pinned inputs. Replace it with
+`-Prepare -BuildRoot $scratch` to prepare an isolated source tree only.
+A full build uses the Rust 1.98.1 x64 MSVC toolchain and a populated
+offline Cargo cache. Point `-FfxRoot` to the **FidelityFX SDK 2.4.0
+sources** (commit `7539ae8b6568`, not the FSR runtime) and set `$env:DXC`
+to an x64 `dxc.exe` first:
+
+```powershell
+.\scripts\prepare-nomesh.ps1 -Root $root -Source $source -Build `
+    -BuildRoot $scratch -FfxRoot 'D:\src\FidelityFX-SDK' -Dxc $env:DXC
+.\scripts\select-renderer.ps1 -Root $root -Renderer NoMesh -DryRun
+```
+
+The last command checks the generated `nomesh-manifest.json`, embedded
+build ID and SHA-256 hashes. These checks verify local consistency, not
+the origin of an untrusted build. Use `-Interactive` instead of `-Renderer`
+for a menu. Enter or 1 selects MeshEmu. Option 2 only inspects NoMesh.
+The menu never starts the NoMesh core. Running it requires explicit
+`-Renderer NoMesh -Start -GameExe` with an absolute path to the executable.
+
+Keep each renderer's executable, DLLs, shaders, data and caches in its
+own directory. Do not point the MeshEmu launcher at the NoMesh executable
+or apply a standard package update in the NoMesh folder. Back up saves
+before comparing builds. To switch back, select `MeshEmu`; no file swap
+is needed.
+
+## What has been tested
+
+On the GTX 1070, the **MeshEmu build** passed synthetic tests for mixed
+graphics and compute readback and fallback under queue pressure. GPU
+conversion of 1,172 recorded indirect commands matched scalar conversion
+and a CPU reference. A separate test exercised counted draws through the
+real MeshEmu proxy.
+Multi-draw batching (`LARP_MESH_MULTI=1`) still defaults to **off**.
+
+The rebuilt shader directory has eleven compute miss variants
+(`with_miss_form=11`). These let lighting passes run without ray-traced
+occlusion. Four of the six additions passed offscreen output checks.
+Loading a shader or creating its pipeline does not prove that the title
+uses it.
+
+**No in-title FPS, visual parity or long-session stability result is
+available for this candidate.** See the [GTX 1070 results](ISSUES.md) and
+[offline test notes](HANDOFF.md#second-continuation-measured-offline-coverage).
+The GTX 1080 Ti and RTX 3070 figures in the historical notes are upstream
+measurements, not predictions for this build.
 
 ## GTX 1070 setup
 
-Use a separate folder. Install the FidelityFX runtime with
-`powershell -NoProfile -File .\scripts\get-runtimes.ps1 -Components FSR`.
-In the launcher, set the game and writable data directories. Select a preset in Settings under
-Upscaling on a detected desktop GTX 1070 (10de:1b81). The launcher uses its own app directory
-or a portable configuration next to the executable. Back up your settings before applying a preset.
+For the standard package, open `vodka-launcher.exe` next to `vodka.exe`.
+Set the title and writable data directories. On a detected desktop GTX 1070,
+choose **Settings > Upscaling & Frame Gen > Balanced**. The launcher
+uses its own app directory or a portable configuration next to the executable.
+Back up your settings before applying a preset.
 
 | Preset | FSR scale | Draw distance | Crowd / traffic |
 |---|---:|---:|---:|
@@ -20,8 +156,8 @@ or a portable configuration next to the executable. Back up your settings before
 
 All three use Series S, 1080p, full texture detail, 0.4 sharpening, a 30 FPS cap, five recording
 threads and one background pipeline worker. Frame generation starts off. Compare MVFG 2x and
-FSR 2x separately. The command-line script uses Balanced defaults. The original installation
-can be used for rollback. The fork checks for updates manually from its own GitHub releases.
+FSR 2x separately. The command-line script uses Balanced defaults. A 30 FPS cap is a setting,
+not a measured frame rate.
 
 In Advanced, Pascal tuning enables the ambient lighting workaround, skips distant mesh shadow
 cascades, limits optional host mirrors under 2 GiB free RAM and preloads selected MVFG pipelines.
@@ -59,6 +195,13 @@ Use `scripts/build-release.ps1 -LowMemory -SkipInstaller` on a 16 GiB build host
 
 ## Upstream PascalVODKA notes
 
+<details>
+<summary>Historical setup, controls, troubleshooting and benchmarks from PascalVODKA and VODKA</summary>
+
+The following reference describes earlier builds. The release links, hardware
+reports, update behavior and FPS figures here belong to their original projects.
+Use the setup instructions above for vodka-oldGPUs.
+
 **VODKA for NVIDIA GTX 10 (Pascal) cards.** An unofficial fork of [VODKA](https://github.com/skuza-oss/vodka) that carries the GTX 10 support of [pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10): mesh-shader emulation on cards that have no mesh shaders, a live-tunable indirect-light stand-in, clean ray misses, frame generation on any card, and the pack's Pascal-specific fixes.
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup. This fork keeps VODKA's CPU-side work and adds what a GTX 10 card needs to render the title at all. It was built and measured on a **GTX 1080 Ti**.
@@ -81,7 +224,7 @@ All documentation in this repository is **English only**.
 - **Indirect-light stand-in**: a live-tunable ambient light pass (`ambient-live.txt`) that keeps interiors and overcast scenes lit when the card has no ray tracing. Offsets and smoothing are adjustable while the game runs.
 - **Clean ray misses and Pascal lowering**: `LARP_RT_MISS` translation, barycentric and 16-bit lowering, and the TEX LAYOUT hang skip for GTX 10 drivers.
 - **Lighting on cards without ray tracing**: a device below ray-tracing tier 1.1 makes every substituted ray-tracing site miss by itself, so the passes that write the lighting run instead of being refused (that refusal is what reads as black shadows and blinding emissives). `LARP_SOFT_RT=1` goes further: no site is substituted, each program keeps its BVH walk and the node test runs in software — real GI, reflections and ray-traced shadows, at shader-core cost.
-- **Local-light shadows without ray tracing**: the five local-light shadow-ray programs have no translation, so on a card below tier 1.1 they used to be dropped, the shadow mask was never written, and everything near a street lamp, headlight or sign read as fully shadowed (black cars, windows and sky edges at night). Each now ships a *miss form* (`<hash>.compute.miss.dxil`, built with `-D LARP_RT_MISS`) that runs the pass with every shadow ray missing: lights reach the geometry they touch, without ray-traced occlusion. The log shows `with_miss_form=5` and no dropped draws.
+- **Local-light shadows without ray tracing**: the five local-light shadow-ray programs have no translation, so on a card below tier 1.1 they used to be dropped, the shadow mask was never written, and everything near a street lamp, headlight or sign read as fully shadowed (black cars, windows and sky edges at night). Each now ships a *miss form* (`<hash>.compute.miss.dxil`, built with `-D LARP_RT_MISS`) that runs the pass with every shadow ray missing: lights reach the geometry they touch, without ray-traced occlusion. The local candidate adds six more compute miss forms. Expect `with_miss_form=11` with the rebuilt replacement directory. In-title output remains unverified.
 - **Native rendering as a choice**: with the upscaler off, the render scale now takes effect (`LARP_RENDER_SCALE=1/1`, `2/3`, `0.5`; `1/1` renders the whole output, where the title's own upscaler always rendered two thirds), and FSR's native mode (`upscaler_mode=1.0`) renders at the output size instead of falling back to two thirds. Both measured on the GTX 1080 Ti at 1920x1080.
 - **MVFG frame generation on any card**: the layer's own multi-frame generator (`frame_generator = mvfg`, up to 4x) beside FSR, plus `LARP_FG_TURN_RESET` (degrees) so a fast camera turn shows the real frame instead of a smeared generated one.
 - **Pascal stability fixes**: the phone-screen-by-day fix, the far-cascade shadow skip (`GTX10_OMBRES`), the `LARP_LEAVE_OUT` skip list merged into VODKA's, and the Windows system D3D12 runtime selector (`LARP_AGILITY=0`) for cards that crash with the Agility SDK at world entry.
@@ -111,9 +254,9 @@ The release already carries **`d3d12.dll`** beside `vodka.exe`, the mesh-shader 
 
 **Which D3D12 runtime runs is automatic.** With `D3D12\` present the layer asks for the Agility runtime (SDK 620), which is what makes Windows 10 work; the log then says `D3D12 runtime: asking Windows for SDK version 620`. Set `LARP_AGILITY=0` to use Windows' own runtime instead — that needs Windows 11 24H2+, and the log says `no D3D12\D3D12Core.dll beside larp.exe`.
 
-## Quick start
+## PascalVODKA quick start (historical)
 
-Download `vodka-win64.zip` and `SHA256SUMS.txt` from the latest [release](https://github.com/CheatoOfficial/pascalvodka/releases), compare the hash (`Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`), then extract the ZIP to a writable folder outside your game directory.
+These steps describe [upstream PascalVODKA releases](https://github.com/CheatoOfficial/pascalvodka/releases), not vodka-oldGPUs. For this project, use the [current quick start](#quick-start).
 
 **One command does the rest.** Double-click **`Install.cmd`** and paste your game folder when asked, or run:
 
@@ -310,9 +453,11 @@ Optional environment variables for troubleshooting are listed below. Restart the
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 
+</details>
+
 ## Compatibility and contributions
 
-The GTX 10 path is verified on one card here. Other hardware — older CPUs, AMD Polaris, Intel Arc, mechanical
+Current offline checks cover one desktop GTX 1070. Other hardware — older CPUs, AMD Polaris, Intel Arc, mechanical
 drives — needs reports from people who own it. Two files say how:
 
 - **[AGENTS.md](AGENTS.md)** — what a report or a port needs: build hash, CPU and AVX2, GPU and driver,
@@ -350,11 +495,11 @@ To package a clean checkout, run the release script. For a local test build with
 .\scripts\build-release.ps1
 ```
 
-The script builds `vodka.exe` with `-C target-cpu=x86-64-v3` and bundles it with `vodka-launcher.exe` and the replacement shaders. It writes the portable folder, ZIP, installer and checksums under `dist\`. Use `-SkipInstaller` for a portable build. This also removes any previous installer from `dist\`. Use `-TargetDir` for a dedicated Cargo output directory or `-SkipBuild` to repackage an existing compatible release build. Extract the resulting ZIP outside the checkout and follow the quick start.
+The standard packaging script builds `vodka.exe` with `-C target-cpu=x86-64-v3` and bundles it with `vodka-launcher.exe` and the replacement shaders. It writes the portable folder, ZIP, installer and checksums under `dist\`. Use `-SkipInstaller` for a portable build. This also removes any previous installer from `dist\`. Use `-TargetDir` for a dedicated Cargo output directory or `-SkipBuild` to repackage an existing compatible release build. Extract the resulting ZIP outside the checkout and follow the [quick start](#quick-start).
 
 ## License and credits
 
-VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6). The full credit chain is also in [CREDITS.md](CREDITS.md).
+vodka-oldGPUs continues the **GPL-3.0-or-later** license of VODKA. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6). The full credit chain is also in [CREDITS.md](CREDITS.md).
 
 **PascalVODKA** is an unofficial fork of VODKA maintained by CheatoOfficial and contributors: [CheatoOfficial/pascalvodka](https://github.com/CheatoOfficial/pascalvodka).
 

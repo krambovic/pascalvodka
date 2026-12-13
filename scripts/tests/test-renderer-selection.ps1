@@ -1,0 +1,205 @@
+# Windows PowerShell 5.1 or pwsh. Test only offline modes against text placeholders.
+$ErrorActionPreference = 'Stop'
+$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$root = Join-Path $temp ('vodka render [A&B] ' + [char]0x0416 + [guid]::NewGuid().ToString('N'))
+$selector = Join-Path $root 'scripts\select-renderer.ps1'
+$mesh = Join-Path $root 'renderers\meshemu'
+$nomesh = Join-Path $root 'renderers\nomesh'
+$oldEnv = @{}
+$cases = 0
+
+# A regression must not launch even a placeholder via Start-Process.
+function Start-Process { throw 'Unexpected process launch in offline mode.' }
+
+function Set-FixtureFile([string]$Dir, [string]$Name, [string]$Content) {
+    $file = Join-Path $Dir $Name
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+    [IO.File]::WriteAllText($file, $Content)
+}
+
+# Include empty directories and content, not just filenames. The only permitted
+# addition is the selected portable config on its first -PrepareOnly.
+function Get-Tree([string]$Except) {
+    $entries = Get-ChildItem -LiteralPath $root -Recurse -Force | Sort-Object FullName | ForEach-Object {
+        if ($_.FullName -ne $Except) {
+            if ($_.PSIsContainer) { "$($_.FullName)\" }
+            else {
+                $digest = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+                "$($_.FullName) $($_.LastWriteTimeUtc.Ticks) $digest"
+            }
+        }
+    }
+    return $entries -join [Environment]::NewLine
+}
+
+function Invoke-Selection([hashtable]$Options, [string]$Reject, [switch]$Prepare, [string]$NewFile) {
+    $before = Get-Tree
+    $failure = $null
+    try {
+        if ($Prepare) { $result = & $selector @Options -PrepareOnly }
+        else { $result = & $selector @Options -DryRun }
+    } catch { $failure = $_ }
+    if ($before -cne (Get-Tree $NewFile)) { throw 'Unexpected change to the portable tree.' }
+    if ($Reject) {
+        if (!$failure) { throw "Expected selection to fail: $Reject" }
+        if ("$($failure.FullyQualifiedErrorId) $failure" -notmatch $Reject) { throw $failure }
+    } elseif ($failure) { throw $failure }
+    $script:cases++
+    if (!$Reject) { return $result }
+}
+
+function Assert-Plan([hashtable]$Options, [string]$Name, [string]$Dir, [switch]$Configured, [switch]$Prepare) {
+    $plan = Invoke-Selection $Options -Prepare:$Prepare
+    $expected = @{
+        Renderer = $Name
+        Experimental = ($Name -eq 'NoMesh')
+        RuntimeDir = $Dir
+        Launcher = Join-Path $Dir 'vodka-launcher.exe'
+        Executable = Join-Path $Dir 'vodka.exe'
+        CacheDir = Join-Path $Dir 'cache'
+        DataDir = Join-Path $Dir 'data'
+        ShaderReplace = Join-Path $Dir 'shader-replace'
+        ConfigPath = Join-Path $Dir 'launcher-config.json'
+        ConfigExists = $Configured.IsPresent
+    }
+    if ($Name -eq 'NoMesh') {
+        $expected.Launcher = $null
+        $expected.ConfigPath = $null
+    }
+    if (@($plan).Count -ne 1) { throw 'Expected a single renderer selection.' }
+    foreach ($key in $expected.Keys) {
+        if ($plan.PSObject.Properties.Name -notcontains $key -or $plan.$key -ne $expected[$key]) {
+            throw "$Name $key expected '$($expected[$key])', got '$($plan.$key)'."
+        }
+    }
+    return $plan
+}
+
+function Assert-PortableConfig([hashtable]$Options, $Plan) {
+    [void](Invoke-Selection $Options -Prepare -NewFile $Plan.ConfigPath)
+    # Read as bytes: a BOM accepted by ReadAllText is not valid for serde_json.
+    $json = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($Plan.ConfigPath))
+    if (!$json.TrimStart().StartsWith('{')) { throw 'Expected a UTF-8 object without a BOM.' }
+    $config = $json | ConvertFrom-Json
+    # serde uses the exact camelCase keys, unlike PowerShell's property lookup.
+    if ($config.PSObject.Properties.Name -cnotcontains 'paths') { throw 'Missing paths.' }
+    $paths = $config.paths
+    foreach ($key in 'larpExe', 'cacheDir', 'dataDir', 'shaderReplace') {
+        if ($paths.PSObject.Properties.Name -cnotcontains $key) { throw "Missing $key." }
+    }
+    if ($paths.larpExe -ne $Plan.Executable -or $paths.cacheDir -ne $Plan.CacheDir -or
+        $paths.dataDir -ne $Plan.DataDir -or $paths.shaderReplace -ne $Plan.ShaderReplace) {
+        throw "Wrong portable paths in $($Plan.ConfigPath)."
+    }
+    # Keep unrelated user preferences and reject cross-renderer paths without rewriting anything.
+    $config | Add-Member -NotePropertyName language -NotePropertyValue 'ru' -Force
+    [IO.File]::WriteAllText($Plan.ConfigPath, ($config | ConvertTo-Json -Depth 10))
+    [void](Invoke-Selection $Options -Prepare)
+    [void](Assert-Plan $Options $Plan.Renderer $Plan.RuntimeDir -Configured)
+}
+
+try {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $selector))
+    [IO.File]::Copy((Join-Path $PSScriptRoot '..\select-renderer.ps1'), $selector)
+    foreach ($key in 'LARP_CACHE_DIR', 'LARP_DATA_DIR', 'LARP_SHADER_REPLACE') {
+        $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key)
+        [Environment]::SetEnvironmentVariable($key, (Join-Path $root "foreign\$key"))
+    }
+    $chooseMesh = @{ Root = $root; Renderer = 'MeshEmu' }
+    $chooseNoMesh = @{ Root = $root; Renderer = 'NoMesh' }
+    $common = 'vodka.exe', 'D3D12/D3D12Core.dll', 'shader-replace/a.dxil'
+    foreach ($file in $common + @('vodka-launcher.exe', 'd3d12.dll', 'tools/dxcompiler.dll')) {
+        Set-FixtureFile $mesh $file "MeshEmu $file"
+    }
+    Invoke-Selection @{} 'meshemu-conv'
+    Set-FixtureFile $mesh 'tools/meshemu-conv.exe' 'converter'
+    $default = Assert-Plan @{} 'MeshEmu' $mesh
+    Invoke-Selection $chooseNoMesh 'nomesh'
+    Invoke-Selection @{ Renderer = 'unknown' } 'ValidateSet|ParameterArgumentValidation'
+
+    $manifest = [ordered]@{
+        schema = 1
+        renderer = 'NoMesh'
+        repository = 'https://github.com/cgz12345/larp-nomesh-patch'
+        revision = '2a724bba509957cdc76980daaeb6b5ef175f8706'
+        baseRevision = '8c65543e1b02bdb7c3c84e28a6f285f5685c7121'
+        vodkaRevision = 'ad61e45734ef790fe2de3f16e425eb566e48fc2d'
+        replayTree = '42ed93a2b931f5e41ec46aef68fb39baa9b0512d'
+        buildId = '2a724bba5099-20261214010000'
+        files = [ordered]@{}
+    }
+    $contents = @{}
+    foreach ($file in $common) {
+        $contents[$file] = if ($file -eq 'vodka.exe') { "VODKA-BUILD-ID:$($manifest.buildId);" } else { "NoMesh $file" }
+        Set-FixtureFile $nomesh $file $contents[$file]
+        $manifest.files[$file] = (Get-FileHash -LiteralPath (Join-Path $nomesh $file)).Hash
+    }
+    Invoke-Selection $chooseNoMesh 'manifest'
+    $identity = $manifest | ConvertTo-Json -Depth 4
+    Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace($manifest.revision, ('a' * 40)))
+    Invoke-Selection $chooseNoMesh 'revision'
+    Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace($manifest.replayTree, ('b' * 40)))
+    Invoke-Selection $chooseNoMesh 'replayTree'
+    Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace($manifest.repository, 'wrong-fork'))
+    Invoke-Selection $chooseNoMesh 'repository|manifest'
+    Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace('NoMesh', 'MeshEmu'))
+    Invoke-Selection $chooseNoMesh 'renderer|manifest'
+    # A matching file digest does not imply the executable matches the stated build.
+    Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace($manifest.buildId, '2a724bba5099-20261214010001'))
+    Invoke-Selection $chooseNoMesh 'build'
+    Set-FixtureFile $nomesh 'nomesh-manifest.json' $identity
+    $experimental = Assert-Plan $chooseNoMesh 'NoMesh' $nomesh
+    [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh)
+
+    # Do not silently substitute the available experimental backend for a broken default.
+    Remove-Item -LiteralPath (Join-Path $mesh 'vodka.exe')
+    Invoke-Selection @{} 'vodka\.exe'
+    [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh)
+    Set-FixtureFile $mesh 'vodka.exe' 'MeshEmu vodka.exe'
+
+    foreach ($file in 'd3d12.dll', 'tools/meshemu-conv.exe', 'vodka-launcher.exe', 'launcher-config.json') {
+        Set-FixtureFile $nomesh $file 'wrong proxy'
+        Invoke-Selection $chooseNoMesh 'proxy|meshemu|launcher'
+        Remove-Item -LiteralPath (Join-Path $nomesh $file)
+    }
+    foreach ($file in $common) {
+        Set-FixtureFile $nomesh $file ($contents[$file] + 'stale')
+        Invoke-Selection $chooseNoMesh 'SHA-?256|hash'
+        Set-FixtureFile $nomesh $file $contents[$file]
+    }
+
+    # Switching with warm caches must not merge, relocate or clear either backend.
+    Set-FixtureFile $mesh 'cache/shaders/warm' 'MeshEmu cache'
+    Set-FixtureFile $nomesh 'cache/shaders/warm' 'NoMesh cache'
+    Assert-PortableConfig $chooseMesh $default
+    [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh -Prepare)
+    $original = [IO.File]::ReadAllText($default.ConfigPath)
+    $other = @{
+        larpExe = $experimental.Executable
+        cacheDir = $experimental.CacheDir
+        dataDir = $experimental.DataDir
+        shaderReplace = $experimental.ShaderReplace
+    }
+    foreach ($key in $other.Keys) {
+        $config = $original | ConvertFrom-Json
+        $config.paths.$key = $other[$key]
+        [IO.File]::WriteAllText($default.ConfigPath, ($config | ConvertTo-Json -Depth 10))
+        Invoke-Selection $chooseMesh 'config' -Prepare
+    }
+    [IO.File]::WriteAllText($default.ConfigPath, $original.Replace('"larpExe"', '"LarpExe"'))
+    Invoke-Selection $chooseMesh 'config'
+    [IO.File]::WriteAllText($default.ConfigPath, $original, [Text.UTF8Encoding]::new($true))
+    Invoke-Selection $chooseMesh 'BOM|config'
+    [IO.File]::WriteAllText($default.ConfigPath, '{invalid')
+    Invoke-Selection $chooseMesh 'JSON|config'
+    [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh)
+    [IO.File]::WriteAllText($default.ConfigPath, $original)
+    [void](Assert-Plan @{} 'MeshEmu' $mesh -Configured)
+    Write-Host "Renderer selection: $cases offline cases passed."
+} finally {
+    foreach ($key in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $oldEnv[$key]) }
+    if ((Test-Path -LiteralPath $root) -and (Resolve-Path -LiteralPath $root).ProviderPath -eq $root -and
+        $root.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase)) {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}

@@ -60,7 +60,7 @@ private copies and verify shader macros, dispatch dimensions and reference revis
 
 1. Gemini commits each tested change on `gemini/shaders` and pushes with
    `git push origin gemini/shaders`. Verify the destination
-   `https://github.com/krambovic/pascalvodka.git`. Mark the exact tested SHA ready
+   `https://github.com/krambovic/vodka-oldGPUs.git`. Mark the exact tested SHA ready
    in the shared Gemini note. No direct pushes to main, releases or auto-merges.
 2. Codex reads the note, inspects `git log main..gemini/shaders` and
    `git diff main...gemini/shaders`, then reviews the exact proposed SHA, provenance,
