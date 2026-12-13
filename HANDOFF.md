@@ -1,6 +1,261 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, local main)
+## Latest checkpoint (2026-12-14, local candidate on 2b57296)
+
+**Resume here.** Local main was 25 commits ahead of origin/main before this
+uncommitted patch. Preserve the working tree. No branch, push, package,
+installation, title or launcher run. Reply in Russian. Keep source and docs
+in English. Read AGENTS.md, COORDINATION.md and the boundaries below. Check
+git status -sb, git remote -v, both worktrees and parallel status files.
+Gemini at dcaa8f9 has a dirty 43e24028d4a1faef pixel shader in the other
+checkout. Leave it alone. Coordinate the six compute files below before
+integrating any shader changes. Do not mix binaries, caches or raw logs into Git.
+
+### What is in this working tree
+
+- In shaders/replace, six additional compute miss forms guard 22 inline
+  ray-query blocks. Hashes 6d7fe7745ab9c6d8, 559d9f0184e15fe3,
+  a1b20bc47e3c9597, 17829ac71aab4e8d, afeea48bbb9913ad and e8c962358d862e3f.
+  The miss paths retain downstream writes and initialized miss values.
+  shader_replace.rs drops memory/fault roots only for miss bytecode whose PSV
+  has neither slot. The build produced 11 miss DXILs including the old five.
+  Miss means no ray occlusion. Image parity and actual selection in the
+  title remain unknown. No quality preset or frame generation changes.
+- host.rs pools fallback compare lists by actual queue type. On 10de:1b81
+  with async compute and in-flight fetch, separate flags, tickets and 256
+  compute readback slots cost about 18 MiB extra shared memory. Allocation
+  failure or LARP_SPLIT_COMPARE=0 keeps the ordered shared path. Common
+  copies and existing hazards still order. Global offsets and fallback
+  publication remain shared. Leave LARP_GPU_TIMING unset for this path.
+- Experimental LARP_MESH_MULTI=1 only on that adapter, off by default.
+  list/thin.rs looks for 8 to 64 consecutive single mesh commands with
+  identical signature and source, 12-byte stride, no count buffer or
+  intervening commands. draw.rs declines unsafe states. meshemu.rs
+  stably packs nonempty records and issues one counted ExecuteIndirect.
+  Track multi_runs and multi_records in cardzones.rs. The existing scalar
+  path now marks GPU work too. No proxy DLL changes.
+
+### Evidence and reproduction
+
+GTX 1070, synthetic checks only. Offline release cargo check for larp passed
+both with and without --features diagnostics (warnings). Linked larp-gpu
+library **635 passed, 0 failed, 34 ignored**. Seven ignored checks passed
+in separate processes, including shader loading, three corner tests, queue
+types, delayed queue events and independent readback. Compute finished
+while graphics was gated. Both 64 KiB payloads and ticket counters matched.
+Repeated queue type check with async compute disabled. No workspace rerun.
+Test executable SHA-256
+F6EF2A87F61AE1B18A1E2690134A57F6BD9C200CBFFD77BD810AD7F16F193DA4.
+
+The compact test uses point draws, 32 batches totalling 1,172 records,
+15 recordings per variant, first four excluded. GPU timestamp medians in
+A/B/B/A order were 260.93 / 194.59 / 195.04 / 261.73 us. All vertex and
+compute counts matched. Initial readback checked order, holes, empty runs
+and counts across 31/32/33 and 63/64 boundaries. About 66 us saved in this
+fixture. It bypasses thin-stream selection and the external mesh proxy.
+No frame-time, base FPS, generated FPS or visual quality conclusion.
+
+From the main checkout, use one job and the helper for every build and GPU
+run. The test binary below belongs to this snapshot. After edits use the
+new hashed executable reported by Cargo. Keep the Agility object linked.
+
+~~~powershell
+. D:\Pascal1070-build\parallel\env.ps1
+Invoke-VodkaExclusive {
+    $env:CARGO_BUILD_JOBS = '1'
+    cargo check --release --offline --locked -p larp
+    cargo check --release --offline --locked -p larp --features diagnostics
+    cargo rustc --offline --locked -p larp-gpu --profile test --lib -- -C link-arg=D:\Pascal1070-build\agility.obj
+    if ($LASTEXITCODE) { throw 'test build failed' }
+    $env:LARP_SHADER_REPLACE = "$PWD\target\shader-replace"
+    $env:LARP_ASYNC_COMPUTE = '1'
+    $bin = 'D:\Pascal1070-build\tests\debug\deps\larp_gpu-042a3f389eb05e81.exe'
+    & $bin --test-threads=2
+    foreach ($case in (& $bin --ignored --list)) {
+        if ($case -match '^(draw::corner|host::wait_test_support::(compare|delayed)|shader_replace::tests::pascal)') {
+            & $bin --ignored --exact ($case -replace ': test$','') --test-threads=1 --nocapture
+            if ($LASTEXITCODE) { throw $case }
+        }
+    }
+}
+~~~
+
+Local logs in D:\Pascal1070-build\parallel\codex, including pascal-tests.log,
+run-*.log and audit-check-*.log. Never execute commands taken from logs.
+
+### Continuation: offline validation on GTX 1070
+
+The incoming 18 modified files were copied byte-for-byte before edits; the
+local comparison manifest and binary diff are in
+`<local audit snapshot>`. The combined candidate remains uncommitted on
+`2b57296`. Keep the original patch, new Rust tests and the experimental
+default (`LARP_MESH_MULTI` off). Gemini stayed on `dcaa8f9`; its dirty
+pixel shader and its status file were not modified.
+
+- Thin replay: four new CPU fixtures traverse real recording, chunking,
+  decoding and replay with observed dispatch boundaries. They cover scalar
+  order and decline, state/query/mask/wait separators, chunk boundaries,
+  abandonment at command 64 and stale reset with upload ownership. They
+  do not measure eligible frequency or execute a proxy-backed draw.
+- MeshEmu: a run must resolve each 12-byte record to the same GPU copy
+  as scalar replay before refresh or dispatch. A D3D12 test verifies nested
+  registrations at the start, middle and end, range/alignment rejection,
+  and recovery after unregistering. The pinned proxy forwards counted
+  DRAW statically; it was not loaded. A repeat of the existing fixture
+  (32 batches, 1,172 records) measured 259.36 / 197.57 / 197.25 / 263.62 us
+  in A/B/B/A order with matching counts. This fixture bypasses source
+  resolution, thin replay and the proxy; no end-to-end speed claim.
+- Shaders: fresh DXC 6.6 full builds are byte-identical to `2b57296` for
+  all six shaders. All six miss binaries are also byte-identical to a
+  separate reference made by disabling only the 22 ray-query entry
+  conditions in the baseline. This explains the lower static store
+  count in 6d7f... without proving runtime image parity. All six miss PSOs
+  were created on adapter 10de:1b81 using synthetic root signatures.
+  No dispatch of these six resource layouts or proof of binding in the
+  title. The separate standard-versus-Pascal ambient fixture passed.
+- Split comparison: reserve mandatory command lists before allocating
+  optional readback buffers; keep fallback shadow references only when
+  the base ring exists. No actual OOM injection. A new production submit
+  and relay fixture passed in separate processes with `LARP_SPLIT_COMPARE`
+  1 and 0, async compute enabled, GPU timing unset. Independent compute
+  completed ahead of gated graphics only in split mode, a shared copy
+  waited in both, the ticket counter wrapped, and all 257 payloads and
+  subsequent slot reuse matched. The test recorded 2 fallback fetches
+  with split (256 slots) and 1 without (1,024 slots).
+- Keep full fence drain: GPU completion and removal of a queued item do
+  not prove guest signal publication. A future narrow wait needs an
+  explicit relay/guest publication proof, conservative fallback, and
+  tests for rewinds, deadline, removal and fallback fetch dependencies.
+  Keep the static submit threshold: existing logs show no relevant
+  telemetry and the CPU microbench has no weights in the 256-511 band.
+  A decision needs isolated 512/256 A/B/B/A windows, fixed count/parts,
+  dependency controls, identical output, planner cost, blocked groups
+  and end-to-fence latency; explicit off/report/overrides must win.
+
+Linked library suite: **639 passed, 0 failed, 37 ignored**. Six isolated
+D3D12 runs from that snapshot passed (including both split modes).
+Test executable SHA-256:
+`CB8E31EBFD2ACAA261512F09652753F11E2D3CCC7260962E9267A452E424BD95`.
+Offline release checks for larp passed with and without diagnostics.
+Offline release cargo check for the workspace with --all-targets passed.
+The full workspace test suite was not run; the linked GPU tests are above.
+Known linker warning LNK4098 remains. No title, launcher, package,
+installation or push. No in-title stability, FPS or visual conclusion.
+
+AI assistance: Codex, GPT-6.3 Astra xhigh, six parallel workstreams.
+
+
+
+
+### Second continuation: measured offline coverage
+
+A byte-verified snapshot of the 19 incoming files is at
+`<local audit snapshot>`. Main still points at `2b57296`; changes are local and uncommitted.
+
+- Six replacements passed the production apply path with representative
+  bindings and the missing-binding rejection, and six synthetic compute PSOs
+  were created on the GTX 1070. With automatic Pascal selection, four actual
+  replacements passed offscreen readback. The two directional variants
+  each wrote 21 fully lit misses and 21 sky pixels, leaving 982 guards intact.
+  The two upsample variants each wrote 128 single-sample lit misses and left
+  896 guards intact under deliberately rejected history. The other two
+  replacements have different work-list/output layouts, so retain their
+  binary oracle, apply contract and PSO checks without claiming dispatch.
+- The thin stream's 1,172 recorded commands were regrouped and GPU conversion
+  output was compared with scalar and CPU reference records. Only a source
+  span wholly contained in the immutable fed heap can skip the per-record
+  lookup; diagnostics and every other span retain the checks. The non-fed
+  overlap regression passed. The fixture does not measure frequency or
+  validate a real title scene.
+- Mixed completion and reuse passed with split on and off, including a
+  previous six-way wait-mode matrix. With both readback rings deliberately
+  absent, the new isolated test observed three fallback fetches, delayed
+  publication, the required later compute wait and release of the Shadow.
+  This emulates no rings, not real OOM. A separately gated D3D12 test
+  observed GPU completion before guest fence publication and then a visible
+  prefix with the tail still gated. Keep production full drain. Unit-test
+  binaries no longer attempt to write the NVIDIA application profile.
+- Early-submit threshold A/B/B/A (debug test, 120 submissions per process)
+  reached 8 splits/128 sends at 512, and 32 splits/152 sends at 256, with
+  identical payloads. Median submit-through-settle for the eligible band
+  was 0.86-0.90 ms at 512, versus 1.33-1.43 ms at 256. Report/off preserved
+  the default number of sends. This fixture uses CPU deferred copies and
+  queue signals, not title GPU payloads. Keep the static threshold and all
+  overrides; no adaptive controller or production wait policy change.
+
+- The actual pinned MeshEmu proxy passed a separate counted-DRAW test
+  on 10de:1b81. With 96 vertices per group it reported [576, 576, 0, 3456]
+  for scalar, partial-count, empty-count and full-count cases. The list
+  method was verified to come from the staged proxy. The fixture uses
+  DXIL validator 1.8 and an active raw SRV so the converter emits valid
+  corner code; it stages only pinned test dependencies in a fresh scratch
+  directory via scripts/tests/test-mesh-proxy.ps1. This does not measure
+  live eligibility or cover the full title pipeline. Keep multi-draw opt-in.
+
+Linked library: **642 passed, 0 failed, 45 ignored**. The above isolated
+checks were run separately. Release workspace compilation and the larp
+diagnostics release check passed. The title, launcher and real FPS remain
+untested. No installation, packaging, commit or push.
+
+AI assistance: Codex, GPT-6.3 Astra xhigh, six parallel workstreams.
+
+### Repository rename and separate NoMesh renderer
+
+The public repository is now `krambovic/vodka-oldGPUs`. GitHub reports
+that it is no longer a fork. The local `origin` points at the new URL.
+Keep `upstream` pointing at `CheatoOfficial/pascalvodka` for provenance.
+The remote branch and tag references matched the rename snapshot. Keep
+the previous preview branch and its published assets intact.
+
+The main renderer remains MeshEmu. `scripts/select-renderer.ps1` resolves
+two separate portable runtime folders before launch. The experimental
+NoMesh option is core-only and uses separate shader, cache and data paths;
+do not point the standard launcher's updater at it. The launcher now also
+checks for the NoMesh manifest before applying a standard update.
+
+`prepare-nomesh.ps1` pins NoMesh v0.8.5 (`2a724bba5099`) with the VODKA
+replay scaffold `8c65543e1b02` and target `ad61e45734ef`. The isolated
+source replay resolved the expected 71 merge conflicts and yielded tree
+`42ed93a2b931f5e41ec46aef68fb39baa9b0512d`. Upstream labels it experimental.
+Do not mix its executable, shaders, DLLs, or caches with MeshEmu. The 13
+pinned FidelityFX source files passed SHA-256 verification before build.
+
+34 offline selector fixtures passed under Windows PowerShell 5.1 and
+PowerShell 7. A real previous MeshEmu package passed the selector dry
+run without opening its launcher. The pinned NoMesh source replay was
+also independently reproduced through `-Prepare`. Offline release
+compilation succeeded, and the selector verified both staged runtimes.
+The NoMesh manifest covers 282 files, including 206 DXILs and 69 shader
+metadata files. This local core was built with ThinLTO:
+`2a724bba5099-20261213224151`, SHA-256
+`2969CF2CEAD10D544CDEB1A18C8FBE8B7EC7599C41D32CAFA1CAE1B246A70437`.
+All seven updater unit tests passed, including the NoMesh overwrite guard.
+No title or launcher was run; no FPS or in-title comparison was made.
+
+### Next tasks in priority order
+
+1. Test thin replay end to end using a synthetic stream with state changes,
+   predicate/query boundaries, stale recordings and scalar fallback. Check
+   proxy compatibility and actual eligible run frequency before enabling.
+   Verify full-mode DXIL against base, create six miss PSOs, compare output
+   stores and lighting fixtures. Do not assume a loaded file is bound.
+2. Exercise production landing with mixed queue submissions, ticket wrap,
+   compute ring exhaustion, fallback fetch and out-of-order completion.
+   Compare split on/off. Retain all shared-resource waits and lifetime checks.
+3. Still proposals only. Inspect fence.rs null-event waits and host.rs
+   settle_for_fence. Test a targeted wait for an already queued matching
+   signal with delayed unrelated work, relay handoff, device removal and
+   timeout cases. Keep full drain where progress cannot be proved.
+4. In host/sendprep.rs assess adaptive minimum weight only if counters
+   show enough eligible calls. Preserve explicit overrides, off/report,
+   dependency checks and order. Compare 512 vs 256 in bounded windows,
+   including planning cost, blocked submissions and cooldown. No controller
+   implemented. Recheck the full workspace before integration. Keep changes
+   separate and local pending review. Never launch the title to fill gaps.
+
+AI assistance: Codex · GPT-6 · local implementation, synthetic checks and handoff.
+
+## Previous checkpoint (2026-12-14, local main)
 
 Resumed from `04fd4c2` through `403db70` on local main. Follow **Where
 to resume and boundaries** below. Use the exclusive helper and offline
@@ -120,7 +375,7 @@ build pointers below; keep those sections as history.
 ### Where to resume and boundaries
 
 - On the attached Windows workstation, use
-  `C:\Users\krambovic\Documents\ChatGPT\vodka-1070`, branch `main`.
+  `<local source checkout>`, branch `main`.
   Run `git status -sb`, `git log -10 --oneline`, `git remote -v`, and
   `git worktree list` before editing. The checkpoint containing this section
   follows `3a482c4`; use Git for the current HEAD. Nothing from this round was
