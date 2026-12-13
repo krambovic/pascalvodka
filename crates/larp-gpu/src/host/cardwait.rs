@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::Win32::System::Threading::INFINITE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,92 @@ fn bound() -> Option<Duration> {
             .unwrap_or(30)
     });
     (seconds != 0).then(|| Duration::from_secs(seconds))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PollFailure {
+    Removed,
+    TimedOut(u64),
+}
+
+/// After registration fails there is no event to wait on. Keep one
+/// deadline across polls, and let an already completed fence win at it.
+fn poll(
+    target: u64,
+    limit: Option<Duration>,
+    mut completed: impl FnMut() -> u64,
+    elapsed: impl Fn() -> Duration,
+    mut removed: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> Result<(), PollFailure> {
+    let mut check_device = Duration::ZERO;
+    loop {
+        let value = completed();
+        if value == u64::MAX {
+            return Err(PollFailure::Removed);
+        }
+        if value >= target {
+            return Ok(());
+        }
+        let now = elapsed();
+        if now >= check_device {
+            if removed() {
+                return Err(PollFailure::Removed);
+            }
+            check_device = now + Duration::from_secs(1);
+        }
+        if limit.is_some_and(|bound| now >= bound) {
+            return Err(PollFailure::TimedOut(value));
+        }
+        pause();
+    }
+}
+
+pub(super) fn poll_fence(fence: &ID3D12Fence, target: u64, what: &str) {
+    let start = Instant::now();
+    let limit = if mode() == Mode::Watchdog { bound() } else { None };
+    // SAFETY: queries on the caller's live fence and the process device.
+    let result = poll(
+        target,
+        limit,
+        || unsafe { fence.GetCompletedValue() },
+        || start.elapsed(),
+        || super::host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err()),
+        || std::thread::sleep(Duration::from_millis(1)),
+    );
+    match result {
+        Ok(()) => {}
+        Err(PollFailure::Removed) => super::fail(format_args!("device removed polling {what} fence {target}")),
+        Err(PollFailure::TimedOut(value)) => {
+            let context = format!(
+                "{what} fence at {value}, waiting for {target} exceeded LARP_CARD_WAIT_BOUND_S after {} s",
+                start.elapsed().as_secs()
+            );
+            crate::stall::say(&context);
+            super::fail(format_args!("{context}"));
+        }
+    }
+}
+
+#[test]
+fn failed_registration_polls_one_deadline_and_rejects_removal() {
+    use std::cell::Cell;
+    let simulate = |values: &[u64], limit: Option<u64>, lost_at: usize| {
+        let tick = Cell::new(0);
+        poll(
+            3,
+            limit.map(Duration::from_secs),
+            || values[tick.get()],
+            || Duration::from_secs(tick.get() as u64),
+            || tick.get() >= lost_at,
+            || tick.set(tick.get() + 1),
+        )
+    };
+    assert_eq!(simulate(&[0, 1, 3], Some(2), 99), Ok(()));
+    assert_eq!(simulate(&[0, 1, 2], Some(2), 99), Err(PollFailure::TimedOut(2)));
+    assert_eq!(simulate(&[0, 0, 0, 4], None, 99), Ok(()));
+    assert_eq!(simulate(&[1, u64::MAX], None, 99), Err(PollFailure::Removed));
+    assert_eq!(simulate(&[1, 1], None, 1), Err(PollFailure::Removed));
 }
 
 /// Waits in one-second slices so removal and a stuck GPU are recognized

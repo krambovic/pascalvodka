@@ -6930,15 +6930,7 @@ fn relay_worker() {
             Ok(()) => host.relay_land(&mut items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
-                // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                wait_fence(&host.fences[queue], target, Some(event), "the relay");
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -14545,6 +14537,45 @@ fn wait_long(event: HANDLE, what: &str) {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
         }
     }
+}
+
+/// Wait on a private auto-reset event. A failed registration must not
+/// restart the watchdog deadline or make a caller wait on an unarmed event.
+fn wait_fence(fence: &ID3D12Fence, target: u64, event: Option<HANDLE>, what: &'static str) {
+    if let Some(event) = event {
+        // SAFETY: the caller holds the event exclusively until the wait ends.
+        match unsafe { fence.SetEventOnCompletion(target, event) } {
+            Ok(()) => return wait_card(event, what),
+            Err(error) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(%error, what, target, "fence event registration failed, polling (said once)"));
+            }
+        }
+    }
+    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, target);
+    cardwait::poll_fence(fence, target, what);
+}
+
+/// A null event would block inside the driver and bypass the watchdog.
+/// Cache one auto-reset event per waiting thread, outside the paging lock.
+pub(crate) fn wait_residency(fence: &ID3D12Fence, target: u64) {
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: this wrapper owns the event and no wait still uses it.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static IDLE: std::cell::Cell<Option<Event>> = const { std::cell::Cell::new(None) };
+    }
+    // Take the event out of the cache so a reentrant wait cannot steal it.
+    let event = IDLE.try_with(|slot| slot.take()).ok().flatten().or_else(|| {
+        // SAFETY: fresh unnamed auto-reset event, initially unsignalled.
+        unsafe { CreateEventW(None, false, false, None) }.ok().map(Event)
+    });
+    wait_fence(fence, target, event.as_ref().map(|e| e.0), "texture residency");
+    let _ = IDLE.try_with(|slot| slot.set(event));
 }
 
 /// Waits for `event`, which the card sets at a fence value. With the

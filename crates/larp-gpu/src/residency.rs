@@ -236,16 +236,15 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: a null event waits synchronously. Confirm completion even
-    // after a successful wake, since removal can also release the wait.
-    unsafe {
-        let _ = fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default());
-        loop {
-            match resident(fence.GetCompletedValue(), value) {
-                Err(()) => crate::host::fail(format_args!("device removed while waiting for texture residency")),
-                Ok(true) => return,
-                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
-            }
+    // Another thread may have pruned the entry and reused its monotonically
+    // increasing fence since the paging lock was released.
+    // SAFETY: the caller holds this fence through the wait.
+    let ready = || resident(unsafe { fence.GetCompletedValue() }, value)
+        .unwrap_or_else(|()| crate::host::fail(format_args!("device removed while waiting for texture residency")));
+    if !ready() {
+        crate::host::wait_residency(fence, value);
+        if !ready() {
+            crate::host::fail(format_args!("texture residency event woke before fence {value}"));
         }
     }
 }

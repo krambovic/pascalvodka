@@ -68,6 +68,38 @@ pub(crate) fn adapter_name(host: &Host) -> String {
 }
 
 #[test]
+#[ignore = "requires isolated D3D12 graphics and compute queues"]
+fn delayed_queues_wait_for_their_own_event_or_poll_target() {
+    let host = host().expect("a D3D12 device");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    std::thread::scope(|scope| {
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            scope.spawn(move || {
+                // SAFETY: this test owns a separate monotonically increasing fence per queue.
+                let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+                for target in 1..=6 {
+                    let gate = QueueGate::new(host, queue, Duration::from_secs(5));
+                    unsafe { host.queues[queue].Signal(&fence, target) }.unwrap();
+                    assert_eq!(unsafe { fence.GetCompletedValue() }, target - 1);
+                    let release = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(15));
+                        assert!(gate.is_closed());
+                        drop(gate);
+                    });
+                    if target % 3 == 0 {
+                        wait_fence(&fence, target, None, "test fallback");
+                    } else {
+                        wait_residency(&fence, target);
+                    }
+                    assert_eq!(unsafe { fence.GetCompletedValue() }, target);
+                    release.join().unwrap();
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn readback_faults_stop_before_wait_or_publication() {
     let injected = || Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "injected"));
     let result = finish_mip_readback(7, injected(), || panic!("registered after signal failure"), || panic!());
