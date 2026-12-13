@@ -1,3 +1,4 @@
+// LARP_RT_MISS keeps the initialized no-hit values and all downstream outputs.
 // a1b20bc47e3c9597, compute: CS_RTDistantShadowTrace32_Tiled_d6296256_Wrapped, the distant shadow of
 // the directional light (pass_rt_dirshadow_dispatch), one wave of 32 lanes per group of 8 x 4 pixels.
 //
@@ -627,6 +628,7 @@ void comp_main()
                     float rq_t = 0.0f;
                     uint rq_contribution = 0u;
                     uint rq_geometry = 0u;
+#ifndef LARP_RT_MISS
                     if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                     {
                         uint rq_count = 0u;
@@ -657,6 +659,7 @@ void comp_main()
                         rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
                         rq_geometry = rq.CommittedGeometryIndex();
                     }
+#endif
                     _4297 = rq_hit ? 1u : 0u;
                     _4298 = rq_hit ? 1u : 0u;
                     site1_contribution = rq_contribution;
@@ -787,6 +790,7 @@ void comp_main()
                             float rq_t = 0.0f;
                             uint rq_contribution = 0u;
                             uint rq_geometry = 0u;
+#ifndef LARP_RT_MISS
                             if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 uint rq_count = 0u;
@@ -817,6 +821,7 @@ void comp_main()
                                 rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
                                 rq_geometry = rq.CommittedGeometryIndex();
                             }
+#endif
                             _7720 = rq_hit ? asuint(rq_t) : _4549;
                             _7721 = rq_hit ? 1u : 0u;
                             _16932 = _16929;
@@ -1212,6 +1217,7 @@ void comp_main()
                                     float rq_t = 0.0f;
                                     uint rq_contribution = 0u;
                                     uint rq_geometry = 0u;
+#ifndef LARP_RT_MISS
                                     if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
                                         uint rq_count = 0u;
@@ -1242,6 +1248,7 @@ void comp_main()
                                         rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
                                         rq_geometry = rq.CommittedGeometryIndex();
                                     }
+#endif
                                     _11444 = rq_hit ? 1u : 0u;
                                     _11445 = rq_hit ? 1u : 0u;
                                     site3_contribution = rq_contribution;
@@ -1369,6 +1376,7 @@ void comp_main()
                                             float rq_t = 0.0f;
                                             uint rq_contribution = 0u;
                                             uint rq_geometry = 0u;
+#ifndef LARP_RT_MISS
                                             if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 uint rq_count = 0u;
@@ -1399,6 +1407,7 @@ void comp_main()
                                                 rq_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
                                                 rq_geometry = rq.CommittedGeometryIndex();
                                             }
+#endif
                                             _14863 = rq_hit ? asuint(rq_t) : _11690;
                                             _14864 = rq_hit ? 1u : 0u;
                                             _16941 = _16938;

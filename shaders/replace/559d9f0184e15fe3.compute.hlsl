@@ -1,3 +1,4 @@
+// LARP_RT_MISS keeps the initialized no-hit values and all downstream outputs.
 // 559d9f0184e15fe3, compute: CS_TraceShadowRays_Checkerboard, one shadow ray per pixel of each
 // checkerboard pair of an 8 x 8 tile, toward a jittered point of the tile's light.
 //
@@ -1821,6 +1822,7 @@ void comp_main()
                 float3 rq_direction = float3(_1827, _1824, _1831);
                 bool rq_hit = false;
                 float rq_t = 0.0f;
+#ifndef LARP_RT_MISS
                 if ((0.0f < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                 {
                     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
@@ -1832,6 +1834,7 @@ void comp_main()
                     rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                     rq_t = rq.CommittedRayT();
                 }
+#endif
                 uint _5017 = rq_hit ? asuint(rq_t) : _2224;
                 uint _5018 = rq_hit ? 1u : 0u;
                 uint _5019 = 0u;

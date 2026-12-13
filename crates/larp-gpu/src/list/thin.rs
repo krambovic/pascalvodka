@@ -1820,13 +1820,72 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
+fn compatible_mesh_record(first: &[u64], next: &[u64], index: usize) -> bool {
+    matches!((first, next),
+        ([sig, 1, buffer, start, 0, unused], [other, 1, source, at, 0, tail])
+            if sig == other && buffer == source && unused == tail && start.checked_add(12 * index as u64) == Some(*at))
+}
+
+fn mesh_runs_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        crate::host::host().is_some_and(|h| h.pascal_1070())
+            && std::env::var("LARP_MESH_MULTI").as_deref() == Ok("1")
+    })
+}
+
+fn try_mesh_run(list: This, first: &[u64], count: usize) -> bool {
+    let Some((12, [[10, ..]])) = crate::signature::layout(first[0] as This) else { return false };
+    let Some((base, size)) = crate::resource::buffer_bytes(first[2] as This) else { return false };
+    if first[3].checked_add(count as u64 * 12).is_none_or(|end| end > size) { return false }
+    let Some(address) = (base as u64).checked_add(first[3]) else { return false };
+    let mut ran = false;
+    super::with_state(list, |host, state| ran = state.mesh_run(host, address, count));
+    if ran {
+        for _ in 0..count {
+            super::count_draw();
+        }
+    }
+    ran
+}
+
+#[test]
+fn mesh_runs_reject_changed_state_count_and_nonconsecutive_inputs() {
+    let a = [10, 1, 23, 16, 0, 0];
+    let b = [10, 1, 23, 28, 0, 0];
+    assert!(compatible_mesh_record(&a, &b, 1));
+    for field in 0..5 {
+        let mut c = b;
+        c[field] += 1;
+        assert!(!compatible_mesh_record(&a, &c, 1));
+    }
+    assert!(!compatible_mesh_record(&a, &b[..5], 1));
+    let mut overflow = a;
+    overflow[3] = u64::MAX - 11;
+    assert!(!compatible_mesh_record(&overflow, &b, 1));
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    translate_with(list, stream, abandoned, mesh_runs_enabled, try_mesh_run, run_plain)
+}
+
+// Keep the production dispatches statically bound. Tests can observe the real
+// replay loop without a device or changes to the process-wide feature gate.
+fn translate_with(
+    list: This,
+    stream: &[u64],
+    abandoned: &AtomicBool,
+    enabled: impl Fn() -> bool,
+    mut mesh: impl FnMut(This, &[u64], usize) -> bool,
+    mut plain: impl FnMut(u64, This, &[u64]) -> bool,
+) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    for (op, w) in commands(stream) {
+    let mut stream = commands(stream).peekable();
+    while let Some((op, w)) = stream.next() {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
@@ -1845,7 +1904,33 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
+        // Never span chunks or an abandonment check. Retain the scalar
+        // path for short runs, incompatible signatures and every state change.
+        if op == Plain::EXECUTE_INDIRECT as u64
+            && stream.peek().is_some_and(|(next, args)| *next == op && compatible_mesh_record(w, args, 1))
+            && enabled()
+        {
+            let limit = crate::meshemu::RUN_LIMIT.min((64 - calls % 64) as usize);
+            let mut count = 1;
+            while count < limit && stream.next_if(|(next, args)| {
+                *next == op && compatible_mesh_record(w, args, count)
+            }).is_some() {
+                count += 1;
+            }
+            if count > 1 {
+                calls += (count - 1) as u64;
+                if count < 8 || !mesh(list, w, count) {
+                    for i in 0..count {
+                        let mut record = [0; 6];
+                        record.copy_from_slice(w);
+                        record[3] += 12 * i as u64;
+                        plain(op, list, &record);
+                    }
+                }
+                continue;
+            }
+        }
+        if plain(op, list, w) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -2026,6 +2111,9 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod mesh_replay_tests;
 
 #[cfg(test)]
 mod scheduler_tests {

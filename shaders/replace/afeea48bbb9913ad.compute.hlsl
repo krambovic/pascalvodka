@@ -1,3 +1,4 @@
+// LARP_RT_MISS keeps the initialized no-hit values and all downstream outputs.
 // afeea48bbb9913ad, compute: CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled, the distant
 // shadow of a pixel quad: a short contact ray toward the light (site 1), then the far shadow ray in
 // two parts, each with a candidate body for alpha-tested casters (sites 2 and 3), then the quad's
@@ -503,6 +504,7 @@ void comp_main()
                         float3 rq1_direction = float3(asfloat(_728), _672, asfloat(_736));
                         bool rq1_hit = false;
                         float rq1_t = 0.0f;
+#ifndef LARP_RT_MISS
                         if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
@@ -514,6 +516,7 @@ void comp_main()
                             rq1_hit = rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                             rq1_t = rq1.CommittedRayT();
                         }
+#endif
                         _3898 = rq1_hit ? 1u : 0u;
                         _3899 = 0u;
                         _3900 = rq1_hit ? asuint(rq1_t) : 1101004800u;
@@ -666,6 +669,7 @@ void comp_main()
                             bool rq2_hit = false;
                             // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                             float _3962c = (_3962 > 0.0f || isnan(_3962)) ? _3962 : 0.0f;
+#ifndef LARP_RT_MISS
                             if ((_3962c < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
@@ -773,6 +777,7 @@ void comp_main()
                                     rq2_geometry = rq2.CommittedGeometryIndex();
                                 }
                             }
+#endif
                             _7213 = rq2_hit ? 1u : 0u;
                             _7214 = rq2_hit ? 1u : 0u;
                             _7215 = _3916;
@@ -904,6 +909,7 @@ void comp_main()
                                     float rq3_t = 0.0f;
                                     // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                                     float _4045c = (_4045 > 0.0f || isnan(_4045)) ? _4045 : 0.0f;
+#ifndef LARP_RT_MISS
                                     if ((_4045c < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
@@ -1006,6 +1012,7 @@ void comp_main()
                                         rq3_hit = rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                         rq3_t = rq3.CommittedRayT();
                                     }
+#endif
                                     _10666 = rq3_hit ? asuint(rq3_t) : _7493;
                                     _10667 = rq3_hit ? 1u : 0u;
                                     _10668 = _7216;

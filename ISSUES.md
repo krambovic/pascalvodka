@@ -3,6 +3,14 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 local render candidate
+
+Uncommitted on 2b57296. The [latest handoff](HANDOFF.md) records synthetic
+evidence for separate queue readback, compatible fallback lists, six extra
+compute miss forms and experimental mesh batching. Pending checks include
+mixed-queue landing under pressure, actual pipeline selection and image
+parity. No title run or release validation.
+
 ## GTX 1070 queue and buffer heap checks
 
 **Candidate** `403db70` against `04fd4c2` on Core i5-9400F, GTX 1070

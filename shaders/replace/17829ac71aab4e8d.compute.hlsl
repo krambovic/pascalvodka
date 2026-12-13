@@ -1,3 +1,4 @@
+// LARP_RT_MISS keeps the initialized no-hit values and all downstream outputs.
 // 17829ac71aab4e8d, compute: CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled. For one pixel of
 // each 2 x 2 of a tile, a ray from the pixel's position, moved off the surface and 4096 back along
 // a uniform direction L, traced along L through one structure and, where it has no hit there,
@@ -469,6 +470,7 @@ void comp_main()
                         float3 rq1_origin = float3(_1146, _1149, _1150);
                         float3 rq1_direction = float3(_984, _975, _990);
                         bool rq1_hit = false;
+#ifndef LARP_RT_MISS
                         if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
                             uint rq1_count = 0u;
@@ -571,6 +573,7 @@ void comp_main()
                                 rq1_geometry = rq1.CommittedGeometryIndex();
                             }
                         }
+#endif
                         _4359 = rq1_hit ? 1u : 0u;
                         _4360 = rq1_hit ? 1u : 0u;
                         _12155 = false;
@@ -682,6 +685,7 @@ void comp_main()
                                 float3 rq2_direction = float3(_984, _975, _990);
                                 bool rq2_hit = false;
                                 float rq2_t = 0.0f;
+#ifndef LARP_RT_MISS
                                 if ((0.0f <= _1153) && (_1153 < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                                 {
                                     uint rq2_count = 0u;
@@ -772,6 +776,7 @@ void comp_main()
                                     rq2_hit = rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                     rq2_t = rq2.CommittedRayT();
                                 }
+#endif
                                 _7816 = rq2_hit ? asuint(rq2_t) : _4637;
                                 _7817 = rq2_hit ? 1u : 0u;
                                 _12158 = _12155;

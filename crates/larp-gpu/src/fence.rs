@@ -264,6 +264,23 @@ impl FenceRef {
     }
 }
 
+#[cfg(test)]
+impl FenceRef {
+    pub(crate) fn for_test() -> Self {
+        let mut this = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut this), S_OK);
+        Self(this as usize) // Adopt the initial reference from create.
+    }
+
+    pub(crate) fn hold_publication_for_test(&self) -> impl Drop + '_ {
+        fence(self.as_this()).waiters.lock().unwrap()
+    }
+
+    pub(crate) fn wait_null_for_test(&self, target: u64) -> HRESULT {
+        set_event_on_completion(self.as_this(), target, std::ptr::null_mut())
+    }
+}
+
 impl Drop for FenceRef {
     fn drop(&mut self) {
         release(self.as_this());

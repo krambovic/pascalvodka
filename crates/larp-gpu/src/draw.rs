@@ -953,6 +953,38 @@ impl Memo {
         self.slots[i].as_ref().map(|(_, _, s)| s)
     }
 
+    /// Each scalar indirect resolves its own 12-byte record. A larger
+    /// lookup could select an outer buffer even when one or more records
+    /// resolve to another GPU copy. Decline before refreshing or dispatching.
+    fn mesh_run_source(&mut self, address: u64, count: usize) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        if !(2..=crate::meshemu::RUN_LIMIT).contains(&count) {
+            return None;
+        }
+        let len = count as u64 * 12;
+        let end = address.checked_add(len)?;
+        let seq = crate::descriptor::stage::seq();
+        let source = self.find(address, 12, Asker::Indirect)?;
+        let offset = source.offset_in(address)?;
+        // Keep the scalar Batch::place alignment and word-index limits.
+        if source.left(address) < len || !offset.is_multiple_of(4) || offset.checked_add(len)? / 4 > u64::from(u32::MAX) {
+            return None;
+        }
+        // A whole span in the immutable fed heap answers before any scalar
+        // memo lookup. Keep per-record checking for overlapping registered
+        // buffers, mixed spans, and the diagnostics that compare live answers.
+        let fed_span = !cfg!(feature = "diagnostics")
+            && crate::heapfeed::copy_holding(address, len)
+                .is_some_and(|fed| std::sync::Arc::ptr_eq(&source, fed));
+        if !fed_span {
+            for at in (address + 12..end).step_by(12) {
+                if !std::sync::Arc::ptr_eq(&source, self.find_ref(at, 12, Asker::Indirect)?) {
+                    return None;
+                }
+            }
+        }
+        (seq == crate::descriptor::stage::seq()).then_some(source)
+    }
+
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
     #[track_caller]
@@ -8590,6 +8622,47 @@ impl State {
 }
 
 impl State {
+    /// Only consecutive calls in a deferred stream are eligible. No root,
+    /// target, query, barrier or predicate command may intervene. The caller
+    /// replays each original call if this path declines the entire run.
+    pub(crate) fn mesh_run(&mut self, list: &HostList, address: u64, count: usize) -> bool {
+        if self.skip_shadow_mesh || self.quad_mask.is_some() || list.queries().open()
+            || crate::pipeline::is_skipped(self.pipeline as This)
+            || crate::pipeline::is_builder(self.pipeline as This)
+        {
+            return false;
+        }
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else { return false };
+        if !p.mesh || p.compute || p.stores || p.stores_by_address || p.slots != 0 {
+            return false;
+        }
+        let vertices = crate::meshemu::corner(&p.pso);
+        if vertices == 0 { return false }
+        let Some(sig) = corner_signature() else { return false };
+        let len = count as u64 * 12;
+        let Some(args) = self.memo.mesh_run_source(address, count) else { return false };
+        args.refresh(list, address, len, Ask::sized(Who::Indirect, len));
+        let Some(run) = crate::meshemu::compact_run(list, args.gpu(address), vertices, count) else {
+            return false;
+        };
+        self.corner_close();
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        if !self.prepare_with(list, p, false) { return false }
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("indirect corner run"));
+        // SAFETY: DRAW-only signature. The count is bounded by the source
+        // count and follows the last possible 16-byte record.
+        unsafe {
+            list.list.ExecuteIndirect(sig, count as u32, &run.buffer, run.base, Some(&run.buffer), run.count_at);
+        }
+        let shard = my_counter_shard();
+        shard.corners.fetch_add(count as u64, Ordering::Relaxed);
+        shard.drawn.fetch_add(count as u64, Ordering::Relaxed);
+        crate::meshemu::note_run(count);
+        true
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -8714,6 +8787,7 @@ impl State {
                     // SAFETY: an open list with everything set; the scratch
                     // buffer is the list's, the signature cached.
                     let batch = self.corner.as_ref().expect("corner_place opened the batch");
+                    list.note_gpu_work();
                     unsafe { list.list.ExecuteIndirect(draw, 1, &batch.scratch, at, None, 0) };
                     my_counter_shard().corner();
                     return true;

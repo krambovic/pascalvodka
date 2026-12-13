@@ -1001,10 +1001,11 @@ pub(crate) fn report() {
     );
     let missed = FULL.swap(0, Ordering::Relaxed);
     let [batches, jobs, slots, full] = crate::meshemu::take_batches();
+    let (multi_runs, multi_records) = crate::meshemu::take_runs();
     // Recording and GPU completion can straddle different reporting windows.
     // Keep occupancy independent of the timestamp count.
     tracing::info!(
-        batches, jobs, slots, full, conversions, missed,
+        batches, jobs, slots, full, conversions, missed, multi_runs, multi_records,
         conversion_ms = format_args!("{conversion_ms:.4}"),
         "mesh batch sample"
     );

@@ -1,3 +1,4 @@
+// LARP_RT_MISS keeps the initialized no-hit values and all downstream outputs.
 // e8c962358d862e3f, compute: CS_RTDistantShadowTraceLeakPlug32_Tiled_d6296256_Wrapped, the
 // directional shadow of each pixel of a tile toward the light, then of its neighbouring pixel,
 // with a short contact ray first for some pixel classes.
@@ -620,6 +621,7 @@ void comp_main()
                     float3 rq1_direction = float3(_949, _945, _955);
                     bool rq1_hit = false;
                     float rq1_t = 20.0f;
+#ifndef LARP_RT_MISS
                     if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                     {
                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
@@ -634,6 +636,7 @@ void comp_main()
                             rq1_t = rq1.CommittedRayT();
                         }
                     }
+#endif
                     _3822 = rq1_hit ? 1u : 0u;
                     _3823 = 0u;
                     _3824 = asuint(rq1_t);
@@ -785,6 +788,7 @@ void comp_main()
                         float rq2_tmax = 4096.0f - _3933;
                         bool rq2_hit = false;
                         float rq2_t = 0.0f;
+#ifndef LARP_RT_MISS
                         if ((rq2_tmin < rq2_tmax) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                         {
                             uint rq2_count = 0u;
@@ -819,6 +823,7 @@ void comp_main()
                                 rq2_geometry = rq2.CommittedGeometryIndex();
                             }
                         }
+#endif
                         _7135 = rq2_hit ? 1u : 0u;
                         _7136 = rq2_hit ? 1u : 0u;
                         _7137 = rq2_hit ? asuint(rq2_t) : asuint(rq2_tmax);
@@ -932,6 +937,7 @@ void comp_main()
                                 float rq3_tmax = asfloat(_7388);
                                 bool rq3_hit = false;
                                 float rq3_t = 0.0f;
+#ifndef LARP_RT_MISS
                                 if ((rq3_tmin < rq3_tmax) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                 {
                                     uint rq3_count = 0u;
@@ -964,6 +970,7 @@ void comp_main()
                                         rq3_t = rq3.CommittedRayT();
                                     }
                                 }
+#endif
                                 _10559 = rq3_hit ? asuint(rq3_t) : _7388;
                                 _10560 = rq3_hit ? 1u : 0u;
                                 _10561 = _7137;
@@ -1394,6 +1401,7 @@ void comp_main()
                                         float rq4_tmax = 4096.0f - _11117;
                                         bool rq4_hit = false;
                                         float rq4_t = 0.0f;
+#ifndef LARP_RT_MISS
                                         if ((rq4_tmin < rq4_tmax) && !any(isnan(rq4_origin)) && !any(isnan(rq4_direction)))
                                         {
                                             uint rq4_count = 0u;
@@ -1428,6 +1436,7 @@ void comp_main()
                                                 rq4_geometry = rq4.CommittedGeometryIndex();
                                             }
                                         }
+#endif
                                         _14295 = rq4_hit ? 1u : 0u;
                                         _14296 = rq4_hit ? 1u : 0u;
                                         _14297 = rq4_hit ? asuint(rq4_t) : asuint(rq4_tmax);
@@ -1541,6 +1550,7 @@ void comp_main()
                                                 float rq5_tmax = asfloat(_14545);
                                                 bool rq5_hit = false;
                                                 float rq5_t = 0.0f;
+#ifndef LARP_RT_MISS
                                                 if ((rq5_tmin < rq5_tmax) && !any(isnan(rq5_origin)) && !any(isnan(rq5_direction)))
                                                 {
                                                     uint rq5_count = 0u;
@@ -1573,6 +1583,7 @@ void comp_main()
                                                         rq5_t = rq5.CommittedRayT();
                                                     }
                                                 }
+#endif
                                                 _17716 = rq5_hit ? asuint(rq5_t) : _14545;
                                                 _17717 = rq5_hit ? 1u : 0u;
                                                 _20079 = _20076;

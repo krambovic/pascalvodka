@@ -218,6 +218,84 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+// A consecutive run has one signature, source, PSO and binding state.
+// Preserve ordering even with holes. Each lane ranks itself by the live
+// bits below it. The count occupies the word immediately after the records.
+pub(crate) const RUN_LIMIT: usize = 64;
+static RUNS: AtomicU64 = AtomicU64::new(0);
+static MERGED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_run(count: usize) {
+    RUNS.fetch_add(1, Ordering::Relaxed);
+    MERGED.fetch_add(count as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn take_runs() -> (u64, u64) {
+    (RUNS.swap(0, Ordering::Relaxed), MERGED.swap(0, Ordering::Relaxed))
+}
+const COMPACT: &str = r#"
+cbuffer Params : register(b0) { uint count; uint vertices; };
+StructuredBuffer<uint> src : register(t0);
+RWStructuredBuffer<uint> dst : register(u0);
+groupshared uint live[2];
+[numthreads(64, 1, 1)]
+void main(uint i : SV_GroupIndex) {
+    if (i < 2) live[i] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint groups = 0;
+    uint bit = 1u << (i & 31u);
+    if (i < count) {
+        uint x = src[3*i];
+        groups = x <= 65535u && src[3*i+1] && src[3*i+2] ? x : 0;
+        if (groups) InterlockedOr(live[i >> 5], bit);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (i == 0) dst[count * 4] = countbits(live[0]) + countbits(live[1]);
+    if (groups) {
+        uint rank = countbits(live[i >> 5] & (bit - 1u));
+        if (i >= 32) rank += countbits(live[0]);
+        dst[rank*4] = vertices;
+        dst[rank*4+1] = groups;
+        dst[rank*4+2] = 0;
+        dst[rank*4+3] = 0;
+    }
+}
+"#;
+
+pub(crate) struct CompactRun {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) base: u64,
+    pub(crate) count_at: u64,
+}
+
+pub(crate) fn compact_run(
+    list: &HostList, source: u64, vertices: u32, count: usize,
+) -> Option<CompactRun> {
+    if !(2..=RUN_LIMIT).contains(&count) || !source.is_multiple_of(4) || vertices == 0 {
+        return None;
+    }
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    let pass = PASS.get_or_init(|| make(true).ok()).as_ref()?;
+    let bytes = count as u64 * u64::from(SLOT);
+    let (buffer, base) = list.indirect_slot(bytes + 16)?;
+    crate::cardzones::own(list, crate::cardzones::MESH_CONVERSION);
+    list.note_gpu_work();
+    // SAFETY: the caller holds the complete source range on the list.
+    // The records and count are in a fresh, disjoint scratch allocation.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pso);
+        l.SetComputeRootShaderResourceView(0, source);
+        l.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress() + base);
+        l.SetComputeRoot32BitConstants(2, 2, [count as u32, vertices].as_ptr().cast(), 0);
+        l.Dispatch(1, 1, 1);
+    }
+    crate::barriers::clamp_after(list, &buffer);
+    list.bump_indirect_epoch();
+    Some(CompactRun { buffer, base, count_at: base + bytes })
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -230,7 +308,7 @@ unsafe impl Sync for Pass {}
 
 fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match make() {
+    PASS.get_or_init(|| match make(false) {
         Ok(p) => Some(p),
         Err(e) => {
             tracing::warn!(error = %e, "corner draws: the conversion pass is not made; indirect mesh draws go the three-step way");
@@ -240,15 +318,16 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
-fn make() -> windows::core::Result<Pass> {
+fn make(compact: bool) -> windows::core::Result<Pass> {
+    let source = if compact { COMPACT } else { SOURCE };
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("corner"),
             None,
             None,
@@ -272,10 +351,12 @@ fn make() -> windows::core::Result<Pass> {
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
     let srv = |register| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, register);
-    let root = crate::host::root_signature_from_params(
-        device,
-        &[srv(0), srv(1), srv(2), srv(3), srv(4), crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
-    )?;
+    let out = crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0);
+    let root = if compact {
+        crate::host::root_signature_from_params(device, &[srv(0), out, crate::host::root_param_constants(0, 2)])?
+    } else {
+        crate::host::root_signature_from_params(device, &[srv(0), srv(1), srv(2), srv(3), srv(4), out])?
+    };
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());

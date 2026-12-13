@@ -862,6 +862,20 @@ fn replacement_form(file: &File, missed: bool) -> Form<'_> {
     }
 }
 
+/// The miss shader keeps the original user-data layout. Drop the translator's
+/// address directory and fault UAV together only if PSV proves both unused.
+fn needs_address_memory(bindings: &[Binding]) -> bool {
+    use larp_shader::emit::{SLOT_FAULTS, SLOT_MEMORY};
+    bindings.iter().any(|b| {
+        let slot = match b.kind {
+            3..=5 => u32::from(SLOT_MEMORY),
+            6..=9 => u32::from(SLOT_FAULTS),
+            _ => return false,
+        };
+        b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&slot)
+    })
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -921,6 +935,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
+    if miss.is_some() && !needs_address_memory(bindings) {
+        host.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_MEMORY);
+        host.root_uavs.retain(|&s| s != larp_shader::emit::SLOT_FAULTS);
+    }
     host.dxil = bytes.clone();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
@@ -1128,6 +1146,9 @@ pub(crate) fn report() {
     );
 }
 
+#[cfg(all(test, windows))]
+mod pascal;
+
 #[cfg(test)]
 mod tests {
     use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
@@ -1169,6 +1190,78 @@ mod tests {
         file.views.push(View { k: 0, slot: 1, dword: 0, positions: false });
         assert!(matches!(replacement_form(&file, true), Form::Translation));
         assert!(matches!(replacement_form(&file, false), Form::Full));
+    }
+
+    #[test]
+    fn miss_address_slots_respect_class_space_and_ranges() {
+        let mut b = super::Binding { kind: 4, space: 1, lower: 252, upper: 253, structure: false };
+        assert!(!super::needs_address_memory(&[b]));
+        b.upper = 254;
+        assert!(super::needs_address_memory(&[b]));
+        b.kind = 7;
+        b.upper = 253;
+        assert!(super::needs_address_memory(&[b]));
+        b.space = 0;
+        assert!(!super::needs_address_memory(&[b]));
+    }
+
+    // Hash, b0 size in dwords, and the static sampler register retained by DXC.
+    pub(super) const PASCAL_MISS: [(&str, u32, u32); 6] = [
+        ("6d7fe7745ab9c6d8", 20, 1),
+        ("559d9f0184e15fe3", 12, 0),
+        ("a1b20bc47e3c9597", 16, 1),
+        ("17829ac71aab4e8d", 16, 1),
+        ("afeea48bbb9913ad", 16, 1),
+        ("e8c962358d862e3f", 16, 1),
+    ];
+
+    // Synthetic subset of pipeline::host's compute layout, not a translation
+    // of the title's bindings. Check driver acceptance, not dispatch or pixels.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a GTX 1070, Agility SDK and compiled shader replacements"]
+    fn pascal_miss_programs_create_compute_psos() {
+        use super::{Form, replacement_form};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
+
+        let dir = std::env::var_os("LARP_SHADER_REPLACE").expect("compiled shader directory");
+        let replacements = super::read(std::path::Path::new(&dir)).unwrap();
+        // SAFETY: DXGI returns live adapters and the output slot receives a device.
+        let device: ID3D12Device = unsafe {
+            let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter = (0..)
+                .map_while(|i| factory.EnumAdapters1(i).ok())
+                .find(|a| a.GetDesc1().is_ok_and(|d| (d.VendorId, d.DeviceId) == (0x10de, 0x1b81)))
+                .expect("GTX 1070 adapter");
+            let mut device = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
+            device.unwrap()
+        };
+
+        for (hash, dwords, register) in PASCAL_MISS {
+            let file = replacements.active((ReplacementHash::parse(hash).unwrap(), "compute"), false).unwrap();
+            let Form::Miss(miss) = replacement_form(file, true) else { panic!("no miss form for {hash}") };
+            let _ = super::pascal::pipeline(&device, hash, dwords, register, &miss.bytes);
+            eprintln!("{hash}: miss compute PSO created on 10de:1b81");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the compiled shader-replace folder"]
+    fn pascal_miss_programs_load_without_walks() {
+        use super::{Form, replacement_form};
+        let dir = std::env::var_os("LARP_SHADER_REPLACE").expect("compiled shader directory");
+        let replacements = super::read(std::path::Path::new(&dir)).unwrap();
+        for (hash, _, _) in PASCAL_MISS {
+            let file = replacements.active((ReplacementHash::parse(hash).unwrap(), "compute"), false).unwrap();
+            assert!(matches!(replacement_form(file, false), Form::Full));
+            let Form::Miss(miss) = replacement_form(file, true) else { panic!("no miss form for {hash}") };
+            assert!(!super::needs_address_memory(&miss.bindings));
+            assert!(miss.bindings.iter().all(|b| !b.structure && b.kind < 6));
+            assert!(miss.bindings.iter().any(|b| b.kind == 4 && b.lower == 252));
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// LARP_RT_MISS keeps the initialized no-hit values and all downstream outputs.
 // 6d7fe7745ab9c6d8, compute: RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar, the V-buffer of
 // traced hits (instance, primitive, barycentrics, record index) that the per-material shading reads.
 //
@@ -1008,6 +1009,7 @@ void comp_main()
                                             float3 rq_o = float3(asfloat(_12621), asfloat(_12619), asfloat(_12660));
                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                             float rq_tmax = asfloat(_12682);
+#ifndef LARP_RT_MISS
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
@@ -1507,6 +1509,7 @@ void comp_main()
                                                     rq1_o2w = rq.CommittedObjectToWorld3x4();
                                                 }
                                             }
+#endif
                                         }
                                         // At X: the committed hit (t, barycentrics, hit kind, the pointers as status 1), or the
                                         // values at E; the body's records as it left them; the cap flag _13053 as the stop left it (the pass count _12681 is not read).
@@ -2905,6 +2908,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_17043), asfloat(_17093), asfloat(_17046));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_17135);
+#ifndef LARP_RT_MISS
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
@@ -3567,6 +3571,7 @@ void comp_main()
                                                         rq25_o2w = rq.CommittedObjectToWorld3x4();
                                                     }
                                                 }
+#endif
                                             }
                                             // At X: the committed hit (t, barycentrics, hit kind, the pointers as status 1), or the
                                             // values at E; the body's records as it left them; the pass count _17110 as the stop left it.
@@ -3771,6 +3776,7 @@ void comp_main()
                                                             float3 rq_o = float3(asfloat(_20284), asfloat(_20287), asfloat(_20327));
                                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                             float rq_tmax = asfloat(_20356);
+#ifndef LARP_RT_MISS
                                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
@@ -4235,6 +4241,7 @@ void comp_main()
                                                                     rq25_o2w = rq.CommittedObjectToWorld3x4();
                                                                 }
                                                             }
+#endif
                                                         }
                                                         // At X: the committed hit (t, barycentrics, hit kind, the pointers as status 1), or the
                                                         // values at E; the body's records as it left them; the pass count _20331 as the stop left it.
@@ -5710,6 +5717,7 @@ void comp_main()
                                             float3 rq_o = float3(asfloat(_1121), asfloat(_1123), asfloat(_1164));
                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                             float rq_tmax = asfloat(_1184);
+#ifndef LARP_RT_MISS
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
@@ -6184,6 +6192,7 @@ void comp_main()
                                                     rq3_o2w = rq.CommittedObjectToWorld3x4();
                                                 }
                                             }
+#endif
                                         }
                                         // At X: the committed hit (t, barycentrics, hit kind, the pointers as status 1), or the
                                         // values at E; the body's records as it left them; the cap flag _1564 as the stop left it (the pass count _1183 is not read).
@@ -7571,6 +7580,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_5504), asfloat(_5457), asfloat(_5454));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_5544);
+#ifndef LARP_RT_MISS
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
@@ -8166,6 +8176,7 @@ void comp_main()
                                                         rq46_o2w = rq.CommittedObjectToWorld3x4();
                                                     }
                                                 }
+#endif
                                             }
                                             // At X: the committed hit (t, barycentrics, hit kind, the pointers as status 1), or the
                                             // values at E; the body's records as it left them; the pass count _5521 as the stop left it.
@@ -8368,6 +8379,7 @@ void comp_main()
                                                             float3 rq_o = float3(asfloat(_8521), asfloat(_8524), asfloat(_8564));
                                                             float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                             float rq_tmax = asfloat(_8591);
+#ifndef LARP_RT_MISS
                                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
@@ -8823,6 +8835,7 @@ void comp_main()
                                                                     rq46_o2w = rq.CommittedObjectToWorld3x4();
                                                                 }
                                                             }
+#endif
                                                         }
                                                         // At X: the committed hit (t, barycentrics, hit kind, the pointers as status 1), or the
                                                         // values at E; the body's records as it left them; the pass count _8568 as the stop left it.
@@ -11250,6 +11263,7 @@ void comp_main()
                                                 float3 rq_o = float3(asfloat(_803), asfloat(_807), asfloat(_799));
                                                 float3 rq_d = float3(asfloat(_768), asfloat(_773), asfloat(_777));
                                                 float rq_tmax = asfloat(_26379);
+#ifndef LARP_RT_MISS
                                                 if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
@@ -11284,6 +11298,7 @@ void comp_main()
                                                         rq7_t = rq.CommittedRayT();
                                                     }
                                                 }
+#endif
                                             }
                                             _26392 = _768;  // walk state, not read (dead in the compiled program)
                                             _26386 = rq7_hit ? 1u : _26385;
