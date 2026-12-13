@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
@@ -23,7 +24,8 @@ struct Pending {
     resource: ID3D12Resource,
     fence: ID3D12Fence,
     value: u64,
-    waited: Vec<usize>,
+    // Graphics and compute fit inline. Keep the overflow path for other queues.
+    waited: SmallVec<[usize; 2]>,
 }
 
 struct Paging {
@@ -116,20 +118,32 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         resource: resource.clone(),
         fence: f.fence,
         value,
-        waited: Vec::new(),
+        waited: SmallVec::new(),
     });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }
 
-/// Takes the entries whose fence came out of the table, their fences back
-/// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+// A small batch can release its COM references outside the lock without
+// creating a temporary heap allocation on each gate or descriptor write.
+type Retired = SmallVec<[ID3D12Resource; 8]>;
+
+fn resident(completed: u64, target: u64) -> Result<bool, ()> {
+    match completed {
+        u64::MAX => Err(()),
+        value => Ok(value >= target),
+    }
+}
+
+/// Retire completed enqueues. A removed device wakes every fence with MAX.
+/// Leave the failed entry intact and report it after releasing the paging lock.
+fn prune(p: &mut Paging, retired: &mut Retired) -> Result<(), ()> {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
-        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
+        let completed = unsafe { p.pending[i].fence.GetCompletedValue() };
+        if resident(completed, p.pending[i].value)? {
             let done = p.pending.swap_remove(i);
             retired.push(done.resource);
             p.free.push(PagingFence {
@@ -141,6 +155,16 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
         }
     }
     PENDING.store(p.pending.len() as u64, Ordering::Release);
+    Ok(())
+}
+
+fn pending_after_prune(retired: &mut Retired) -> std::sync::MutexGuard<'static, Paging> {
+    let mut p = paging();
+    if prune(&mut p, retired).is_err() {
+        drop(p);
+        crate::host::fail(format_args!("device removed during texture residency"));
+    }
+    p
 }
 
 /// Submit a host command list batch behind pending texture paging work.
@@ -158,10 +182,9 @@ fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new(); // Release COM references outside the paging lock.
+    let mut retired = Retired::new();
     let key = queue.as_raw() as usize;
-    let mut p = paging();
-    prune(&mut p, &mut retired);
+    let mut p = pending_after_prune(&mut retired);
     let mut fallback = Vec::new();
     for e in &mut p.pending {
         if e.waited.contains(&key) {
@@ -196,11 +219,10 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new();
+    let mut retired = Retired::new();
     let key = resource.as_raw() as usize;
     let wait = {
-        let mut p = paging();
-        prune(&mut p, &mut retired);
+        let p = pending_after_prune(&mut retired);
         p.pending
             .iter()
             .find(|e| e.resource.as_raw() as usize == key)
@@ -214,15 +236,15 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: a null event waits synchronously. On failure, poll until
-    // completion or device removal (GetCompletedValue returns u64::MAX).
+    // SAFETY: a null event waits synchronously. Confirm completion even
+    // after a successful wake, since removal can also release the wait.
     unsafe {
-        if fence
-            .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
-            .is_err()
-        {
-            while fence.GetCompletedValue() < value {
-                std::thread::yield_now();
+        let _ = fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default());
+        loop {
+            match resident(fence.GetCompletedValue(), value) {
+                Err(()) => crate::host::fail(format_args!("device removed while waiting for texture residency")),
+                Ok(true) => return,
+                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
             }
         }
     }
@@ -232,4 +254,64 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residency_requires_a_completed_fence_on_a_live_device() {
+        assert_eq!(resident(0, 1), Ok(false));
+        assert_eq!(resident(1, 1), Ok(true));
+        assert_eq!(resident(2, 1), Ok(true));
+        assert_eq!(resident(u64::MAX, 1), Err(()));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device with asynchronous residency"]
+    fn page_textures_and_reuse_fences_across_batches() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let host = crate::host::host().unwrap();
+        println!("D3D12 adapter: {}", crate::host::wait_test_support::adapter_name(host));
+        let device = &host.device;
+        let flags = texture_heap_flag(device);
+        assert_eq!(flags, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(paging().pending.is_empty());
+        let before = async_counts();
+        for count in [12, 8, 1] {
+            let mut textures = Vec::new();
+            for _ in 0..count {
+                let mut texture: Option<ID3D12Resource> = None;
+                // SAFETY: committed read-only textures remain private until enqueued.
+                unsafe {
+                    device.CreateCommittedResource(&heap, flags, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+                        .unwrap();
+                }
+                let texture = texture.unwrap();
+                assert!(enqueue(device, &texture));
+                textures.push(texture);
+            }
+            assert_eq!(paging().pending.len(), count);
+            for texture in textures.iter().rev() {
+                settle(texture);
+            }
+            // The final CPU wait may have completed after settle's prune.
+            settle(&textures[0]);
+            assert_eq!(PENDING.load(Ordering::Acquire), 0);
+            assert_eq!(paging().free.len(), 12);
+        }
+        assert_eq!(async_counts()[0] - before[0], 21);
+    }
 }
