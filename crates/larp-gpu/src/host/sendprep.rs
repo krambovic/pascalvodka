@@ -173,16 +173,21 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
-/// The summary of `hosts` (one title list's host lists). With `line` (the
-/// flights' writes in the air, joined, and by copy), what planning may take
+/// Count and summarize one title list's host parts in recording order.
+/// Each deferred lock is released before requesting the next part.
+/// With `line` (in-flight writes, joined and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
+fn summary<'a>(
+    parts: impl Iterator<Item = std::sync::MutexGuard<'a, super::Deferred>>,
+    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+) -> (usize, Summary) {
     use super::Step;
+    let mut count = 0;
     let mut s = Summary::default();
-    for h in hosts {
-        let d = h.deferred();
+    for d in parts {
+        count += 1;
         s.weight += 1;
         for step in &d.copies {
             s.weight += 1;
@@ -231,7 +236,7 @@ fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize
             }
         }
     }
-    s
+    (count, s)
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
@@ -341,19 +346,21 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    let mut counts = Vec::with_capacity(n);
+    let mut sums = Vec::with_capacity(n);
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
+    for &list in lists {
+        let parts = crate::list::host_lists_of(list).map(|h| h.deferred());
+        let (count, mut summary) = summary(parts, Some((&written, &by_copy)));
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
-        summary
-    }).collect();
+        counts.push(count);
+        sums.push(summary);
+    }
     let bounds = cut_bounds_with(&sums, parts(), threshold);
     Plan { bounds, hosts: counts, summaries: sums }
 }
@@ -718,6 +725,84 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 mod tests {
     use super::*;
 
+    // cd95258 quick_weight with its original collecting traversal.
+    fn vec_weight(lists: &[This], threshold: u64) -> u64 {
+        use super::super::Step;
+        let mut total = 0u64;
+        for &l in lists {
+            for h in crate::list::benchmark_host_vec(l) {
+                let d = h.deferred();
+                total += 1 + d.copies.len() as u64;
+                if total >= threshold {
+                    return total;
+                }
+                for step in &d.copies {
+                    if let &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) = step {
+                        total += (len >> 16) as u64;
+                        if total >= threshold {
+                            return total;
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 setup; run alone with optimized code and --nocapture"]
+    fn quick_weight_cpu_pairs() {
+        use std::hint::black_box;
+        const CALLS: usize = 2_000;
+        const LIMIT: u64 = 512;
+        for (parts, copies) in [(1, 7), (3, 7), (1, 63), (3, 31)] {
+            crate::list::with_weight_fixture(parts, copies, |lists| {
+                for &list in lists {
+                    let old = crate::list::benchmark_host_vec(list);
+                    assert_eq!(old.len(), parts);
+                    assert!(old.into_iter().map(std::ptr::from_ref)
+                        .eq(crate::list::host_lists_of(list).map(std::ptr::from_ref)));
+                }
+                let per_part = (1 + copies) as u64;
+                let weight = (lists.len() * parts) as u64 * per_part;
+                for limit in [1, LIMIT - 1, LIMIT, LIMIT + 1, u64::MAX] {
+                    let expected = if weight < limit { weight } else { limit.div_ceil(per_part) * per_part };
+                    assert_eq!(vec_weight(lists, limit), expected);
+                    assert_eq!(quick_weight(lists, limit), expected);
+                }
+                let sample = |f: fn(&[This], u64) -> u64| {
+                    let start = Instant::now();
+                    for _ in 0..CALLS {
+                        black_box(f(black_box(lists), black_box(LIMIT)));
+                    }
+                    start.elapsed().as_nanos() as f64 / CALLS as f64
+                };
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                for block in 0..6 {
+                    let a = sample(vec_weight);
+                    let b = sample(quick_weight);
+                    let c = sample(quick_weight);
+                    let d = sample(vec_weight);
+                    if block != 0 {
+                        old.extend([a, d]);
+                        new.extend([b, c]);
+                    }
+                }
+                let stats = |mut v: Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    let mid = v.len() / 2;
+                    format!("{:.2} [{:.2}, {:.2}]", (v[mid - 1] + v[mid]) / 2.0, v[0], v[v.len() - 1])
+                };
+                eprintln!(
+                    "quick_weight CPU ns/call median [min, max], debug_assertions={}, lists={}, parts={parts}, \
+                     copies/part={copies}, weight={weight}, limit={LIMIT}, 5 ABBA x {CALLS}: Vec={} iterator={}",
+                    cfg!(debug_assertions), lists.len(), stats(old), stats(new),
+                );
+            });
+        }
+    }
+
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
         let mut lists = [63, 64, 128].map(|weight| Summary { weight, ..Summary::default() });
@@ -732,6 +817,32 @@ mod tests {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
         assert_eq!(plan(&[list, list]).bounds, [0, 2]);
+    }
+
+    #[test]
+    fn null_lists_keep_empty_report_entries() {
+        let lists = [std::ptr::null(); 2];
+        let plan = plan_with(&lists, 1);
+        assert_eq!(plan.hosts, [0, 0]);
+        assert_eq!(plan.bounds, [0, 2]);
+        assert_eq!(plan.summaries.len(), 2);
+        assert!(plan.summaries.iter().all(|s| s.weight == 0 && !s.run));
+    }
+
+    #[test]
+    fn summary_counts_empty_parts_and_preserves_step_order() {
+        use super::super::{Deferred, Step, StepFrom};
+        let mut earlier = Deferred::default();
+        earlier.copies.push(Step::Copy(80, 20, 4, StepFrom::CopyRegion));
+        let mut current = Deferred::default();
+        current.copies.push(Step::Fill(0, 10, 65536, StepFrom::FillRoot));
+        let parts = [earlier, Deferred::default(), current].map(Mutex::new);
+        let (count, s) = summary(parts.iter().map(|part| part.lock().unwrap()), None);
+        assert_eq!(count, 3);
+        assert_eq!(s.weight, 6);
+        assert_eq!(s.reads, [(0, 20, 24, K_COPY), (0, 80, 84, K_COPY), (0, 10, 65546, K_FILL)]);
+        assert_eq!(s.title_writes, [(80, 84)]);
+        assert_eq!(s.writes, [(0, 80, 84)]);
     }
 
     #[test]

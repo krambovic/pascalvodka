@@ -225,14 +225,11 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+    // SAFETY: a non-null pointer is one of our closed lists; nothing records
+    // into it during this submission.
+    let list: Option<&'a List> = unsafe { this.cast::<List>().as_ref() };
+    list.into_iter().flat_map(|list| list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
 }
 
 /// Whether submission of this title list orders the whole batch behind
@@ -3014,3 +3011,46 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+/// The materializing traversal from cd95258, only for the paired CPU benchmark.
+#[cfg(test)]
+pub(crate) fn benchmark_host_vec<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the fixture owns the closed lists throughout both traversals.
+    let list = unsafe { &*this.cast::<List>() };
+    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+}
+
+/// Real host lists, but no submission. Keep all backing storage alive through `measure`.
+#[cfg(test)]
+pub(crate) fn with_weight_fixture(parts: usize, copies: usize, measure: impl FnOnce(&[This])) {
+    const LISTS: usize = 8;
+    let src = vec![0u32; LISTS * parts * copies];
+    let mut dst = vec![0u32; src.len()];
+    let mut lists = Vec::new();
+    for i in 0..LISTS {
+        let mut list = boxed(0, std::ptr::null(), Made::Title);
+        for part in 0..parts {
+            let host = list.host.as_ref().expect("D3D12 host list");
+            for j in 0..copies {
+                let at = (i * parts + part) * copies + j;
+                host.defer_copy(
+                    std::ptr::from_mut(&mut dst[at]).cast(),
+                    std::ptr::from_ref(&src[at]).cast(),
+                    4,
+                    crate::host::StepFrom::CopyRegion,
+                );
+            }
+            host.close();
+            if part + 1 < parts {
+                let done = list.host.replace(fresh_list(false).expect("next host list")).unwrap();
+                list.earlier.push(Part { waits: Vec::new(), host: done });
+            }
+        }
+        lists.push(list);
+    }
+    let pointers: Vec<This> = lists.iter().map(|l| std::ptr::from_ref(&**l).cast()).collect();
+    measure(&pointers);
+}
