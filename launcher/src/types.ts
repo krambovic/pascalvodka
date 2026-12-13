@@ -44,6 +44,10 @@ export interface LaunchOptions {
   dlssInt8: string
   rt: string
   mipBias: number | null
+  pascalTuning: boolean
+  mvfgFast: boolean
+  cardTimes: boolean
+  pipelineLimit: string
   subrenderWorkers: number
   lazyPipelines: boolean
   perfOverlay: boolean
@@ -116,6 +120,8 @@ export interface UpdateProgress {
 }
 
 export interface Hardware {
+  vendorId: number | null
+  deviceId: number | null
   gpu: string | null
   vramBytes: number | null
   logicalCores: number

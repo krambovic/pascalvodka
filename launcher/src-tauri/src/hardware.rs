@@ -4,6 +4,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
+    pub device_id: Option<u32>,
     pub vendor_id: Option<u32>,
     vram_bytes: Option<usize>,
     logical_cores: usize,
@@ -73,6 +74,7 @@ pub fn detect() -> Hardware {
                 .trim_end_matches('\0')
                 .to_owned()
         }),
+        device_id: adapter.as_ref().map(|desc| desc.DeviceId),
         vendor_id: adapter.as_ref().map(|desc| desc.VendorId),
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
@@ -84,6 +86,7 @@ pub fn detect() -> Hardware {
 pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
+        device_id: None,
         vendor_id: None,
         vram_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),

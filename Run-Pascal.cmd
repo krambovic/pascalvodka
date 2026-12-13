@@ -6,8 +6,8 @@ rem
 rem  First time:  Run-Pascal.cmd "F:\Games\YourGameFolder"
 rem  After that:  Run-Pascal.cmd            (the folder is remembered)
 rem
-rem  Everything below is optional; the defaults are the ones tested on a
-rem  GTX 1080 Ti. Edit the values, not the commands.
+rem  Everything below is optional; the defaults are experimental for a
+rem  GTX 1070. Edit the values, not the commands.
 rem ---------------------------------------------------------------
 
 set "GAME=%~1"
@@ -47,32 +47,32 @@ if not exist "%GAME_EXE%" (
 if "%LARP_RESOLUTION%"=="" set "LARP_RESOLUTION=1920x1080"
 
 rem --- runtimes beside the exe -------------------------------------
-rem  No D3D12\ folder ships with this package on purpose: without it the
-rem  layer asks Windows for its own D3D12Core.dll, which is what Pascal
-rem  cards need. Do NOT copy another build's Agility SDK (D3D12\) in; if
-rem  you do, set LARP_AGILITY=0 as well.
 if exist "%~dp0fsr\amd_fidelityfx_loader_dx12.dll" set "LARP_FSR_PATH=%~dp0fsr"
 if exist "%~dp0dlss\sl.interposer.dll" set "LARP_DLSS_PATH=%~dp0dlss"
 if exist "%~dp0streamline\sl.interposer.dll" set "LARP_STREAMLINE_DIR=%~dp0streamline"
 
 rem --- picture -----------------------------------------------------
-rem  0.9 = 1728x976 internal, upscaled to the output above (measured: 81 shown, floor 76).
-rem  0.7 = 1344x752 is the softer, faster step. 1.0 is NOT native: it lands on
+rem  GTX 1070 Balanced. Measure the rendered rate before enabling 2x.
 set "LARP_UPSCALER=fsr"
-set "LARP_UPSCALER_SCALE=0.9"
-set "LARP_SHARPENING=0.5"
+set "LARP_UPSCALER_SCALE=0.58"
+set "LARP_SHARPENING=0.4"
 set "LARP_TEXTURE_DETAIL=0"
-rem  FSR Quality (1280x720), which looks softer than 0.9 and only gained fps
-rem  because it renders less. 4x at 0.9 gives the most pixels that hold 60.
+set "LARP_SUBRENDER_WORKERS=5"
+set "LARP_IN_WORLD_PIPELINE_WORKERS=1"
+set "LARP_HOST_RAM_FLOOR_MB=2048"
+set "LARP_DRAW_SCALE=90%%"
+set "LARP_CROWD_DENSITY=50%%"
+set "LARP_TRAFFIC_DENSITY=50%%"
+set "LARP_MVFG_PREWARM=1"
 set "LARP_FRAME_GENERATOR=mvfg"
-set "LARP_FRAME_GENERATION=4x"
+set "LARP_FRAME_GENERATION=off"
 set "LARP_FG_HUDLESS=1"
 set "LARP_FG_TURN_RESET=8"
 rem  Distant shadow cascades drop their mesh draws: free frames (measured).
 set "LARP_SKIP_SHADOW_MESH=far"
-set "LARP_FRAME_RATE=60"
-set "LARP_REFLEX=boost"
-set "LARP_DISPLAY_MODE=windowed"
+set "LARP_FRAME_RATE=30"
+set "LARP_REFLEX=on"
+set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PROMPTS=xbox"
 set "LARP_FIRST_PERSON=0"
 

@@ -52,6 +52,10 @@ pub struct LaunchOptions {
     pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
+    pub pascal_tuning: bool,
+    pub mvfg_fast: bool,
+    pub card_times: bool,
+    pub pipeline_limit: String,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
@@ -87,6 +91,10 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
+            pascal_tuning: false,
+            mvfg_fast: false,
+            card_times: false,
+            pipeline_limit: DEFAULT.into(),
             subrender_workers: 8,
             lazy_pipelines: false,
             perf_overlay: false,
@@ -317,6 +325,10 @@ impl Config {
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
+        );
+        ensure!(
+            matches!(options.pipeline_limit.as_str(), "default" | "1" | "2"),
+            "Choose a supported background worker limit"
         );
         ensure!(
             (5..=8).contains(&options.subrender_workers),

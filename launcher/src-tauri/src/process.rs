@@ -280,6 +280,35 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+// Only override diagnostic environment variables when explicitly requested.
+fn configure_pascal(child: &mut Command, root: &Path, launch: &config::LaunchOptions) {
+    if launch.pascal_tuning {
+        child
+            .env("LARP_AMBIENT", "0.8")
+            .env("LARP_AMBIENT_ASIDE", "1")
+            .env("LARP_AMBIENT_SPECULAR", "0.4")
+            .env("LARP_SKIP_PIPELINES", "f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0")
+            .env("LARP_FG_HUDLESS", "1")
+            .env("LARP_FG_TURN_RESET", "8")
+            .env("LARP_SKIP_SHADOW_MESH", "far")
+            .env("LARP_HOST_RAM_FLOOR_MB", "2048")
+            .env("LARP_MVFG_PREWARM", "1");
+        let light = root.join("ambient-live.txt");
+        if light.is_file() {
+            child.env("LARP_AMBIENT_LIVE", light);
+        }
+    }
+    if matches!(launch.pipeline_limit.as_str(), "1" | "2") {
+        child.env("LARP_IN_WORLD_PIPELINE_WORKERS", &launch.pipeline_limit);
+    }
+    if launch.mvfg_fast {
+        child.env("LARP_MVFG_FAST", "1");
+    }
+    if launch.card_times {
+        child.env("LARP_CARD_TIMES", "1").env("LARP_HITCH_MS", "65");
+    }
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -388,6 +417,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
+    configure_pascal(&mut child, root, launch);
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
     let xess_fg_mult = if saved_settings
         .get("frame_generator")
@@ -1079,6 +1109,35 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    #[test]
+    fn pascal_options_are_independent_and_opt_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut launch = config::LaunchOptions::default();
+        let environment = |options: &config::LaunchOptions| {
+            let mut child = Command::new("unused");
+            configure_pascal(&mut child, temp.path(), options);
+            child.get_envs().filter_map(|(k, v)| {
+                Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned()))
+            }).collect::<std::collections::HashMap<_, _>>()
+        };
+        assert!(environment(&launch).is_empty());
+        launch.pascal_tuning = true;
+        launch.pipeline_limit = "1".into();
+        let env = environment(&launch);
+        assert_eq!(env["LARP_IN_WORLD_PIPELINE_WORKERS"], "1");
+        assert_eq!(env["LARP_SKIP_SHADOW_MESH"], "far");
+        assert!(!env.contains_key("LARP_MVFG_FAST"));
+        assert!(!env.contains_key("LARP_CARD_TIMES"));
+        assert!(!env.contains_key("LARP_AMBIENT_LIVE"));
+        fs::write(temp.path().join("ambient-live.txt"), "ambient=6").unwrap();
+        launch.card_times = true;
+        launch.mvfg_fast = true;
+        let env = environment(&launch);
+        assert!(env.contains_key("LARP_AMBIENT_LIVE"));
+        assert_eq!(env["LARP_CARD_TIMES"], "1");
+        assert_eq!(env["LARP_MVFG_FAST"], "1");
     }
 
     #[test]

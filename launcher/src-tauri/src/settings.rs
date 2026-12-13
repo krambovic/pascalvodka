@@ -266,6 +266,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gtx1070_picture_settings_round_trip() {
+        for (mode, distance) in [("performance", "70%"), ("balanced", "90%"), ("quality", "100%")] {
+            let changes: Values = [
+                ("frame_rate", "30"), ("frame_generation", "off"), ("frame_generator", "mvfg"),
+                ("upscaler", "fsr"), ("upscaler_mode", mode), ("upscaler_sharpening", "0.4"),
+                ("texture_detail", "full"), ("motion_blur", "off"), ("reflex", "on"),
+                ("draw_scale", distance), ("traffic_density", "40%"), ("crowd_density", "50%"),
+            ].into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
+            let saved = rewrite("[picture]\n", &changes).unwrap();
+            assert_eq!(parse(&saved), changes);
+        }
+    }
+
+    #[test]
     fn first_person_fov_has_a_distinct_default_and_preserves_camera_mode() {
         let key = "first_person_fov";
         let def = definitions().into_iter().find(|d| d.key == key).unwrap();

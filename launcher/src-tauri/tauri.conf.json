@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VODKA",
-  "version": "0.8.1",
-  "identifier": "app.skuza.vodka",
+  "version": "0.8.2",
+  "identifier": "app.krambovic.pascal1070",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "VODKA",
+      "title": "PascalVODKA GTX 1070",
       "decorations": false,
       "width": 1040,
       "height": 700,

@@ -245,6 +245,10 @@ function compactGpuName(gpu: string | null | undefined): string {
     .trim()
 }
 
+function isGtx1070(): boolean {
+  return hardware?.vendorId === 0x10de && hardware.deviceId === 0x1b81
+}
+
 function isNvidiaGpu(): boolean {
   return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
 }
@@ -342,11 +346,11 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
   }
   if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
+    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose MVFG, DLSS, FSR, or XeSS.' }
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
-    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
+    if (gen === 'fsr' || gen === 'xess' || gen === 'mvfg') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
   return { disabled: false }
 }
@@ -1081,7 +1085,7 @@ function renderFirstRunSetup(): string {
 }
 
 function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
+  if (!isNvidiaGpu() || isGtx1070()) return ''
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
@@ -1545,6 +1549,21 @@ function renderFieldByKey(key: string): string {
 }
 
 function renderUpscalingCallout(): string {
+  if (isGtx1070()) {
+    return `
+      <div class="callout">
+        <div class="callout-body">
+          <p class="callout-text"><strong>GTX 1070 · 1080p</strong><br>
+          Apply a Series S preset with full textures and a 30 FPS cap. Frame generation starts off.
+          Adjust it below or tune workers in Advanced.</p>
+        </div>
+        <div class="callout-actions">
+          <button type="button" class="btn sm" data-action="gtx-performance">Performance</button>
+          <button type="button" class="btn sm primary" data-action="gtx-balanced">Balanced</button>
+          <button type="button" class="btn sm" data-action="gtx-quality">Quality</button>
+        </div>
+      </div>`
+  }
   const nvidia = isNvidiaGpu()
   const stack = dlssFgStackState()
 
@@ -2193,7 +2212,7 @@ function drawSettingsTabContent(): void {
   if (settingsTab === 'upscaling') {
     host.innerHTML = `
       ${renderUpscalingCallout()}
-      ${renderDlssRuntimeCallouts()}
+      ${isGtx1070() ? '' : renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
     return
   }
@@ -3200,7 +3219,42 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
+async function applyPascalPreset(mode: 'performance' | 'balanced' | 'quality'): Promise<void> {
+  if (!config.paths.dataDir || isBusyProcess()) {
+    setNotice('Choose a data directory and stop the running process before applying a preset.', true)
+    return
+  }
+  await flushSettingWrites()
+  const original = { ...config.launch }
+  Object.assign(config.launch, {
+    console: 'series-s', resolution: '1920x1080', useMfgUnlocker: false,
+    subrenderWorkers: 5, lazyPipelines: false, pipelineLimit: '1',
+    pascalTuning: true, perfOverlay: true, dlssInt8: 'off',
+  })
+  try {
+    await saveConfig()
+  } catch {
+    config.launch = original
+    return
+  }
+  Object.assign(pendingSettingWrites, {
+    frame_rate: '30', frame_generation: 'off', frame_generator: 'mvfg',
+    upscaler: 'fsr', upscaler_mode: mode, upscaler_sharpening: '0.4',
+    texture_detail: 'full', motion_blur: 'off', reflex: 'on',
+    draw_scale: { performance: '70%', balanced: '90%', quality: '100%' }[mode],
+    traffic_density: mode === 'performance' ? '40%' : '50%',
+    crowd_density: mode === 'performance' ? '40%' : '50%',
+  })
+  await flushSettingWrites(`GTX 1070 · ${mode}`)
+  refreshSettingsViewPreservingFocus()
+  updateQuickGraphics()
+}
+
 function applyBestPreset(): void {
+  if (isGtx1070()) {
+    void applyPascalPreset('balanced')
+    return
+  }
   const nvidia = isNvidiaGpu()
   if (nvidia) {
     config.launch.useMfgUnlocker = true
@@ -3598,6 +3652,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       drawSettingsTabContent()
       break
     }
+    case 'gtx-performance':
+      await applyPascalPreset('performance')
+      break
+    case 'gtx-balanced':
+      await applyPascalPreset('balanced')
+      break
+    case 'gtx-quality':
+      await applyPascalPreset('quality')
+      break
     case 'apply-best-preset':
       applyBestPreset()
       break
@@ -3730,7 +3793,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 }
 
 /* ============================================================================
- * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
+ * Auto-Updater (GitHub Releases)
  * ============================================================================ */
 
 function drawUpdateUi(): void {
@@ -3748,7 +3811,7 @@ function drawUpdateUi(): void {
       railBtn.title = `VODKA v${updateInfo.latestVersion} is available — click to install`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `VODKA v${version} — check for updates (GitHub, mirror git.gtahub.st)`
+      railBtn.title = `VODKA v${version} — check for updates (GitHub · krambovic/pascalvodka)`
     }
   }
 
@@ -4380,7 +4443,7 @@ function mountShell(): void {
                 <span class="rail-link-text"><strong>Support VODKA</strong><small>Buy me a Ko-fi</small></span>
               </button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub, mirror git.gtahub.st)">
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub · krambovic/pascalvodka)">
               <span class="rail-update-ver">v0.2.0</span>
               <span class="rail-update-label">Check updates</span>
             </button>
@@ -4513,9 +4576,7 @@ async function main(): Promise<void> {
     void refreshRuntimes(false)
   }
   drawUpdateUi()
-  window.setTimeout(() => {
-    void checkForUpdates(false)
-  }, 1200)
+
 
   // First start: open PC Setup once so new users see the recommended fixes.
   let setupSeen = true

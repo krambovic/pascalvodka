@@ -197,6 +197,31 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'pascalTuning',
+    label: 'Pascal lighting and scheduling',
+    description: 'Use indirect light, skip distant shadow meshes, reserve 2 GiB for host RAM pressure and prepare MVFG during loading.',
+    control: 'toggle',
+  },
+  {
+    key: 'pipelineLimit',
+    label: 'Background pipeline workers',
+    description: 'Limits shader pipeline compilation after loading. Start with one on six-thread CPUs.',
+    control: 'select',
+    choices: [['default', 'Automatic'], ...pairChoices('1', '2')],
+  },
+  {
+    key: 'mvfgFast',
+    label: 'MVFG shared tile (experimental)',
+    description: 'Reuse depth and motion samples across neighboring pixels. Compare with the original pass at the same resolution.',
+    control: 'toggle',
+  },
+  {
+    key: 'cardTimes',
+    label: 'GPU timing log',
+    description: 'Records GPU pass times, frame statistics and stalls over 65 ms. Profiling adds overhead.',
+    control: 'toggle',
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Runs compute workloads on a dedicated D3D12 compute queue for higher 1% lows. Turn Off if you experience GPU device-removed crashes on older drivers.',
@@ -463,6 +488,10 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
+  'pascalTuning',
+  'pipelineLimit',
+  'mvfgFast',
+  'cardTimes',
   'asyncCompute',
   'lazyPipelines',
   'subrenderWorkers',
@@ -492,7 +521,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
-  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
+  frame_generator: 'MVFG uses motion vectors and depth on GTX cards (2×–4×). DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
@@ -553,6 +582,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '4x', label: '4×' },
   ],
   frame_generator: [
+    { value: 'mvfg', label: 'MVFG' },
     { value: 'default', label: 'Auto' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
