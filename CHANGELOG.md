@@ -2,6 +2,9 @@
 
 ### Candidate changes after Preview 1
 
+- Reuse shared lighting data in the GTX 1070 ambient mean, gather and resolve shaders.
+  Set `LARP_AMBIENT_1070=0` to compare with the standard shaders. See ISSUES.md for offline timings.
+
 - Shrink mesh jobs from 16 to 12 bytes and scope the conversion barrier to the scratch buffer.
 - Report unique mesh jobs, table occupancy, conversion timing and pipeline waits in the optional CSV profile.
 - Reuse MeshEmu source slots, GPU addresses and the corner draw signature. Check recording IDs before reusing scratch data.

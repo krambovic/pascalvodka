@@ -938,10 +938,27 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#ifdef RAISE_1070
+groupshared float4 tile_red[16], tile_green[16], tile_blue[16];
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
+void raise(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex, uint3 group : SV_GroupID) {
     float2 size = float2(width, height);
+#ifdef RAISE_1070
+    // Include the lowest dither offset with a small rounding margin.
+    // Clamp the loads, not the tile origin: edge slots can repeat a point.
+    int2 origin = int2(floor((float2(group.xy * 8) + 0.5) / size * float2(PX, PY) - 0.751));
+    if (li < 16) {
+        int2 q = clamp(origin + int2(li & 3, li >> 2), int2(0, 0), int2(PX, PY) - 1);
+        uint a = (q.y * PX + q.x) * 3;
+        tile_red[li] = points[a];
+        tile_green[li] = points[a + 1];
+        tile_blue[li] = points[a + 2];
+    }
+    // Even lanes outside the last partial group must reach this barrier.
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
@@ -986,10 +1003,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+#ifdef RAISE_1070
+        int2 offset = g0 + int2(k & 1, k >> 1) - origin;
+        uint slot = offset.y * 4 + offset.x;
+        sr += w * tile_red[slot];
+        sg += w * tile_green[slot];
+        sb += w * tile_blue[slot];
+#else
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
+#endif
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
@@ -1097,6 +1122,7 @@ struct Pass {
     gather: ID3D12PipelineState,
     gather_groups: [u32; 2],
     raise: ID3D12PipelineState,
+    raise_tiled: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
@@ -1108,6 +1134,20 @@ struct Pass {
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
+
+// The first and last lanes span at most 7 / 4.8 + 0.501 < 2 grid
+// intervals per axis including dither. Flooring and adding the second
+// bilinear neighbor therefore needs at most four slots. Constant lighting
+// skips gather, so its points must never be prefetched.
+fn can_tile_raise([w, h]: [u32; 2], constant: f32) -> bool {
+    constant == 0.0 && w >= 768 && h >= 432
+}
+
+impl Pass {
+    fn raise_for(&self, size: [u32; 2], constant: f32) -> &ID3D12PipelineState {
+        self.raise_tiled.as_ref().filter(|_| can_tile_raise(size, constant)).unwrap_or(&self.raise)
+    }
+}
 
 fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
@@ -1156,12 +1196,19 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
         pipeline(&layout.defines(), s!("gather"))?
     };
     let raise = pipeline("RAISE", s!("raise"))?;
+    let raise_tiled = if tuned {
+        pipeline("RAISE\n#define RAISE_1070", s!("raise"))
+            .inspect_err(|error| tracing::warn!(%error, "GTX 1070 raise unavailable, using direct reads"))
+            .ok()
+    } else {
+        None
+    };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
-    tracing::info!(group = ?layout.group, cells_per_tile = layout.tile, staged_mean, "ambient lighting passes");
+    tracing::info!(group = ?layout.group, cells_per_tile = layout.tile, staged_mean, tiled_raise = raise_tiled.is_some(), "ambient lighting passes");
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1173,6 +1220,7 @@ fn make(device: &ID3D12Device, tuned: bool, buffer: impl Fn(u64) -> Option<ID3D1
         gather,
         gather_groups: layout.dispatch(),
         raise,
+        raise_tiled,
         air,
         reflect,
         bound,
@@ -1708,7 +1756,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     GATHERED.store(true, Ordering::Relaxed);
                     gathered_for(views, false);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                let raise = pass.raise_for(views.depth_size, constant);
+                run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse

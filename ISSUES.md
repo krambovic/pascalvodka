@@ -3,6 +3,41 @@
 GitHub issues are the live queue; this file is the map. It says which track a report belongs to, what a port
 is waiting for, and what a tester can do next. Read [AGENTS.md](AGENTS.md) for the evidence a report needs.
 
+## GTX 1070 ambient resolve and combined lighting
+
+**Candidate** on `fix/1070-ambient-resolve`, based on `89cd404`. Each 8 by 8 group
+stages up to 16 RGB coefficient sets in 768 bytes of shared memory. The shader keeps
+the same depth taps, dither, 12 occlusion samples, weights and packing. Small targets
+(below 768 wide or 432 high) and constant lighting use the standard resolve.
+
+GPU microseconds measured with the gather protocol below against `9f14cff`.
+The sequence times mean, placement, gather and resolve back to back with UAV barriers.
+These passes can occur at different points in an actual frame. The sequence excludes
+the radiance capture, other render work and presentation. It is a synthetic workload.
+
+| Depth size | Original resolve | Tiled resolve | Original sequence | Tuned sequence |
+|---|---:|---:|---:|---:|
+| 960x544 | 384.000 | 312.064 | 851.296 | 649.248 |
+| 1112x624 | 506.880 | 414.400 | 973.184 | 801.120 |
+| 1280x720 | 680.960 | 555.008 | 1200.800 | 892.384 |
+| 1111x621 | 505.856 | 412.672 | 978.112 | 751.328 |
+| 768x432 (sky) | 109.568 | 68.608 | 577.760 | 407.072 |
+| 848x480 | 305.152 | 241.664 | 772.448 | 581.024 |
+
+At 1112x624 the five sequence medians ranged from 946.24 to 1034.62 microseconds
+before tuning and 751.936 to 803.328 after tuning. All packed light and cell history
+words matched, including a separate sweep of 48 synthetic inputs through 1920x1080.
+The Rust test now checks the full texture, point buffer and cell history on eight
+inputs, including 736x416 fallback, 768x432 and 769x433. Run the ignored test separately
+as described in HANDOFF.md. No in-title run or FPS measurement.
+
+| Local check | SHA-256 of executable |
+|---|---|
+| Resolve timings | `8ca7d2c07078e9b534d8c69ea9a08046370ff5ae2cddcc8a0ae2e2c78f4126f6` |
+| Sequence timings | `d9e3fbf3a2387890ee8f76e388f8290eee289facdf6a5e552f1c031cc76f1eb3` |
+| Size sweep | `343ee6b72c06867c659c263690a96acc704df75ed3283f3e84366c25b1ba1982` |
+| Rust readback | `9d049cbf138fc74a1d7b8f7c6f2a41ca95261db83ae15088cbba242a6392aaaa` |
+
 ## GTX 1070 temporal light mean
 
 **Candidate** on `fix/1070-ambient-mean`, based on `e444f96`. With the same six fixtures

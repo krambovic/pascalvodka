@@ -2,7 +2,7 @@
 
 ## Resume here
 
-Continue from `fix/1070-ambient-mean` on the maintainer's fork. The latest local build
+Continue from `fix/1070-ambient-resolve` on the maintainer's fork. The latest local build
 uses [`4f0e92b`](https://github.com/krambovic/pascalvodka/tree/4f0e92b5f3f2cd45152a6dc65dedfac28a653086)
 on `fix/1070-diagnostics`. The 1070 lighting changes are currently source-only.
 Check the checkout before editing. The isolated packaging clone points to the local workspace.
@@ -25,9 +25,15 @@ the benchmark. No full-frame measurement is available.
 
 The gather commit is `e444f96`. The follow-up mean pass uses one group of 256 lanes
 to stage the 2,304 RGB cells in 27 KiB of shared memory. Only lane zero sums them in the
-original order, preserving the temporal average. The same runtime switch controls both
-passes. The startup line `ambient lighting passes` shows the selected group, tile and
-`staged_mean` status. The readback also verifies the mean with and without history.
+original order, preserving the temporal average. The same runtime switch controls all three
+optimizations. The startup line `ambient lighting passes` shows the selected group, tile,
+`staged_mean` and `tiled_raise`. The latter reports availability. The resolve still
+uses direct reads below 768x432 on either axis and for constant lighting.
+
+The mean commit is `89cd404`. The resolve shares a 4 by 4 region across 64 pixels.
+The shader must synchronize before any out-of-bounds lanes return. Preserve the dither
+bounds when changing group size or point resolution. The ignored readback now covers
+eight inputs with and without temporal history, packed output and the entire cell buffer.
 
 ## Local candidate and rollback
 

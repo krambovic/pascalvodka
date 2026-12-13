@@ -1,7 +1,24 @@
 use super::*;
 use crate::host::transition;
 use crate::hostmem::Pool;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+};
+
+#[test]
+fn tiled_raise_needs_gathered_points_and_enough_pixels() {
+    assert!(can_tile_raise([768, 432], 0.0));
+    assert!(!can_tile_raise([767, 720], 0.0));
+    assert!(!can_tile_raise([1280, 431], 0.0));
+    assert!(!can_tile_raise([1280, 720], 1.0));
+    for (n, pixels) in POINTS.into_iter().zip([768, 432]) {
+        assert!(7.0 * n as f32 / pixels as f32 + 0.501 < 2.0);
+    }
+    for part in ["RAISE", "RAISE\n#define RAISE_1070"] {
+        let source = format!("#define {part}\n{SOURCE}");
+        crate::host::compile(&source, s!("raise"), s!("cs_5_1")).unwrap();
+    }
+}
 
 #[test]
 fn gather_groups_cover_the_grid_and_all_cells() {
@@ -38,48 +55,86 @@ fn ambient_points_match_the_standard_shader() {
         [false, true].map(|tuned| make(device, tuned, |n| host.uav_buffer(Pool::Bind, n)).unwrap());
     assert_eq!(passes[0].gather_groups, [20, 12]);
     assert!(!passes[0].staged_mean && passes[1].staged_mean);
+    assert!(passes[0].raise_tiled.is_none() && passes[1].raise_tiled.is_some());
     assert_eq!(
         passes[1].gather_groups,
         [5, 15],
         "unexpected shader fallback"
     );
-    let depth = crate::dlssfg::texture(
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: W.into(),
+        Height: H,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let depth = crate::dlssfg::texture(&desc, DST).unwrap();
+    let light = crate::dlssfg::texture(
         &D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: W.into(),
-            Height: H,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R32_FLOAT,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..Default::default()
+            Format: DXGI_FORMAT_R32_UINT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..desc
         },
         DST,
     )
     .unwrap();
-    // SAFETY: one live, shader-visible descriptor points at the depth texture.
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // SAFETY: both descriptors and their textures stay live through readback.
+    let stride = unsafe { device.GetDescriptorHandleIncrementSize(kind) } as usize;
     let heap: ID3D12DescriptorHeap = unsafe {
         let heap: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 1,
+                Type: kind,
+                NumDescriptors: 2,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
             .unwrap();
         device.CreateShaderResourceView(&depth, None, heap.GetCPUDescriptorHandleForHeapStart());
+        let mut uav = heap.GetCPUDescriptorHandleForHeapStart();
+        uav.ptr += stride;
+        device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, None, uav);
         heap
     };
     let (image, pixels) = host
         .upload_buffer(Pool::Upload, u64::from(W * H * 4))
         .unwrap();
     let (input, values) = host.upload_buffer(Pool::Upload, CELL_BYTES).unwrap();
-    // Include the temporal RGB mean and its valid bit after the point data.
-    let bytes = POINT_BYTES + 16;
+    let tex_bytes = u64::from(W * H * 4);
+    let (seed, packed) = host.upload_buffer(Pool::Upload, tex_bytes).unwrap();
+    // Copy the entire output including guards, all points and cell history.
+    let bytes = tex_bytes + POINT_BYTES + CELL_BYTES;
     let back = host.read_back_buffer(Pool::ReadBack, bytes).unwrap();
+    // SAFETY: the resource references outlive the copy commands.
+    let texture = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(res) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    let buffer = |res: &ID3D12Resource, format| D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(res) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: format,
+                    Width: W,
+                    Height: H,
+                    Depth: 1,
+                    RowPitch: W * 4,
+                },
+            },
+        },
+    };
     for (scene, [w, h]) in [
         [960, 544],
         [1112, 624],
@@ -87,12 +142,14 @@ fn ambient_points_match_the_standard_shader() {
         [1111, 621],
         [736, 416],
         [848, 480],
+        [768, 432],
+        [769, 433],
     ]
     .into_iter()
     .enumerate()
     {
         let init = host.new_list().unwrap();
-        // SAFETY: the two uploads are fully mapped and any previous run has
+        // SAFETY: the uploads are fully mapped and any previous run has
         // completed. Row pitch is 5120 bytes. Alternate fresh and warm history.
         unsafe {
             for i in 0..W * H {
@@ -104,6 +161,10 @@ fn ambient_points_match_the_standard_shader() {
                     ((key ^ ((x / 27 + y / 39) * 71)) % 812 + 1) as f32 * 0.00011
                 };
                 pixels.cast::<f32>().add(i as usize).write_unaligned(z);
+                packed
+                    .cast::<u32>()
+                    .add(i as usize)
+                    .write_unaligned(0x70000000 | (key * 937));
             }
             values.write_bytes(0, CELL_BYTES as usize);
             for i in 0..CELLS as usize * 4 {
@@ -119,29 +180,8 @@ fn ambient_points_match_the_standard_shader() {
                     .add(CELLS as usize)
                     .write_unaligned([1.25, 0.15, 0.04, 1.0]);
             }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&image),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R32_FLOAT,
-                            Width: W,
-                            Height: H,
-                            Depth: 1,
-                            RowPitch: W * 4,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&depth),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
-            };
+            let from = buffer(&image, DXGI_FORMAT_R32_FLOAT);
+            let to = texture(&depth);
             let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if scene != 0 {
                 init.list.ResourceBarrier(&[transition(&depth, read, DST)]);
@@ -157,6 +197,13 @@ fn ambient_points_match_the_standard_shader() {
             let list = host.new_list().unwrap();
             let l = &list.list;
             let mut words = [0u32; WORDS];
+            words[0] = 6.0f32.to_bits();
+            words[2] = 1.0f32.to_bits();
+            words[3] = 0.6f32.to_bits();
+            words[MOST] = 12.0f32.to_bits();
+            words[12] = 1;
+            words[LEAST] = 1.0f32.to_bits();
+            words[14] = 1.6f32.to_bits();
             words[4..9].copy_from_slice(&[
                 0.1f32.to_bits(),
                 0.45f32.to_bits(),
@@ -166,14 +213,26 @@ fn ambient_points_match_the_standard_shader() {
             ]);
             let [gx, gy] = pass.gather_groups;
             // SAFETY: these buffers start in COMMON after each submission.
-            // Only depth, cells and points are accessed by these shaders.
+            // The light texture is restored to DST after each readback.
             unsafe {
+                l.CopyTextureRegion(
+                    &texture(&light),
+                    0,
+                    0,
+                    0,
+                    &buffer(&seed, DXGI_FORMAT_R32_UINT),
+                    None,
+                );
+                l.ResourceBarrier(&[transition(&light, DST, UAV)]);
                 l.CopyResource(&pass.cells, &input);
                 l.ResourceBarrier(&[transition(&pass.cells, DST, UAV)]);
                 l.SetDescriptorHeaps(&[Some(heap.clone())]);
                 l.SetComputeRootSignature(&pass.root);
                 l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
                 l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+                let mut uav = heap.GetGPUDescriptorHandleForHeapStart();
+                uav.ptr += stride as u64;
+                l.SetComputeRootDescriptorTable(2, uav);
                 l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
                 l.SetPipelineState(&pass.mean);
@@ -184,6 +243,20 @@ fn ambient_points_match_the_standard_shader() {
                 uav_barrier(l);
                 l.SetPipelineState(&pass.gather);
                 l.Dispatch(gx, gy, 1);
+                uav_barrier(l);
+                l.SetPipelineState(pass.raise_for([w, h], 0.0));
+                l.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+                let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                l.ResourceBarrier(&[transition(&light, UAV, src)]);
+                l.CopyTextureRegion(
+                    &buffer(&back, DXGI_FORMAT_R32_UINT),
+                    0,
+                    0,
+                    0,
+                    &texture(&light),
+                    None,
+                );
+                l.ResourceBarrier(&[transition(&light, src, DST)]);
                 l.ResourceBarrier(&[transition(
                     &pass.points,
                     UAV,
@@ -194,8 +267,8 @@ fn ambient_points_match_the_standard_shader() {
                     UAV,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                l.CopyBufferRegion(&back, 0, &pass.points, 0, POINT_BYTES);
-                l.CopyBufferRegion(&back, POINT_BYTES, &pass.cells, CELLS * 16, 16);
+                l.CopyBufferRegion(&back, tex_bytes, &pass.points, 0, POINT_BYTES);
+                l.CopyBufferRegion(&back, tex_bytes + POINT_BYTES, &pass.cells, 0, CELL_BYTES);
             }
             list.note_gpu_work();
             list.close();
@@ -212,14 +285,17 @@ fn ambient_points_match_the_standard_shader() {
             }
         });
         for (i, (&a, &b)) in reference.iter().zip(&candidate).enumerate() {
-            assert!(f32::from_bits(a).is_finite());
             assert_eq!(a, b, "{w}x{h} word {i}");
         }
-        assert_eq!(reference.last(), Some(&1.0f32.to_bits()));
-        assert!(
-            reference
-                .chunks_exact(4)
-                .all(|p| f32::from_bits(p[3]) > 0.0)
-        );
+        let (output, floats) = reference.split_at((W * H) as usize);
+        assert!(output[..w as usize].iter().any(|&v| v >> 27 != 14));
+        if w < W || h < H {
+            let key = (W - 1) * 3 + (H - 1) * 17 + scene as u32 * 917;
+            assert_eq!(output.last(), Some(&(0x70000000 | (key * 937))));
+        }
+        let (points, history) = floats.split_at(POINT_BYTES as usize / 4);
+        assert_eq!(history[CELLS as usize * 4 + 3], 1.0f32.to_bits());
+        assert!(points.iter().all(|&x| f32::from_bits(x).is_finite()));
+        assert!(points.chunks_exact(4).all(|p| f32::from_bits(p[3]) > 0.0));
     }
 }
