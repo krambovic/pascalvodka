@@ -3215,12 +3215,8 @@ impl State {
     /// to buffers (asked only while a batch is open).
     fn corner_close_if_stores(&mut self) {
         if self.corner.is_some()
-            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| {
-                p.stages.iter().any(|stage| {
-                    let t = stage.translated();
-                    t.stores || t.stores_by_address
-                })
-            })
+            && crate::pipeline::host_pipeline(self.pipeline as This)
+                .is_none_or(|p| p.stores || p.stores_by_address)
         {
             self.corner = None;
         }
@@ -4305,7 +4301,7 @@ impl State {
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
+        let list_ctx = if p.uses_lists {
             match self.heaps[0] {
                 0 => None,
                 h => {
@@ -8581,10 +8577,8 @@ impl State {
         }
         let offset = args.offset(arguments);
         // What may write arguments ends the open batch of corner records.
-        if kind == DISPATCH {
+        if kind == DISPATCH || p.stores || p.stores_by_address {
             self.corner = None;
-        } else {
-            self.corner_close_if_stores();
         }
         // A mesh record whose pipeline the mesh shader patch draws as corners
         // (`crate::meshemu`): converted on the card with the others of its
@@ -8755,7 +8749,7 @@ impl State {
             self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        if matches!(kind, DISPATCH | MESH) || p.stores {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }

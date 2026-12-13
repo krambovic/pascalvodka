@@ -802,6 +802,10 @@ pub(crate) struct HostPipeline {
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Precomputed from the selected translations, including fallback and quad variants.
+    pub(crate) uses_lists: bool,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -958,6 +962,8 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
+        let mut uses_lists = false;
+        let mut stores_by_address = false;
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad, fallback)?;
             let t = &translated.host;
@@ -1132,6 +1138,8 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            uses_lists |= stage.plan.lists;
+            stores_by_address |= translated.stores_by_address;
             bound.push(stage);
         }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
@@ -1240,6 +1248,9 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                uses_lists,
+                stores: any_stage_stores,
+                stores_by_address,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1322,6 +1333,9 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                uses_lists,
+                stores: any_stage_stores,
+                stores_by_address,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1483,6 +1497,9 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             stages: bound,
+            uses_lists,
+            stores: any_stage_stores,
+            stores_by_address,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
