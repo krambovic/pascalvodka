@@ -172,6 +172,24 @@ standard shaders, set `LARP_AMBIENT_1070=0` before launch. The setting leaves li
 controls and the pipeline cache intact. [Offline GPU measurements](ISSUES.md#gtx-1070-screen-radiance-capture)
 cover these passes only.
 
+### AURA-derived experiments (off by default)
+
+Set one variable at a time in the process environment before starting the
+local MeshEmu launcher. A separate NoMesh build does not inherit these code
+changes. With all three variables unset, Balanced is unchanged.
+
+| Variable | What it changes |
+|---|---|
+| `LARP_RESIDENCY_PRIORITY=1` | Adds WDDM priority hints for selected committed targets, buffers and owning heaps. Not a VRAM pin; leaves the alias pool policy and async texture fences alone. |
+| `LARP_PACE_FPS=20` | Optional lower cap on eligible plain presents (5–120 FPS). Skips VSync, generated frames, readbacks and synchronous/timing paths. Can increase input latency. |
+| `LARP_DYN_LOD=15,19,0.5,0.75` | Changes object detail only. The thresholds use timing between observations of consecutive guest Present submissions, not displayed frames. Pauses in the settings menu; the floor is 0.5 and explicit object detail takes precedence. |
+
+Do not stack the two timing-dependent experiments on the first comparison.
+Keep resolution, FSR, cache state and the route fixed; compare long-frame
+percentiles and visual quality before changing defaults. The XeSS control
+fix pauses generation on the existing swap chain; changing the backend or
+multiplier still requires a restart.
+
 ## Measuring a change
 
 Enable GPU timing log in Advanced for detailed measurements. Read the resulting log with

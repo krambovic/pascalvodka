@@ -2,6 +2,12 @@
 
 ### Candidate changes after Preview 1
 
+- Reuse the warm pipeline manifest across harmless runtime location changes.
+- Apply XeSS F10 Off to a live chain and respect explicit software RT off values.
+- Diagnose only the matching Play child's crash record, with sanitized build context.
+- Add opt-in WDDM priority hints, plain-present pacing and bounded object detail.
+  Balanced settings, the default renderer and existing saves are unchanged.
+
 - Avoid repeated declaration scans when locating reflection and diffuse depth inputs.
 - Reduce contention between threads counting mesh draws and skipped shadow cascades.
 - Parallelize screen radiance capture and share reflection samples on the GTX 1070.

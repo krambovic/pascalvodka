@@ -60,6 +60,16 @@ These projects are credited in VODKA's own credit list; their code, fixes or ref
 
 Third-party runtime components keep their own licenses: FSR 3.1 (AMD), DLSS/Streamline (NVIDIA), SDL3 (zlib), and the DirectX Shader Compiler (LLVM/Microsoft).
 
+## AURA comparisons and adaptations
+
+- [nogueiraaaabb/aura v1.0.3](https://github.com/nogueiraaaabb/aura/tree/e0a28e2402cac47ba6907fdcc3ccfb3b68fc4e55),
+  GPL-3.0-or-later: MarceloPNogueira, nogueira and the contributors credited
+  in the original history. Reviewed as a source reference for WDDM residency
+  hints, pipeline manifests (LarpCity #3899), optional pacing and object LOD,
+  XeSS live controls, soft RT switch handling, and crash context.
+- No AURA release binaries, shaders, saves, admin scripts or settings were copied.
+  Source commit messages identify the individual changes and upstream lineage.
+
 ## Game files
 
 No game files, game code, game assets, saves, caches or proprietary SDK binaries are shipped in this repository. Supply your own copy of the title. Everything here is the compatibility layer's own source and replacement shaders.
