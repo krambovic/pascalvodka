@@ -179,24 +179,24 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     Some((stride, raw, format.0 as u32))
 }
 
-fn view_stride(view: &View) -> Option<u32> {
-    let (stride, raw, format) = view_elements(view)?;
-    Some(if stride > 0 {
-        stride
-    } else if raw {
-        1
-    } else {
-        crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
-    })
-}
-
-fn view_kind(view: &View) -> u32 {
+/// Pack the stride and typed integer flags from one decode of this mirror update.
+/// Some(0) is still a buffer slot, unlike a missing or non-buffer view.
+fn view_stride_word(view: &View) -> Option<u32> {
     use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
-        _ => 0,
+    let (stride, raw, format) = view_elements(view)?;
+    if stride > 0 {
+        return Some(stride);
     }
+    if raw {
+        return Some(1);
+    }
+    let bytes = crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32);
+    let kind = match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    };
+    Some(bytes | kind)
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -1508,9 +1508,8 @@ impl HostHeap {
             }
             _ => {}
         }
-        let stride = view.and_then(view_stride);
-        let kind = view.map_or(0, view_kind);
-        let stride_val = stride.unwrap_or(0) | kind;
+        let stride = view.and_then(view_stride_word);
+        let stride_val = stride.unwrap_or(0);
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -4266,6 +4265,44 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_stride_word_keeps_buffer_membership_and_type_flags() {
+        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        let mut words = [0; 10];
+        words[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        for (format, expected) in [
+            (DXGI_FORMAT_UNKNOWN, 0),
+            (DXGI_FORMAT_R32_FLOAT, 4),
+            (DXGI_FORMAT_R16_UINT, 2 | VIEW_INTEGER),
+            (DXGI_FORMAT_R8_SINT, 1 | VIEW_INTEGER | VIEW_SIGNED),
+        ] {
+            words[0] = format.0 as u32;
+            assert_eq!(view_stride_word(&View::Shader(0, Some(words))), Some(expected));
+            assert_eq!(view_stride_word(&View::Unordered(0, 0, Some(words))), Some(expected));
+        }
+        words[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        assert_eq!(view_stride_word(&View::Shader(0, Some(words))), None);
+        assert_eq!(view_stride_word(&View::Shader(0, None)), None);
+    }
+
+    #[test]
+    fn mirror_stride_word_uses_byte_indices_for_raw_and_stride_for_structured() {
+        let mut resource = [0; 14];
+        resource[0] = D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+        // SRV and UAV buffer layouts have different stride offsets but share the flags offset.
+        for (unordered, stride) in [(false, 7), (true, 5)] {
+            let mut words = [0; 16];
+            words[0] = DXGI_FORMAT_R32_TYPELESS.0 as u32;
+            words[1] = 1;
+            words[8] = 1;
+            assert_eq!(view_stride_word(&View::Placed(unordered, resource, words)), Some(1));
+            words[0] = DXGI_FORMAT_UNKNOWN.0 as u32;
+            words[8] = 0;
+            words[stride] = 24;
+            assert_eq!(view_stride_word(&View::Placed(unordered, resource, words)), Some(24));
+        }
+    }
 
     #[test]
     fn one_texture_description_checks_format_mips_and_slices() {
