@@ -363,13 +363,29 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// The first image of a single, zero-based readback. The last row need
+/// not have its pitch's trailing padding in the buffer.
+pub(crate) struct ReadbackRows {
+    footprint: D3D12_SUBRESOURCE_FOOTPRINT,
+    len: usize,
+}
+
+fn readback_span(total: u64, offset: u64, pitch: u32, rows: u32, row_bytes: u64) -> Option<usize> {
+    if total == u64::MAX || offset != 0 || row_bytes == 0 || row_bytes > u64::from(pitch) {
+        return None;
+    }
+    let before_last = u64::from(rows.checked_sub(1)?).checked_mul(u64::from(pitch))?;
+    let len = before_last.checked_add(row_bytes)?;
+    (len <= total && len <= isize::MAX as u64).then_some(len as usize)
+}
+
 /// Records a copy of `texture` (in the copy-source state) into a
 /// readback buffer.
 pub(crate) fn read_back(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
-) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+) -> Option<(ID3D12Resource, ReadbackRows)> {
     read_back_of(device, list, texture, 0)
 }
 
@@ -380,9 +396,9 @@ fn read_back_of(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
     sub: u32,
-) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+) -> Option<(ID3D12Resource, ReadbackRows)> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let mut total = 0;
+    let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
     // SAFETY: a live texture; outputs for one subresource.
     unsafe {
         let desc = texture.GetDesc();
@@ -392,11 +408,12 @@ fn read_back_of(
             1,
             0,
             Some(&mut footprint),
-            None,
-            None,
+            Some(&mut rows),
+            Some(&mut row_bytes),
             Some(&mut total),
         );
     }
+    let len = readback_span(total, footprint.Offset, footprint.Footprint.RowPitch, rows, row_bytes)?;
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_READBACK,
         ..Default::default()
@@ -444,7 +461,7 @@ fn read_back_of(
             },
         };
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        Some((buffer, footprint))
+        Some((buffer, ReadbackRows { footprint: footprint.Footprint, len }))
     }
 }
 
@@ -452,9 +469,9 @@ fn read_back_of(
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
-    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    layout: &ReadbackRows,
 ) {
-    let f = footprint.Footprint;
+    let f = layout.footprint;
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
@@ -470,8 +487,7 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), layout.len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
@@ -1251,11 +1267,11 @@ fn dump_one(
     list.note_gpu_work();
     list.close();
     host.execute(&[&list]);
-    if let Some((buffer, footprint)) = stencil {
-        stencil_values(&buffer, &footprint, frame, resource);
+    if let Some((buffer, layout)) = stencil {
+        stencil_values(&buffer, &layout, frame, resource);
     }
-    let Some((buffer, footprint)) = read else { return };
-    let f = footprint.Footprint;
+    let Some((buffer, layout)) = read else { return };
+    let f = layout.footprint;
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished; the mapping spans the footprint's rows.
     unsafe {
@@ -1263,7 +1279,7 @@ fn dump_one(
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), layout.len);
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -1303,11 +1319,11 @@ fn dump_one(
 /// box of the texels with bit 3 (0x08).
 fn stencil_values(
     buffer: &ID3D12Resource,
-    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    layout: &ReadbackRows,
     frame: u64,
     resource: crate::object::This,
 ) {
-    let f = footprint.Footprint;
+    let f = layout.footprint;
     let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished; the mapping spans the footprint's rows of
@@ -1316,7 +1332,7 @@ fn stencil_values(
         if h == 0 || w == 0 || buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (h - 1) + w);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), layout.len);
         let mut values = [0u32; 256];
         let mut bits = [0u32; 8];
         // Left, top, right, bottom of the texels with bit 3.
@@ -1716,6 +1732,50 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod readback_span_tests {
+    use super::{readback_span, to_rgba};
+
+    #[test]
+    fn odd_width_colour_ends_at_the_last_pixel_without_tail_padding() {
+        let len = readback_span(1284, 0, 512, 3, 260).unwrap();
+        assert_eq!(len, 1284);
+        let mut bytes = [0xcc; 1284];
+        for y in 0..3 {
+            for x in 0..65 {
+                let at = y * 512 + x * 4;
+                bytes[at..at + 4].copy_from_slice(&[x as u8, y as u8, 99, 0]);
+            }
+        }
+        for format in [28, 87] {
+            let rgba = to_rgba(format, 65, 3, 512, &bytes[..len]).unwrap();
+            assert_eq!(rgba.len(), 65 * 3 * 4);
+            for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+                let (x, y) = ((i % 65) as u8, (i / 65) as u8);
+                assert_eq!(pixel, if format == 28 { [x, y, 99, 255] } else { [99, y, x, 255] });
+            }
+        }
+    }
+
+    #[test]
+    fn covers_one_row_aligned_rows_and_a_stencil_plane() {
+        assert_eq!(readback_span(4, 0, 256, 1, 4), Some(4));
+        assert_eq!(readback_span(768, 0, 256, 3, 256), Some(768));
+        assert_eq!(readback_span(1089, 0, 512, 3, 65), Some(1089));
+    }
+
+    #[test]
+    fn refuses_failed_or_short_zero_based_readbacks() {
+        assert_eq!(readback_span(u64::MAX, 0, 512, 3, 260), None);
+        assert_eq!(readback_span(1283, 0, 512, 3, 260), None);
+        assert_eq!(readback_span(1284, 512, 512, 3, 260), None);
+        assert_eq!(readback_span(1284, 0, 512, 0, 260), None);
+        assert_eq!(readback_span(1284, 0, 512, 3, 0), None);
+        assert_eq!(readback_span(1284, 0, 256, 3, 260), None);
+        assert_eq!(readback_span(u64::MAX - 1, 0, u32::MAX, u32::MAX, 1), None);
+    }
 }
 
 #[cfg(test)]
