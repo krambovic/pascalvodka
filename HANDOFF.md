@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, avoid automatic RTX presets on known Pascal GTX boards)
+## Latest checkpoint (2026-12-14, verify both required Agility payloads in the release fixture)
+
+- The offline ZIP test now distinguishes equal-length dummy D3D12Core and SDKLayers inputs and validates every byte of both expected entries plus EOF. It does not trust filenames, lengths or an internally refreshed ZIP checksum alone.
+- Windows PowerShell 5.1 and 7 each reproduced the old test accepting a disposable fixture with swapped dummy contents. Both rejected that same fixture with the new test, reporting the incorrect D3D12Core bytes, and then passed the original mapping. No real DLL or public ZIP was packaged, changed or verified by this fixture.
+- Packaging behavior, runtime dependencies and install defaults were not changed. 748 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only, no title or deployed installation touched.
+
+## Previous checkpoint (2026-12-14, avoid automatic RTX presets on known Pascal GTX boards)
 
 - A short verified PCI-ID list covers eleven variants of GTX 1050/Ti, GTX 1060, GTX 1070 Ti and GTX 1080/Ti. The launcher no longer recommends or applies the RTX preset for those IDs, including the continuation after a manually initiated runtime installation. Manual Install, Repair, Import and the MFG switch remain available. No game defaults or FSR configuration were changed. The exact existing GTX 1070 PCI profile (10DE:1B81) is unchanged.
 - Windows inert Node replay: 21/58 before, 72/72 with the adjacent UI regression checks after; TypeScript noEmit passed without a real UI. The positive RTX, AMD, unknown and 1070 controls were preserved. This does not claim support for every old GPU or any measured game behavior.
