@@ -163,6 +163,12 @@ unsafe impl Sync for Through {}
 /// The copy plans of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
 
+/// Two failed GetCopyableFootprints queries can agree on UINT64_MAX.
+/// Check the totals before reading either layout or sizing the buffer.
+fn staged_alias_bytes([from, to]: [u64; 2]) -> Option<u64> {
+    (from == to && from != 0 && from != u64::MAX).then_some(from)
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -245,16 +251,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             Some(&mut bytes[1]),
                         );
                     }
+                    let Some(size) = staged_alias_bytes(bytes) else { return false };
                     let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
                         let (fa, fb) = (a.Footprint, b.Footprint);
                         a.Offset == b.Offset
                             && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                                 == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                     });
-                    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                    if !alike {
                         return false;
                     }
-                    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
+                    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, size) else {
                         return false;
                     };
                     crate::host::name(&buffer, || {
@@ -691,4 +698,25 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod staged_alias_tests {
+    use super::staged_alias_bytes;
+
+    #[test]
+    fn matching_failed_queries_are_not_a_buffer_size() {
+        assert_eq!(staged_alias_bytes([u64::MAX; 2]), None);
+        assert_eq!(staged_alias_bytes([u64::MAX, 260]), None);
+        assert_eq!(staged_alias_bytes([260, u64::MAX]), None);
+    }
+
+    #[test]
+    fn preserves_nonzero_equal_totals_and_rejects_mismatches() {
+        assert_eq!(staged_alias_bytes([260; 2]), Some(260));
+        assert_eq!(staged_alias_bytes([1548; 2]), Some(1548));
+        assert_eq!(staged_alias_bytes([0; 2]), None);
+        assert_eq!(staged_alias_bytes([260, 256]), None);
+        assert_eq!(staged_alias_bytes([256, 260]), None);
+    }
 }
