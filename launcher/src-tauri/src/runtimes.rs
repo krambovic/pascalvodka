@@ -577,6 +577,12 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     }
     let mut errors = Vec::new();
     for package in PACKAGES {
+        // Install All Missing leaves complete packages alone even on a hash
+        // mismatch. The final status list still verifies every installed file.
+        let dir = root.join(package.folder);
+        if package.members.iter().all(|member| dir.join(member.name).is_file()) {
+            continue;
+        }
         let current = status(root, package);
         if current.status == State::Missing
             && let Err(error) = install_one(app, &client, root, package, &current)
