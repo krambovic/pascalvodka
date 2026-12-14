@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, retain reached signal for active queue waits)
+## Latest checkpoint (2026-12-14, omit unrequested Pascal miss shader from ZIP)
+
+- Packaging now leaves aside stale staging outputs when their source no longer requests a Pascal miss variant. Required variants still need a present, fresh file and intact direct includes. No staging files or existing distribution files are deleted.
+- A temporary ZIP fixture reproduced the extra entry in both PowerShell 5.1 and 7. Both then passed with the six exact intended entries, keeping the inert orphan input unchanged. The ordinary 713 library tests passed (64 ignored), and the offline release diagnostics check passed.
+- No package release, game or launcher run; no real installation, cached shaders, or graphics defaults were changed.
+
+## Previous checkpoint (2026-12-14, retain reached signal for active queue waits)
 
 - A fence can rise and fall within one pass. An already-active FIFO head now remembers that it reached its target using its own fence slot. Later and still-blocked waits do not inherit an earlier signal. The slot is retired before dropping the held fence reference, including forced draining and queue release. Low active heads pay one mutex recheck per drain; this is a stability fix, not a measured FPS gain.
 - Old source reproduced the CPU-only missed pulse across 0 -> 9 -> 3 after safe cleanup. On the candidate five exact cases passed in each of two release modes (10 total), including no retroactive notification, slot reuse, lifetime, reverse chains and existing CPU waits. 713 unit tests passed (64 ignored), and the offline release diagnostics check passed.
