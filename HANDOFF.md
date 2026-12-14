@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, texture diagnostics and archive feature checks)
+## Latest checkpoint (2026-12-14, VRAM warning continuity and stale NoMesh files)
+
+- Validated source e44cb572625f6760b85f8df2c1c8aac4cf965007. Windows GPU library 701 passed, 57 ignored, zero failures; offline release diagnostics check passed.
+- A missing DXGI sample no longer re-arms the one-time warning when the next valid sample remains above budget. A valid below-budget observation still re-arms it. No change to memory limits, allocations or periodic logging policy. Isolated diagnostic test passed.
+- Added three offline selector checks: stale nested NoMesh blobs cause refusal, an independently verified MeshEmu remains available, and a similarly named warm cache file stays untouched. Existing selector behavior/defaults unchanged; 59 cases passed in each PowerShell edition.
+- No game, GUI, binary release, desktop installation, settings, driver or Gemini change.
+
+## Previous checkpoint (2026-12-14, texture diagnostics and archive feature checks)
 
 - Validated source caf1e8ab1559042fa4ce34ced5dff365973fa6d3. Windows GPU library 700 passed, 57 ignored, zero failures; offline release diagnostics check passed.
 - Preserve nine texture activity counters in the memory report when DXGI has no budget snapshot. The isolated diagnostic fixture covered missing data and recovery; allocation policy and thresholds unchanged.
