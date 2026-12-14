@@ -4502,9 +4502,10 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
+                // The title may release the PSO before submission. Both sets clear
+                // together, and keep_unk records the pointer even for None.
+                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
             }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
