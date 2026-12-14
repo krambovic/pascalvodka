@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, avoid overlapping validation of held shader bytes)
+## Latest checkpoint (2026-12-14, replace only an unsent mip readback list after Close fails)
+
+- The private DIRECT list used for texture reads is not reusable after a failed Close. Before any submission, release that list and then its allocator. The next request can lazily build a replacement with the same retained fence/event. Keep the original error, do not immediately retry, and do not change Reset, Cast, submission or post-submit safety behavior.
+- CPU-only tests reproduced retained unusable pair state under the old policy, now validate list-before-allocator release and subsequent recovery with fake objects. The two exact targeted cases passed, as did 720 ordinary GPU-library tests (65 ignored) and the offline release diagnostics check. No real D3D12 failures or driver resets were induced.
+- No game/launcher was opened. Existing installation, package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, avoid overlapping validation of held shader bytes)
 
 - When two warmup sweeps meet the same populated DXIL slot, only one checks that copy against the cache before shedding it. Ordinary readers remain independent; existing lock is released before I/O, and an unavailable, mismatched, or interrupted probe preserves bytes for a later retry. The compiler key and cache format are unchanged.
 - Windows CPU fixture reproduced two overlapping checks and exactly one release on the old branch; three targeted cases now pass, including the x64 slot size comparison. 719 plain GPU-library tests passed (65 ignored) and the offline release diagnostics check passed. Duplicate call count is proven only in the fixture, not wall-clock or FPS improvement.
