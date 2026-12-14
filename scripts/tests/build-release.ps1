@@ -58,10 +58,19 @@ try {
     Set-FixtureFile $rust ($list + " // ignored`n" + '"aaaaaaaaaaaaaaaa.pixel",];')
     $shadow = '191ecaed66eea3b1.compute'
     $odName = "shader-replace/nvidia-od/$shadow.dxil"
-    foreach ($shader in 'aaaaaaaaaaaaaaaa.pixel', 'bbbbbbbbbbbbbbbb.compute', $shadow) {
-        Set-FixtureFile "shaders/replace/$shader.hlsl" 'fixture'
+    $shared = 'bbbbbbbbbbbbbbbb.compute'
+    $direct = 'cccccccccccccccc.compute'
+    $sharedMiss = "shader-replace/$shared.miss.dxil"
+    $directMiss = "shader-replace/$direct.miss.dxil"
+    Set-FixtureFile 'shaders/replace/common.hlsli' "#ifdef LARP_RT_MISS`n#endif"
+    Set-FixtureFile "shaders/replace/$shared.hlsl" '  #include "common.hlsli" // only in the header'
+    Set-FixtureFile "shaders/replace/$direct.hlsl" "#ifdef LARP_RT_MISS`n#endif"
+    Set-FixtureFile 'shaders/replace/aaaaaaaaaaaaaaaa.pixel.hlsl' 'LARP_RT_MISS' # retired
+    Set-FixtureFile "shaders/replace/$shadow.hlsl" 'fixture' # unrelated to common.hlsli
+    foreach ($shader in 'aaaaaaaaaaaaaaaa.pixel', $shared, $direct, $shadow) {
         Set-FixtureFile "target/shader-replace/$shader.dxil" ('0' * 32)
     }
+    foreach ($miss in $sharedMiss, $directMiss) { Set-FixtureFile "target/$miss" ('3' * 32) }
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
@@ -93,6 +102,18 @@ try {
     } finally {
         if ($null -eq $oldNsis) { Remove-Item -LiteralPath Env:MAKENSIS -ErrorAction SilentlyContinue }
         else { $env:MAKENSIS = $oldNsis }
+    }
+
+    # No previous shader tree can mask a missing output as an unexpected
+    # file in dist. Both refusals must happen before any publication.
+    foreach ($miss in $sharedMiss, $directMiss) {
+        Remove-Item -LiteralPath (Join-Path $target $miss)
+        Assert-PackageFailure ('Missing shader output .*' + [regex]::Escape([IO.Path]::GetFileName($miss)))
+        if ([IO.File]::ReadAllText($zip) -ne 'old zip' -or
+            [IO.File]::ReadAllText((Join-Path $fixture 'dist\vodka-win64\README.md')) -ne 'old folder') {
+            throw "Published a package without $miss."
+        }
+        Set-FixtureFile "target/$miss" ('3' * 32)
     }
 
     $handle = [IO.File]::Open($setup, 'Open', 'Read', 'None')
@@ -135,7 +156,8 @@ try {
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
-        $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName)
+        $expected = @("shader-replace/$shared.dxil", "shader-replace/$direct.dxil", $sharedMiss, $directMiss,
+            "shader-replace/$shadow.dxil", $odName)
         if (Compare-Object $expected $shaders) {
             throw "Unexpected packaged shaders: $shaders"
         }
@@ -180,7 +202,8 @@ try {
     Remove-Item -LiteralPath (Join-Path $fixture 'launcher/src-tauri/icons/icon-8.png')
     Set-FixtureFile 'shaders/replace/local.hlsli' 'untracked'
     Assert-PackageFailure '\?\? shaders/replace/local\.hlsli'
-    Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('1' * 32)
+    foreach ($shader in $shared, $direct) { Set-FixtureFile "target/shader-replace/$shader.dxil" ('1' * 32) }
+    foreach ($miss in $sharedMiss, $directMiss) { Set-FixtureFile "target/$miss" ('3' * 32) }
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty

@@ -105,6 +105,22 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     }
 }
 
+# Match apps/larp/build.rs::has_miss_form: a case-sensitive marker in the
+# source or one of its direct quoted includes, not every header in the tree.
+function Test-ShaderNeedsMiss([IO.FileInfo]$Source) {
+    $text = [IO.File]::ReadAllText($Source.FullName)
+    $required = $text.Contains('LARP_RT_MISS')
+    foreach ($directive in [regex]::Matches($text, '(?m)^[^\S\r\n]*#include[^\S\r\n]*"([^"\r\n]+)"')) {
+        $name = $directive.Groups[1].Value
+        if ($name -match '^[\\/]|:|(^|[\\/])\.\.([\\/]|$)') {
+            throw "Expected a local shader include in '$($Source.Name)': '$name'."
+        }
+        $header = Join-Path $Source.DirectoryName $name
+        if ([IO.File]::ReadAllText($header).Contains('LARP_RT_MISS')) { $required = $true }
+    }
+    return $required
+}
+
 # Read only the launcher's [package] or [[package]] table, never a dependency's version.
 function Get-LauncherVersion([string]$Path) {
     $packages = @((Get-Content -LiteralPath $Path -Raw) -csplit '(?m)^(?=\[)' |
@@ -316,6 +332,8 @@ $shaderFiles = foreach ($source in $sources) {
                 throw "Shader output '$missPath' is incomplete or stale. Rebuild before packaging."
             }
             $miss
+        } elseif (Test-ShaderNeedsMiss $source) {
+            throw "Missing shader output '$missPath'. Rebuild before packaging."
         }
     }
 }
