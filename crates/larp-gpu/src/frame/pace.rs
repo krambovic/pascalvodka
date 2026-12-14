@@ -47,17 +47,33 @@ impl Pacer {
     pub(crate) fn before_present(&mut self, plain: bool) {
         // Release the guest clock lock before waiting. Use its existing
         // bounded spin tail; never change a guest deadline or consume a tick.
-        self.step(plain.then(super::clock_interval), Instant::now, |wait| {
+        self.step(plain.then(super::clock_interval), Instant::now, |deadline| {
             let _zone = larp_tracy::zone!("plain present: pacing wait");
-            super::sleep_then_spin(wait);
+            Self::wait_until(deadline, Instant::now, std::thread::sleep);
         });
+    }
+
+    fn wait_until(deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) {
+        // Preemption before entering this callback already consumed part or all
+        // of the wait. Keep the original deadline for both the sleep and spin.
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return;
+        }
+        let (coarse, _) = super::sleep_spin_split(remaining);
+        if !coarse.is_zero() {
+            sleep(coarse);
+        }
+        while now() < deadline {
+            std::hint::spin_loop();
+        }
     }
 
     fn step(
         &mut self,
         guest: Option<Duration>,
         now: impl Fn() -> Instant,
-        sleep: impl FnOnce(Duration),
+        wait_until: impl FnOnce(Instant),
     ) {
         let previous = self.last.take();
         // The guest clock rounds to microseconds. Never add a second cap
@@ -73,7 +89,9 @@ impl Pacer {
             // Time already spent in the guest wait or in Present counts.
             let wait = self.interval.saturating_sub(release.saturating_duration_since(last));
             if !wait.is_zero() {
-                sleep(wait);
+                if let Some(deadline) = release.checked_add(wait) {
+                    wait_until(deadline);
+                }
                 // Rebase on actual wake, including any scheduler overshoot.
                 release = now();
             }
@@ -121,9 +139,9 @@ mod tests {
             p.step(
                 Some(SIXTY),
                 || clock.get(),
-                |d| {
-                    waited = d;
-                    clock.set(clock.get() + d + Duration::from_millis(extra));
+                |deadline| {
+                    waited = deadline.duration_since(clock.get());
+                    clock.set(deadline + Duration::from_millis(extra));
                 },
             );
             waited
@@ -133,6 +151,36 @@ mod tests {
         assert_eq!(present(100, 3), Duration::from_millis(6)); // released at 109
         assert_eq!(present(150, 0), Duration::from_millis(9));
         assert_eq!(present(500, 0), Duration::ZERO);
+    }
+
+    #[test]
+    fn preemption_before_the_wait_does_not_move_the_deadline() {
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        for (entry, coarse) in [
+            (20_000, 28_500), // No gap before the wait.
+            (24_000, 24_500),
+            (48_499, 1),
+            (48_500, 0), // Only the 1.5 ms spin tail remains.
+            (48_501, 0),
+            (50_000, 0),
+            (60_000, 0),
+        ] {
+            let mut p = Pacer::parse("20").unwrap();
+            p.last = Some((start, SIXTY));
+            let clock = Cell::new(at(20_000));
+            let mut slept = None;
+            p.step(Some(SIXTY), || clock.get(), |deadline| {
+                assert_eq!(deadline, at(50_000));
+                clock.set(at(entry));
+                // First read at entry, then advance straight through any spin tail.
+                let mut reads = [at(entry), at(entry.max(50_000))].into_iter();
+                Pacer::wait_until(deadline, || reads.next().unwrap(), |d| slept = Some(d));
+                clock.set(at(entry.max(50_000)));
+            });
+            assert_eq!(slept, (coarse > 0).then(|| Duration::from_micros(coarse)));
+            assert_eq!(p.last, Some((at(entry.max(50_000)), SIXTY)));
+        }
     }
 
     #[test]
