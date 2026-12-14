@@ -30,6 +30,10 @@ use std::time::SystemTime;
 #[path = "build_support/shader_output.rs"]
 mod shader_output;
 
+#[cfg(test)]
+#[path = "build_support/miss_tests.rs"]
+mod miss_tests;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/shader_output.rs");
