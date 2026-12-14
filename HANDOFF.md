@@ -1,6 +1,31 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, staged shaders and renderer selection)
+## Latest checkpoint (2026-12-14, Pascal shader fallback)
+
+Validated source revision 78345c17c54ac60c8c3a9b61547b9b7114657f08:
+693 Windows GPU library tests passed (54 ignored), and the offline release
+check with diagnostics passed. Normal settings and the existing desktop
+installation were not changed.
+
+- On a quad fallback, generate the depth-only pixel shader from the same
+  translated vertex or mesh stage selected for the retry. Reuse matching
+  shader bytes only within that build. On a GeForce GTX 1070 with
+  synthetic vertex shaders, both matching D3D12 PSOs linked; the original
+  register mismatch failed with E_INVALIDARG. No title draw was tested.
+- Scope each GPU readback mismatch warning to the lifetime of that
+  readback object. Two pending 64 KiB snapshots on a GTX 1070 reached
+  the CPU in order with all bytes matching.
+- Add a test of the sparse reserve grace period and five additional
+  selector cases for invoking the source script against a separate release
+  root. Both PowerShell editions passed all 51 offline selector cases.
+  The fixture cannot start the launcher.
+
+Keep MeshEmu and Balanced as defaults and NoMesh separate and experimental.
+Do not start the title or its GUI launcher. Fixed-count draw and the
+fifth uncached readback are separate synthetic experiments, not FPS
+measurements or newly enabled runtime features.
+
+## Previous checkpoint (2026-12-14, staged shaders and renderer selection)
 
 Validated source revision 027a4bf81deacf72ac6ef10820b2eb57de42c1b6:
 689 Windows GPU library tests passed (52 ignored) and the offline release
