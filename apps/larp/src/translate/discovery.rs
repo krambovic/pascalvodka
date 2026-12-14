@@ -12,7 +12,7 @@ use larp_game::sgd5;
 use larp_shader::Container;
 use memchr::memmem;
 
-use super::{MAX_FILE, sources};
+use super::MAX_FILE;
 
 const BLOCK: usize = 1 << 20;
 // Match larp-shader/src/dxbc.rs. Reject impossible tables before a large
@@ -42,7 +42,7 @@ fn cover(spans: &mut Vec<Range<usize>>, bytes: Range<usize>) {
 }
 
 /// Stop reading candidates as soon as the downstream queue declines a record.
-pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
+pub(super) fn visit(path: &Path, emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len > MAX_FILE {
@@ -53,16 +53,44 @@ pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) ->
         let mut data = Vec::new();
         reserve(&mut data, len)?;
         file.take(len as u64).read_to_end(&mut data)?;
-        for source in sources(&data) {
-            if let Some(bytes) = source.bytes()
-                && !emit(bytes)
-            {
-                return Ok(());
-            }
-        }
+        visit_small(&data, emit);
         return Ok(());
     }
     scan(&mut file, len, emit)
+}
+
+// Keep the same packed-first order as sources(), without collecting every
+// candidate before the first submission. A declined record ends both passes.
+fn visit_small(data: &[u8], mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) {
+    if sgd5::is_sgd5(data) && !visit_candidates(data, true, &mut emit) {
+        return;
+    }
+    visit_candidates(data, false, &mut emit);
+}
+
+fn visit_candidates(
+    data: &[u8],
+    is_packed: bool,
+    emit: &mut impl FnMut(Cow<'_, [u8]>) -> bool,
+) -> bool {
+    if is_packed {
+        for record in sgd5::records(data) {
+            if let Some(bytes) = record.unpack()
+                && !emit(Cow::Owned(bytes))
+            {
+                return false;
+            }
+        }
+    } else {
+        for at in memmem::find_iter(data, b"DXBC") {
+            if let Ok(shader) = Container::parse(&data[at..])
+                && !emit(Cow::Borrowed(shader.raw))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn scan(
@@ -134,23 +162,8 @@ fn scan(
             if input.by_ref().take(size as u64).read_to_end(&mut buf)? < size {
                 len = range.start + buf.len();
             }
-            let data = &buf[..];
-            if is_packed {
-                for record in sgd5::records(data) {
-                    if let Some(bytes) = record.unpack()
-                        && !emit(Cow::Owned(bytes))
-                    {
-                        return Ok(());
-                    }
-                }
-            } else {
-                for at in memmem::find_iter(data, b"DXBC") {
-                    if let Ok(shader) = Container::parse(&data[at..])
-                        && !emit(Cow::Borrowed(shader.raw))
-                    {
-                        return Ok(());
-                    }
-                }
+            if !visit_candidates(&buf, is_packed, &mut emit) {
+                return Ok(());
             }
         }
     }
@@ -160,6 +173,7 @@ fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shader::sources;
     use std::io::Cursor;
 
     fn scan(
@@ -196,6 +210,59 @@ mod tests {
         .unwrap();
         assert_eq!(got, expected);
         got
+    }
+
+    #[test]
+    fn small_scan_preserves_sources_and_stops_at_each_prefix() {
+        // A second raw deflate stream, like PACKED but with digest byte 7.
+        const PACKED_7: &[u8] = b"\x00\x32\x18\0\0\0\xe7\xdc\x0d\0\x18\0\0\0\x20\0\0\0\x73\x89\x70\x72\x66\x67\xc0\x04\x0a\x50\x1a\x00";
+
+        fn sample(data: &[u8], bytes: Cow<'_, [u8]>) -> (Option<usize>, Vec<u8>) {
+            match bytes {
+                Cow::Owned(bytes) => (None, bytes),
+                Cow::Borrowed(bytes) => {
+                    let offset = bytes.as_ptr() as usize - data.as_ptr() as usize;
+                    (Some(offset), bytes.to_vec())
+                }
+            }
+        }
+
+        let mut data = raw(1, 96);
+        data[64..].copy_from_slice(&raw(2, 32));
+        data.extend_from_slice(PACKED);
+        let repeated = data.len();
+        data.extend(raw(0, 32)); // Same bytes as the first packed record.
+        let mut corrupt = PACKED.to_vec();
+        corrupt[18] = 0xff;
+        data.extend(corrupt);
+        data.extend_from_slice(PACKED_7);
+        data.extend_from_slice(b"SGD5");
+
+        for archive in [true, false] {
+            if !archive {
+                data.truncate(data.len() - 4);
+            }
+            let expected: Vec<_> = sources(&data)
+                .into_iter()
+                .filter_map(|source| source.bytes().map(|bytes| sample(&data, bytes)))
+                .collect();
+            let mut order = Vec::new();
+            if archive {
+                order.extend([(None, 0), (None, 7)]);
+            }
+            order.extend([(Some(0), 1), (Some(64), 2), (Some(repeated), 0)]);
+            let ids: Vec<_> = expected.iter().map(|(at, bytes)| (*at, bytes[4])).collect();
+            assert_eq!(ids, order);
+
+            for stop in 1..=expected.len() + 1 {
+                let mut got = Vec::new();
+                visit_small(&data, |bytes| {
+                    got.push(sample(&data, bytes));
+                    got.len() < stop
+                });
+                assert_eq!(got, expected[..stop.min(expected.len())]);
+            }
+        }
     }
 
     #[test]
