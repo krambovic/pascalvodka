@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, clarify portable checks and stale shader overrides)
+## Latest checkpoint (2026-12-14, bound staged BGRA8 readback to its copied region)
+
+- Staged 2D copies now use their actual mip/box dimensions for compatible BGRA8 UNORM, typeless and sRGB (DXGI 87/90/91). RGBA8 behavior is retained; BGRX8 and other families stay on the original path. This changes neither format nor state, and keeps the guest's row pitch.
+- The original CPU regression planned 780 bytes for a six-pixel copy that should land 24. Four exact CPU controls passed with the fix, including all relevant family combinations and fallback checks. Three separate opt-in hardware harnesses on GTX 1070 (28 to 28, 87 to 87, and 90 to 91) matched all 848 bytes of their private landing buffer, including padding and both guards, through repeated full/subregion delivery.
+- 723 library tests passed, zero failed, 68 ignored; offline release diagnostics check passed in the selected tree. These are isolated synthetic copies, not a game run, FPS measurement, or an installed build update.
+
+## Previous checkpoint (2026-12-14, clarify portable checks and stale shader overrides)
 
 - The offline portable report now rejects repeated target and expected-value options before reading the destination. This prevents a contradictory expected digest, commit or path from being silently replaced by the last argument. The report schema and normal single-option behavior are unchanged. The old CLI returned a false success in synthetic conflict cases; all 18 fixtures passed in Linux and Windows with the fix.
 - If the configured shader replacement directory is stale, both launcher preparation paths now retain the original cause and add the effective path plus Settings -> Advanced -> Shader Replacements Folder. One exact Windows CPU test exercised both paths without starting a process or creating a cache. GUI not opened.
