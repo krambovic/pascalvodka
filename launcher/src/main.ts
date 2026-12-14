@@ -597,16 +597,17 @@ function resetLiveMetrics(kind: ProcessKind): void {
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
   if (process?.active && process.kind === 'play') {
-    const fpsMatch = text.match(/\b(\d+(?:\.\d+)?)\s*fps(?:,\s*(\d+(?:\.\d+)?)\s*ms\/frame)?/i)
+    // A cap or a pacing warning is not a measurement. Keep the two readings paired.
+    const fpsMatch = text.match(/(?:^|(?:^|\s)(?:larp_gpu::)?host:\s+)(\d+(?:\.\d+)?)\s*fps,\s*(\d+(?:\.\d+)?)\s*ms\/frame\b/i)
     if (fpsMatch) {
-      const fps = Number.parseFloat(fpsMatch[1])
-      if (Number.isFinite(fps)) telemetry.fps = fps
-      if (fpsMatch[2]) {
-        const ms = Number.parseFloat(fpsMatch[2])
-        if (Number.isFinite(ms)) telemetry.frameMs = ms
+      const fps = Number(fpsMatch[1])
+      const ms = Number(fpsMatch[2])
+      if (Number.isFinite(fps) && Number.isFinite(ms)) {
+        telemetry.fps = fps
+        telemetry.frameMs = ms
+        updateHeroLiveReadout()
+        updateTopbarLiveChip()
       }
-      updateHeroLiveReadout()
-      updateTopbarLiveChip()
     }
   }
 
