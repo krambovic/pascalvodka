@@ -175,7 +175,9 @@ function Assert-Manifest {
     $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
     $ids = @([regex]::Matches($binary, 'VODKA-BUILD-ID:([A-Za-z0-9_.-]+);') |
         ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
-    if ($ids.Count -ne 1 -or $ids[0] -cne $build) { throw 'NoMesh manifest buildId does not match vodka.exe.' }
+    if ($ids.Count -eq 0) { throw 'NoMesh vodka.exe has no recognized build ID.' }
+    if ($ids.Count -gt 1) { throw 'NoMesh vodka.exe has conflicting build IDs.' }
+    if ($ids[0] -cne $build) { throw 'NoMesh manifest buildId does not match vodka.exe.' }
     $build
 }
 

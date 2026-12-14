@@ -164,7 +164,24 @@ try {
     Invoke-Selection $chooseNoMesh 'renderer|manifest'
     # A matching file digest does not imply the executable matches the stated build.
     Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace($manifest.buildId, '2a724bba5099-20261214010001'))
-    Invoke-Selection $chooseNoMesh 'build'
+    Invoke-Selection $chooseNoMesh 'NoMesh manifest buildId does not match vodka\.exe\.'
+
+    # Keep the digest correct for each text placeholder so the stamp check runs.
+    function Set-NoMeshCoreFixture([string]$Text) {
+        Set-FixtureFile $nomesh 'vodka.exe' $Text
+        $hash = (Get-FileHash -LiteralPath (Join-Path $nomesh 'vodka.exe')).Hash
+        Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace($manifest.files['vodka.exe'], $hash))
+    }
+    $stamp = $contents['vodka.exe']
+    Set-NoMeshCoreFixture 'unstamped placeholder'
+    Invoke-Selection $chooseNoMesh 'NoMesh vodka\.exe has no recognized build ID\.'
+    Set-NoMeshCoreFixture ($stamp + 'VODKA-BUILD-ID:2a724bba5099-20261214010001;')
+    Invoke-Selection $chooseNoMesh 'NoMesh vodka\.exe has conflicting build IDs\.'
+    Set-NoMeshCoreFixture ($stamp + $stamp)
+    $repeated = Assert-Plan $chooseNoMesh 'NoMesh' $nomesh
+    if ($repeated.BuildId -cne $manifest.buildId) { throw 'Identical stamps changed the selected build ID.' }
+
+    Set-FixtureFile $nomesh 'vodka.exe' $stamp
     Set-FixtureFile $nomesh 'nomesh-manifest.json' $identity
     $experimental = Assert-Plan $chooseNoMesh 'NoMesh' $nomesh
     [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh)
