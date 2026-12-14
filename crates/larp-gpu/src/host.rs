@@ -4906,8 +4906,11 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
+    // Flight keeps these ranges alive through the diagnostic checks below.
+    // Only the first closed group needs a private copy for merging.
+    let mut all = std::borrow::Cow::Borrowed(flight.back.as_slice());
     for (shadow, ranges, _) in &flight.closed {
+        let all = all.to_mut();
         match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
             Some((_, list)) => {
                 for range in ranges {
@@ -4922,7 +4925,7 @@ fn release(flight: &Flight) {
             None => all.push((shadow.clone(), ranges.clone())),
         }
     }
-    for (shadow, ranges) in &all {
+    for (shadow, ranges) in all.iter() {
         shadow.copy_back_done(ranges);
     }
     #[cfg(feature = "diagnostics")]
