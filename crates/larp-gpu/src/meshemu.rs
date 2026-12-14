@@ -150,6 +150,7 @@ impl Drop for Batch {
         if crate::cardzones::times() {
             BATCH_SIZES[self.known.entries.len()].fetch_add(1, Ordering::Relaxed);
         }
+        recycle_entries(std::mem::take(&mut self.known.entries));
     }
 }
 
@@ -425,9 +426,31 @@ struct Job {
     next: u16,
 }
 
+thread_local! {
+    // One spare allocation per retiring thread, never a Batch, COM hold,
+    // list pointer or GPU upload. Nested recordings own distinct vectors.
+    static SPARE_JOBS: std::cell::Cell<Option<Vec<Job>>> = const { std::cell::Cell::new(None) };
+}
+
+fn recycle_entries(mut entries: Vec<Job>) {
+    if entries.capacity() <= JOBS as usize {
+        // Job is plain data. Reset the length once, after occupancy was
+        // counted. A thread already tearing down simply drops the vector.
+        entries.clear();
+        let _ = SPARE_JOBS.try_with(|slot| slot.set(Some(entries)));
+    }
+}
+
 impl Jobs {
     fn new() -> Self {
-        Self { heads: [0; 64], entries: Vec::with_capacity(32) }
+        Self::new_or(|| Vec::with_capacity(32))
+    }
+
+    fn new_or(fresh: impl FnOnce() -> Vec<Job>) -> Self {
+        let entries = SPARE_JOBS.try_with(std::cell::Cell::take).ok().flatten().unwrap_or_else(fresh);
+        // No links into a previous table: only slot() can publish a link,
+        // after pushing all fields of a new entry.
+        Self { heads: [0; 64], entries }
     }
 
     /// The slot and whether its upload record still needs to be written.
@@ -621,6 +644,136 @@ mod tests {
         assert_eq!(jobs.slot(key(JOBS)), None);
         for i in (0..JOBS).rev() {
             assert_eq!(jobs.slot(key(i)), Some((i as usize, false)));
+        }
+    }
+
+    #[test]
+    fn job_spare_is_empty_and_exclusive_in_both_retirement_orders() {
+        use super::{Jobs, recycle_entries};
+        for outer_first in [false, true] {
+            let key = (3, 40, 512);
+            let mut outer = Jobs::new();
+            let mut inner = Jobs::new();
+            assert_ne!(outer.entries.as_ptr(), inner.entries.as_ptr());
+            assert_eq!(outer.slot(key), Some((0, true)));
+            assert_eq!(inner.slot(key), Some((0, true)));
+            let (first, mut live) = if outer_first { (outer, inner) } else { (inner, outer) };
+            let ptr = first.entries.as_ptr();
+            recycle_entries(first.entries);
+            let mut next = Jobs::new_or(|| panic!("spare lost"));
+            assert_eq!(next.entries.as_ptr(), ptr);
+            assert!(next.entries.is_empty());
+            assert_eq!(next.heads, [0; 64]);
+            assert_eq!(next.slot(key), Some((0, true)));
+            assert_eq!(live.slot(key), Some((0, false)));
+            recycle_entries(next.entries);
+            let last = live.entries.as_ptr();
+            recycle_entries(live.entries);
+            // An oversize allocation cannot displace the bounded spare.
+            recycle_entries(Vec::with_capacity(JOBS as usize + 1));
+            let mut fresh = Jobs::new_or(|| panic!("bounded spare lost"));
+            assert_eq!(fresh.entries.as_ptr(), last);
+            assert_eq!(fresh.slot(key), Some((0, true)));
+        }
+    }
+
+    const BATCHES: usize = 96;
+
+    // Count explicit fresh vectors and capacity changes separately from
+    // timing. These are Vec events, not calls to the system allocator.
+    fn job_storage_events<const REUSE: bool>(n: u32) -> (usize, usize) {
+        use super::{Jobs, SPARE_JOBS, recycle_entries};
+        drop(SPARE_JOBS.with(std::cell::Cell::take));
+        let mut warm = Jobs::new();
+        for i in 0..n {
+            assert_eq!(warm.slot((i % 4, 3 * i, 64)), Some((i as usize, true)));
+        }
+        recycle_entries(warm.entries);
+        let (mut created, mut growth) = (0, 0);
+        for _ in 0..BATCHES {
+            let mut make = || {
+                created += 1;
+                Vec::with_capacity(32)
+            };
+            let mut jobs = if REUSE {
+                Jobs::new_or(make)
+            } else {
+                Jobs { heads: [0; 64], entries: make() }
+            };
+            for i in 0..n {
+                let cap = jobs.entries.capacity();
+                assert_eq!(jobs.slot((i % 4, 3 * i, 64)), Some((i as usize, true)));
+                growth += usize::from(jobs.entries.capacity() != cap);
+            }
+            if REUSE {
+                recycle_entries(jobs.entries);
+            }
+        }
+        (created, growth)
+    }
+
+    #[test]
+    fn job_spare_avoids_warm_vector_creation_and_growth() {
+        for n in [1, 8, 32, 33, 128, JOBS] {
+            let (created, growth) = job_storage_events::<false>(n);
+            assert_eq!(created, BATCHES);
+            assert_eq!(growth != 0, n > 32);
+            assert_eq!(job_storage_events::<true>(n), (0, 0));
+        }
+    }
+
+    #[inline(never)]
+    fn job_sample<const REUSE: bool>(n: u32) -> u128 {
+        use super::{Jobs, recycle_entries};
+        let mut sum = 0usize;
+        let started = std::time::Instant::now();
+        for _ in 0..BATCHES {
+            let mut jobs = if REUSE {
+                Jobs::new()
+            } else {
+                Jobs { heads: [0; 64], entries: Vec::with_capacity(32) }
+            };
+            for i in 0..n {
+                sum += jobs.slot((i % 4, 3 * i, 64)).unwrap().0;
+            }
+            std::hint::black_box(&jobs);
+            if REUSE {
+                recycle_entries(jobs.entries);
+            }
+        }
+        let elapsed = started.elapsed().as_nanos();
+        assert_eq!(sum, BATCHES * n as usize * (n as usize - 1) / 2);
+        elapsed
+    }
+
+    #[test]
+    #[ignore = "optimized CPU comparison only; no GPU or proxy"]
+    fn job_spare_cpu_pairs() {
+        for n in [1, 8, 32, 33, 128, JOBS] {
+            let old = job_storage_events::<false>(n);
+            let new = job_storage_events::<true>(n);
+            let mut pairs = [[0u128; 2]; 24];
+            for round in 0usize..28 {
+                let mut ns = [0u128; 2];
+                for arm in [0, 1, 1, 0] {
+                    let arm = arm ^ (round % 2);
+                    ns[arm] += if arm == 0 { job_sample::<false>(n) } else { job_sample::<true>(n) };
+                }
+                if round >= 4 {
+                    pairs[round - 4] = ns;
+                }
+            }
+            let wins = pairs.iter().filter(|[a, b]| b < a).count();
+            let median = |arm: usize| {
+                let mut times = pairs.map(|p| p[arm]);
+                times.sort_unstable();
+                (times[11] + times[12]) as f64 / (4 * BATCHES) as f64
+            };
+            eprintln!(
+                "MeshEmu CPU ns/batch ABBA/BAAB jobs={n} old={:.2} new={:.2} wins={wins}/24 \
+                 fresh/growth per {BATCHES} batches={old:?}->{new:?} debug_assertions={}",
+                median(0), median(1), cfg!(debug_assertions)
+            );
         }
     }
 
