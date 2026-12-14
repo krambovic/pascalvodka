@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, report geometry on resource-local grids)
+## Latest checkpoint (2026-12-14, retain reached signal for active queue waits)
+
+- A fence can rise and fall within one pass. An already-active FIFO head now remembers that it reached its target using its own fence slot. Later and still-blocked waits do not inherit an earlier signal. The slot is retired before dropping the held fence reference, including forced draining and queue release. Low active heads pay one mutex recheck per drain; this is a stability fix, not a measured FPS gain.
+- Old source reproduced the CPU-only missed pulse across 0 -> 9 -> 3 after safe cleanup. On the candidate five exact cases passed in each of two release modes (10 total), including no retroactive notification, slot reuse, lifetime, reverse chains and existing CPU waits. 713 unit tests passed (64 ignored), and the offline release diagnostics check passed.
+- No actual device removal, GPU wait benchmarking, game launch, or changes to the existing package and graphics defaults.
+
+## Previous checkpoint (2026-12-14, report geometry on resource-local grids)
 
 - The optional geometry diagnostic now counts prospective 64 KiB, 256 KiB, 1 MiB and 4 MiB chunks from each buffer's start, like sparse spans. Misaligned absolute reservations no longer add or hide a modeled chunk. This is not a change to allocations, resource lifetime or actual VRAM consumption.
 - Three diagnostics CPU fixtures passed on Windows (shifted base in both directions, separate/large resources, and replacement boundary). 711 plain GPU-library unit cases passed (64 ignored), and the offline release diagnostics check passed.
