@@ -1,7 +1,7 @@
 # Exercise only the file checker. The placeholder binaries are never run.
 $ErrorActionPreference = 'Stop'
 $temp = [IO.Path]::GetTempPath()
-$root = Join-Path $temp ('vodka-check-[test]-' + [guid]::NewGuid().ToString('N'))
+$root = Join-Path $temp ('vodka check [test] ' + [char]0x0416 + [guid]::NewGuid().ToString('N'))
 $checker = Join-Path $root 'scripts\check-install.ps1'
 $previousGame = $env:PASCALVODKA_GAME
 $previousAgility = $env:LARP_AGILITY
@@ -45,6 +45,27 @@ try {
     [IO.File]::WriteAllText((Join-Path $root $shader), '')
     Assert-Check 1 $missingShader -PortableOnly
     Add-File $shader
+    # Model a redirected shader root without creating a real junction.
+    # Refusal alone is insufficient: never enumerate the redirected folder.
+    & {
+        $shaderDir = Join-Path $root 'shader-replace'
+        $probe = @{ Inspected = 0; Listed = 0 }
+        function Get-Item([string]$LiteralPath, [switch]$Force) {
+            if ($LiteralPath -eq $shaderDir) {
+                $probe.Inspected++
+                return [pscustomobject]@{
+                    FullName = $shaderDir
+                    PSIsContainer = $true
+                    Attributes = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
+                }
+            }
+            Microsoft.PowerShell.Management\Get-Item @PSBoundParameters
+        }
+        function Get-ChildItem { $probe.Listed++ }
+        Assert-Check 1 $missingShader -PortableOnly
+        if (!$probe.Inspected -or $probe.Listed) { throw 'Expected a metadata-only refusal of the shader root.' }
+    }
+    # Outside the probe, the same regular directory and nonempty DXIL pass.
     Assert-Check 0 'Portable file checks passed' -PortableOnly
     try {
         & $checker -PortableOnly -GameExe $env:PASCALVODKA_GAME 6>&1 | Out-Null
@@ -74,7 +95,7 @@ try {
     Remove-Item -LiteralPath (Join-Path $root 'tools\meshemu-conv.exe')
     Assert-Check 1 '[MISS] tools\meshemu-conv.exe' -PortableOnly
     Assert-Check 1 '[MISS] tools\meshemu-conv.exe'
-    Write-Host 'Install checker: 15 cases passed.'
+    Write-Host 'Install checker: 16 cases passed.'
 } finally {
     $env:PASCALVODKA_GAME = $previousGame
     $env:LARP_AGILITY = $previousAgility
