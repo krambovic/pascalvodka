@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, retain completed fence waits across rewinds)
+## Latest checkpoint (2026-12-14, report window-copy generations)
+
+- Validated source ed6a161d012b4c68abe3b662f150e3d7cb5c904a. Windows GPU library 709 passed, 63 ignored, zero failures; offline release diagnostics check passed.
+- In an existing opt-in diagnostic report, count newer copy IDs at exactly matching window spans against up to four previous reports. History is capped at 2048 spans per report; oversized intervals are skipped with an explicit label. No per-draw operations, raw addresses in the new output, or runtime changes with diagnostics disabled.
+- Two synthetic diagnostics tests checked repeat refresh, changed generations, different spans, aging and overflow. This distinguishes observed copy replacement from repeat use; it does not identify eviction, pressure cause, or physical memory freed. No allocation, shader, driver, quality, existing install, Gemini, game, GUI or release change.
+
+## Previous checkpoint (2026-12-14, retain completed fence waits across rewinds)
 
 - Validated source caa5fb69ca3bd1a8916b8486182660c1c79a4fa1. Windows GPU library 709 passed, 63 ignored, zero failures; offline release diagnostics check passed.
 - A blocking null-event fence wait now registers before settling submitted work and remembers its own completion under the existing waiter lock. The 0 to 9 to 3 sequence satisfies an already pending wait for 8; a new wait for 8 after the rewind sees 3 and still waits. No global maximum, queue order or existing fast path replacement.
