@@ -663,6 +663,25 @@ fn log_memory_map() {
     );
 }
 
+/// The texture line's DXGI sample. A missed query is not a zero budget.
+struct TextureCard(Option<[u64; 4]>);
+
+impl std::fmt::Display for TextureCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some([budget, used, _, shared_used]) = self.0 else {
+            return f.write_str("not reported");
+        };
+        let mb = |v: u64| v as f64 / (1 << 20) as f64;
+        write!(
+            f,
+            "{:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's memory shared with it in use",
+            mb(used),
+            mb(budget),
+            mb(shared_used),
+        )
+    }
+}
+
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
@@ -677,9 +696,7 @@ fn log_memory() {
     let textures_now = crate::resource::census();
     let census = textures_now.counts;
     let copies_made = crate::resource::COPIES_MADE.load(Relaxed);
-    let card = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .unwrap_or_default();
+    let card = crate::host::host().and_then(|h| h.video_memory());
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.
     if let Some(h) = crate::host::host() {
@@ -710,8 +727,7 @@ fn log_memory() {
     tracing::debug!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
          host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
-         fills: {} alive {:.0} MB ({} of them placed); {} host copies made in all; the card: \
-         {:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's memory shared with it in use",
+         fills: {} alive {:.0} MB ({} of them placed); {} host copies made in all; the card: {}",
         census[2],
         mb(census[3]),
         census[0],
@@ -720,9 +736,7 @@ fn log_memory() {
         mb(census[5]),
         census[6],
         copies_made,
-        mb(card[1]),
-        mb(card[0]),
-        mb(card[3]),
+        TextureCard(card),
     );
     log_texture_kinds(&textures_now);
     crate::regions::log_pool(&textures_now.in_pool, &textures_now.pool_all);
@@ -1574,4 +1588,32 @@ fn log_threads(frames: f64) {
         fence[5] as f64 / 1e3 / fence[4].max(1) as f64,
         100.0 * fence[6] as f64 / fence[4].max(1) as f64,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextureCard;
+
+    #[test]
+    fn texture_card_preserves_reported_order_and_rounding() {
+        let mib = 1u64 << 20;
+        let sample = [8192 * mib, 7103 * mib + 3 * mib / 4, 4096 * mib, 256 * mib];
+        assert_eq!(
+            TextureCard(Some(sample)).to_string(),
+            "7104 MB in use of a budget of 8192 MB, 256 MB of the PC's memory shared with it in use"
+        );
+    }
+
+    #[test]
+    fn texture_card_keeps_a_real_zero_sample_numeric() {
+        assert_eq!(
+            TextureCard(Some([0; 4])).to_string(),
+            "0 MB in use of a budget of 0 MB, 0 MB of the PC's memory shared with it in use"
+        );
+    }
+
+    #[test]
+    fn texture_card_marks_a_missing_sample() {
+        assert_eq!(TextureCard(None).to_string(), "not reported");
+    }
 }
