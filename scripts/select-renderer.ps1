@@ -77,6 +77,16 @@ function Get-Field($Object, [string]$Key, [string]$Label) {
     return ,$Object.PSObject.Properties[$Key].Value
 }
 
+# Windows PowerShell 5.1 can misresolve relative literal paths from a
+# location containing brackets. Anchor plain relative paths to the shell's
+# filesystem location, not the process directory. Do not resolve links.
+if ($Root -match '\S' -and $Root -notmatch ':|^~(?:[\\/]|$)' -and -not [IO.Path]::IsPathRooted($Root)) {
+    $here = Get-Location
+    if ($here.Provider.Name -ne 'FileSystem' -or $here.ProviderPath -notmatch '\A[A-Za-z]:[\\/]') {
+        throw 'A relative -Root requires a local filesystem location.'
+    }
+    $Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
+}
 $rootDir = Assert-Item $Root $true
 $renderers = Assert-Item (Join-Path $rootDir 'renderers') $true
 $runtime = Assert-Item (Join-Path $renderers ($Renderer.ToLowerInvariant())) $true

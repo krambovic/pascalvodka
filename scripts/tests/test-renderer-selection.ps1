@@ -292,6 +292,14 @@ try {
         [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh -Prepare:$prepare)
     }
 
+    # A relative root needs a filesystem location. Never reinterpret a path
+    # from another provider as a file under the process working directory.
+    Push-Location -LiteralPath 'Alias:\'
+    try {
+        Invoke-Selection @{ Root = '.\stable release' } 'A relative -Root requires a local filesystem location'
+        [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh -Configured)
+    } finally { Pop-Location }
+
     # Resolve a relative installation root against the caller, not the script.
     # The warm custom profile is read-only and must survive both outcomes.
     $profileFile = [IO.FileInfo]::new($default.ConfigPath)
