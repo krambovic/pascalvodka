@@ -123,8 +123,9 @@ fn drain_active_signals(fence: &Fence) {
     }
 }
 
-/// Blocking callers have no event handle. Keep their completion under the
-/// same lock as event selection; a later signal may lower the fence again.
+/// Neither a blocking CPU wait nor a queue head has an event handle.
+/// Keep completion under the same lock as event selection; a later signal
+/// may lower the fence again.
 enum NullWait {
     Vacant,
     Pending(u64),
@@ -348,6 +349,64 @@ impl Drop for FenceRef {
         release(self.as_this());
     }
 }
+
+/// One held queue wait. Only the active FIFO head owns a slot: a wait
+/// behind another command must not inherit a pulse from before its turn.
+pub(crate) struct QueueWait {
+    fence: FenceRef,
+    target: u64,
+    slot: Option<usize>,
+}
+
+impl QueueWait {
+    pub(crate) fn pending(this: This, target: u64, head: bool) -> Option<Self> {
+        // An already satisfied head needs neither a slot nor a reference.
+        if head && value(this) >= target {
+            return None;
+        }
+        let mut wait = Self { fence: FenceRef::retain(this), target, slot: None };
+        if head && wait.check_low() {
+            return None;
+        }
+        Some(wait)
+    }
+
+    pub(crate) fn request(&self) -> (&FenceRef, u64) {
+        (&self.fence, self.target)
+    }
+
+    /// Called only at the head, also when a predecessor just ran.
+    pub(crate) fn met(&mut self) -> bool {
+        value(self.fence.as_this()) >= self.target || self.check_low()
+    }
+
+    fn check_low(&mut self) -> bool {
+        let f = fence(self.fence.as_this());
+        // Queue held -> fence waiters. Never call back into the queue from
+        // set(). Registration and the recheck are indivisible with a set.
+        let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if f.value.load(Ordering::Acquire) >= self.target {
+            return true;
+        }
+        if let Some(slot) = self.slot {
+            return matches!(waiters.blocking[slot], NullWait::Reached);
+        }
+        self.slot = Some(waiters.register(self.target));
+        false
+    }
+}
+
+impl Drop for QueueWait {
+    fn drop(&mut self) {
+        // Normal advancement, forced passes and queue destruction all
+        // retire the slot before the owning FenceRef releases the fence.
+        if let Some(slot) = self.slot {
+            let f = fence(self.fence.as_this());
+            f.waiters.lock().unwrap_or_else(|e| e.into_inner()).retire(slot);
+        }
+    }
+}
+
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = larp_tracy::zone_fine!("fence: completed value");
@@ -853,6 +912,39 @@ mod tests {
         assert!(matches!(w.blocking[later], NullWait::Reached));
         w.retire(later);
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn cancelled_queue_head_retires_only_its_own_slot() {
+        let f = TestFence::new(0);
+        let state = fence(f.ptr());
+        let first = QueueWait::pending(f.ptr(), 8, true).unwrap();
+        let mut next = QueueWait::pending(f.ptr(), 8, false).unwrap();
+        let cpu = NullRegistration {
+            fence: state,
+            slot: state.waiters.lock().unwrap().register(8),
+            active: true,
+        };
+        assert_eq!(state.waiters.lock().unwrap().len(), 2);
+        set(f.ptr(), 9);
+        set(f.ptr(), 3);
+
+        // Destroy a queue before it consumes its completion, then expose
+        // the next wait while the CPU still owns the other reached slot.
+        let old_slot = first.slot;
+        drop(first);
+        assert!(!next.met());
+        assert_eq!(next.slot, old_slot);
+        {
+            let w = state.waiters.lock().unwrap();
+            assert!(matches!(w.blocking[cpu.slot], NullWait::Reached));
+        }
+        drop(cpu);
+        set(f.ptr(), 8);
+        set(f.ptr(), 3);
+        assert!(next.met());
+        drop(next);
+        assert!(state.waiters.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -44,7 +44,7 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 enum Held {
     /// The queue waits for the fence to reach the value.
-    Wait(crate::fence::FenceRef, u64),
+    Wait(crate::fence::QueueWait),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -507,12 +507,13 @@ fn drain_held(all: bool) {
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.front() {
+                let met = match held.front_mut() {
                     None => break,
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
-                    {
-                        break;
+                    Some(Held::Wait(wait)) => {
+                        if !all && !wait.met() {
+                            break;
+                        }
+                        None
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None if !all => {
@@ -654,7 +655,8 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.front() {
             None => "nothing".to_string(),
-            Some(Held::Wait(fence, value)) => {
+            Some(Held::Wait(wait)) => {
+                let (fence, value) = wait.request();
                 format!("a wait for the fence {:#x} to reach {value} (now {})", fence.addr(), crate::fence::value(fence.as_this()))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
@@ -963,11 +965,12 @@ fn wait_now(this: This, fence: This, value: u64) {
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+            if let Some(wait) = crate::fence::QueueWait::pending(fence, value, held.is_empty()) {
+                held.push_back(Held::Wait(wait));
+                true
+            } else {
+                false
             }
-            behind
         };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
