@@ -890,6 +890,30 @@ fn graphics_attempts<T>(
     }
 }
 
+/// Only for the final graphics refusal. Report the selected pixel program's
+/// requirement, not device support or a diagnosis of the HRESULT. The bit
+/// also covers AttributeAtVertex without an SV_Barycentrics input.
+fn refused_ps_bary(
+    code: windows::core::HRESULT,
+    generated_ps: bool,
+    dxils: &[Option<Arc<[u8]>>],
+) -> Option<&'static str> {
+    if code != windows::Win32::Foundation::E_INVALIDARG || generated_ps {
+        return None;
+    }
+    let ps = dxils.get(1)?.as_deref()?;
+    let flags = larp_shader::Container::parse(ps).ok().and_then(|c| {
+        let mut parts = c.parts.iter().filter(|p| p.fourcc == larp_shader::FourCC::SFI0);
+        let bits = u64::from_le_bytes(parts.next()?.data.try_into().ok()?);
+        (parts.next().is_none() && c.size == ps.len()).then_some(bits)
+    });
+    Some(match flags {
+        Some(bits) if bits & 0x2_0000 != 0 => "yes",
+        Some(_) => "no",
+        None => "unknown",
+    })
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -1510,7 +1534,12 @@ impl HostPipeline {
                 return Self::build(shaders, Some(g), quad, true);
             }
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    ps_requires_barycentrics = refused_ps_bary(e.code(), quad_stage.is_some(), &dxils),
+                    "host pipeline: refused"
+                );
                 host.log_messages();
                 return None;
             }
@@ -2194,6 +2223,47 @@ mod tests {
         }
         out.extend_from_slice(&body);
         out
+    }
+
+    #[test]
+    fn refused_ps_bary_reads_only_the_selected_pixel_requirement() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, S_OK};
+        let stage = |bits: u64| {
+            Some(Arc::<[u8]>::from(dxbc_container(&[(*b"SFI0", bits.to_le_bytes().to_vec())])))
+        };
+        // No ISG1: the requirement alone is authoritative. The DXIL metadata
+        // bit (22) and the same bit in the high dword are not SFI0 bit 17.
+        let mut selected = [stage(0x2_0000), stage((1 << 22) | (1 << 49))];
+        assert_eq!(refused_ps_bary(E_INVALIDARG, false, &selected), Some("no"));
+        selected[1] = stage(0x2_0000);
+        assert_eq!(refused_ps_bary(E_INVALIDARG, false, &selected), Some("yes"));
+        assert_eq!(refused_ps_bary(E_INVALIDARG, true, &selected), None);
+        assert_eq!(refused_ps_bary(E_INVALIDARG, false, &selected[..1]), None);
+        for code in [S_OK, E_FAIL, E_OUTOFMEMORY, windows::core::HRESULT(0x887A_0005u32 as i32)] {
+            assert_eq!(refused_ps_bary(code, false, &selected), None);
+        }
+        selected[1] = None;
+        assert_eq!(refused_ps_bary(E_INVALIDARG, false, &selected), None);
+    }
+
+    #[test]
+    fn refused_ps_bary_distinguishes_unknown_from_clear() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        let report = |bytes: Vec<u8>| refused_ps_bary(E_INVALIDARG, false, &[None, Some(bytes.into())]);
+        let clear = (*b"SFI0", vec![0; 8]);
+        let mut bytes = dxbc_container(std::slice::from_ref(&clear));
+        assert_eq!(report(bytes.clone()), Some("no"));
+        bytes.push(0);
+        for invalid in [
+            bytes,
+            vec![0; 8],
+            dxbc_container(&[]),
+            dxbc_container(&[(*b"SFI0", vec![0; 4])]),
+            dxbc_container(&[(*b"SFI0", vec![0; 9])]),
+            dxbc_container(&[clear, (*b"SFI0", 0x2_0000u64.to_le_bytes().to_vec())]),
+        ] {
+            assert_eq!(report(invalid), Some("unknown"));
+        }
     }
 
     /// Builds an `ISG1`/`OSG1` part from `(name, index, sys_val, mask, rw_mask)`.
