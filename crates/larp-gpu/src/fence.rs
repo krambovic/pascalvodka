@@ -713,6 +713,47 @@ mod tests {
     }
 
     #[test]
+    fn null_event_remembers_a_signal_rewound_in_the_same_settle() {
+        let f = Arc::new(TestFence::new(0));
+        let timeout = Duration::from_secs(2);
+        let (send, recv) = mpsc::channel();
+        let old = Arc::clone(&f);
+        let waiter = std::thread::spawn(move || {
+            let ptr = old.ptr();
+            let hr = fence(ptr).wait_null_event_with(8, || {
+                // Model one relay landing: graphics signals 9, then compute
+                // signals 3 on the same guest fence before settle returns.
+                set(ptr, 9);
+                set(ptr, 3);
+            });
+            let _ = send.send((hr, value(ptr)));
+        });
+        let result = recv.recv_timeout(timeout);
+        if result.is_err() {
+            set(f.ptr(), 8); // Release a regressed waiter before failing.
+        }
+        waiter.join().unwrap();
+        assert_eq!(result, Ok((S_OK, 3)), "the outstanding wait missed 9");
+
+        // A request *after* the rewind must not inherit that completion.
+        let (send, recv) = mpsc::channel();
+        let new = Arc::clone(&f);
+        let waiter = std::thread::spawn(move || {
+            let hr = fence(new.ptr()).wait_null_event_with(8, || {
+                let _ = send.send(None);
+            });
+            let _ = send.send(Some(hr));
+        });
+        let entered = recv.recv_timeout(timeout);
+        let early = recv.recv_timeout(Duration::from_millis(25));
+        set(f.ptr(), 8);
+        waiter.join().unwrap();
+        assert_eq!(entered, Ok(None));
+        assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(recv.try_recv(), Ok(Some(S_OK)));
+    }
+
+    #[test]
     fn non_null_event_registration_and_signal_behavior_unchanged() {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
