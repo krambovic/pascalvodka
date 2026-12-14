@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, preflight each renderer shader cache directory)
+## Latest checkpoint (2026-12-14, verify rejected command-list resets stay local)
+
+- Added a CPU-only regression for the existing behavior: Reset and ResetX with no allocator do not abandon either queued command recording. A later valid cancellation affects only the intended recording. The same outcomes hold for either decode order, with no GPU waits, timers, or fake COM objects.
+- The isolated exact new fixture passed. 716 ordinary GPU-library tests passed (65 ignored) and the offline release diagnostics check passed. Only test source and this handoff changed; it is not a new runtime fix.
+- No game/launcher was opened. Existing installation, package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, preflight each renderer shader cache directory)
 
 - The portable renderer selector checks its own fixed cache/shaders child after checking the parent, before publishing a profile. Missing or empty directories remain allowed; existing files, visible reparse points, or source markers are refused. This is path preflight, not validation of shader content or protection against simultaneous changes.
 - In both Windows PowerShell 5.1 and PowerShell 7 the old selector accepted a blocked shader-cache child; the new version passed 85 selector and 11 installer checks per shell, with inert files only. The 715 ordinary GPU-library tests passed (65 ignored) along with the offline release diagnostics check.
