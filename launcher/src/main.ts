@@ -698,7 +698,7 @@ function getTopbarSubtitle(): string {
     case 'Play':
       return ready
         ? `VODKA v${boot?.appVersion ?? ''} · Quick settings save automatically and apply when the game starts.`
-        : 'Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.'
+        : 'Choose the game folder and vodka.exe, then fix any highlighted paths.'
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
     case 'Settings':
@@ -854,7 +854,8 @@ function updateChrome(): void {
   drawUpdateUi()
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    const pathsReady = btn.dataset.process === 'shaders' ? shaderPathsReady() : !!config.paths.larpExe
+    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !pathsReady
   }
   const recheck = el<HTMLButtonElement>('runtime-recheck')
   if (recheck) recheck.disabled = runtimeBusy || runtimeLoading
@@ -1112,6 +1113,8 @@ function renderFirstRunSetup(): string {
             </div>`
           : ''
       }
+      ${pathStates.bindings.state === 'error' ? renderPathSettingRow('bindings') : ''}
+      ${pathStates.shaderReplace.state === 'error' ? renderPathSettingRow('shaderReplace') : ''}
     </section>`
 }
 
@@ -1298,16 +1301,7 @@ function updateFactsBar(): void {
 }
 
 function renderPlay(): string {
-  if (!ready) {
-    return `
-      <div class="play-stack">
-        ${renderFirstRunSetup()}
-        <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
-      </div>`
-  }
-
-  return `
-    <div class="play-stack">
+  const overview = !ready ? renderFirstRunSetup() : `
       <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
           <span class="live-stat-label">Frame rate</span>
@@ -1321,7 +1315,9 @@ function renderPlay(): string {
           <span class="live-stat-label">Session</span>
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
-      </section>
+      </section>`
+  // Shader preparation can run while a Play-only path still needs attention.
+  const shaderDrawer = `
         <div class="shader-drawer" id="shader-drawer" aria-label="Shader preparation" hidden>
           <div class="shader-drawer-top">
             <div class="shader-drawer-title">
@@ -1343,8 +1339,8 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>Pipelines</dt><dd id="shader-c-pipelines">—</dd></div>
             <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
-        </div>
-
+        </div>`
+  const quickSettings = !ready ? '' : `
       <section class="quick-card" aria-label="Quick graphics settings">
         <div class="section-head">
           <h2 class="section-title">Quick settings</h2>
@@ -1353,7 +1349,9 @@ function renderPlay(): string {
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
-      </section>
+      </section>`
+  return `
+    <div class="play-stack">${overview}${shaderDrawer}${quickSettings}
 
       <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
     </div>`
@@ -2936,9 +2934,16 @@ function wireConsoleScroll(): void {
  * Backend Data Sync & IPC Actions
  * ============================================================================ */
 
+// prepare_command returns for Shaders before the bindings and data directory checks.
+function shaderPathsReady(): boolean {
+  return pathStates.gameDir.state === 'ok'
+    && pathStates.larpExe.state === 'ok'
+    && pathStates.cacheDir.state === 'ok'
+    && (!config.paths.shaderReplace || pathStates.shaderReplace.state === 'ok')
+}
+
 async function refreshReady(): Promise<void> {
   const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
-  const requiredKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir']
   const snapshot = allKeys.map(k => config.paths[k])
 
   const results = await Promise.allSettled(
@@ -2967,7 +2972,8 @@ async function refreshReady(): Promise<void> {
     }
   })
 
-  ready = requiredKeys.every(k => pathStates[k].state === 'ok')
+  ready = shaderPathsReady() && pathStates.dataDir.state === 'ok'
+    && (!config.paths.bindings || pathStates.bindings.state === 'ok')
   if (tab === 'Play' && (wasReady !== ready || !ready)) {
     renderPane()
   } else if (tab === 'Play') {
@@ -3001,7 +3007,11 @@ async function refreshSettings(report = false): Promise<void> {
 
 async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<void> {
   const previous = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
-  if (value === previous) return
+  if (value === previous) {
+    // A previously missing file may have been restored at the same path.
+    if (key !== 'mfgUnlocker' && pathStates[key].state === 'error') await refreshReady()
+    return
+  }
   const input = el<HTMLInputElement>('path-' + key)
   try {
     await invoke<void>('check_path', { key, path: value })
@@ -3057,6 +3067,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
 async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
+  if (kind === 'shaders' && !shaderPathsReady()) return
   starting = true
   resetLiveMetrics(kind)
   updateChrome()
