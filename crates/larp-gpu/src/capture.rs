@@ -1300,12 +1300,14 @@ fn dump_one(
             };
             tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
         }
-        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+        if let Some((pixels, stride, bgra)) =
+            dump_png_rows(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows)
+        {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(&name, f.Width, f.Height, stride, bgra, &pixels);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
@@ -1398,6 +1400,25 @@ fn small_float(bits: u32, man: u32) -> f32 {
         31 => f32::NAN,
         e => (1.0 + m / (1 << man) as f32) * 2f32.powi(e as i32 - 15),
     }
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+/// Rows, stride and channel order for a target dump. `save_as` takes RGB
+/// directly from these byte layouts, ignoring alpha/X. It copies the
+/// scanlines before the caller unmaps the readback.
+fn dump_png_rows(
+    format: u32,
+    w: usize,
+    h: usize,
+    pitch: usize,
+    rows: &[u8],
+) -> Option<(std::borrow::Cow<'_, [u8]>, usize, bool)> {
+    use std::borrow::Cow;
+    Some(match format {
+        27..=32 => (Cow::Borrowed(rows), pitch, false),
+        87 | 88 | 90..=93 => (Cow::Borrowed(rows), pitch, true),
+        _ => (Cow::Owned(to_rgba(format, w, h, pitch, rows)?), w * 4, false),
+    })
 }
 
 #[cfg(any(test, feature = "diagnostics"))]
@@ -1775,6 +1796,75 @@ mod readback_span_tests {
         assert_eq!(readback_span(1284, 0, 512, 3, 0), None);
         assert_eq!(readback_span(1284, 0, 256, 3, 260), None);
         assert_eq!(readback_span(u64::MAX - 1, 0, u32::MAX, u32::MAX, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod dump_png_tests {
+    use super::{dump_png_rows, to_rgba};
+    use std::borrow::Cow;
+
+    // The filter byte and RGB samples consumed by the unchanged PNG writer.
+    fn scanlines(w: usize, h: usize, pitch: usize, bgra: bool, rows: &[u8], step: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for y in 0..(h / step).max(1) {
+            raw.push(0);
+            for x in 0..(w / step).max(1) {
+                let i = step * (y * pitch + x * 4);
+                let [first, green, third] = [rows[i], rows[i + 1], rows[i + 2]];
+                raw.extend(if bgra { [third, green, first] } else { [first, green, third] });
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn borrowed_rows_match_conversion_with_odd_sizes_padding_and_varying_alpha_or_x() {
+        for (w, h, pitch) in [(1, 1, 256), (1, 5, 256), (3, 1, 256), (64, 3, 256), (65, 3, 512), (65, 5, 512)] {
+            // No trailing padding after the final pixel.
+            let mut rows = vec![0xe3; (h - 1) * pitch + w * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * pitch + x * 4;
+                    rows[i..i + 4].copy_from_slice(&[x as u8, 19 + y as u8, 211, 0]);
+                }
+            }
+            for format in [27, 28, 29, 30, 31, 32, 87, 88, 90, 91, 92, 93] {
+                let reference = to_rgba(format, w, h, pitch, &rows).unwrap();
+                for base in [1u8, 129] {
+                    let mut rows = rows.clone();
+                    for y in 0..h {
+                        for x in 0..w {
+                            rows[y * pitch + x * 4 + 3] = base + ((x + 3 * y) % 64) as u8;
+                        }
+                    }
+                    assert_eq!(to_rgba(format, w, h, pitch, &rows).unwrap(), reference);
+                    let (pixels, stride, bgra) = dump_png_rows(format, w, h, pitch, &rows).unwrap();
+                    assert!(matches!(pixels, Cow::Borrowed(_)));
+                    assert_eq!(stride, pitch);
+                    for step in [1, 2] {
+                        assert_eq!(
+                            scanlines(w, h, stride, bgra, &pixels, step),
+                            scanlines(w, h, w * 4, false, &reference, step),
+                            "format {format}, {w}x{h}, step {step}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_float_and_unsupported_formats_still_use_the_converter() {
+        let rows = [0x35; 272];
+        for format in [10, 26, 41, 61, 85, 86, 89, 115] {
+            let reference = to_rgba(format, 2, 2, 256, &rows).unwrap();
+            let (pixels, stride, bgra) = dump_png_rows(format, 2, 2, 256, &rows).unwrap();
+            assert!(matches!(pixels, Cow::Owned(_)));
+            assert_eq!((stride, bgra), (8, false));
+            assert_eq!(pixels.as_ref(), reference.as_slice());
+        }
+        assert!(dump_png_rows(71, 2, 2, 256, &rows).is_none());
     }
 }
 
