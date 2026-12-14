@@ -2,6 +2,8 @@
 
 mod bindings;
 mod config;
+#[cfg(test)]
+mod cpu;
 mod hardware;
 mod pcsetup;
 mod process;

@@ -102,4 +102,63 @@ mod tests {
         bytes.pop();
         assert!(!marked_v3(bytes.as_slice()).unwrap());
     }
+
+    #[test]
+    fn short_reads_only_admit_the_exact_marker_as_evidence() {
+        // An older CPU is not a reason to block a custom runtime. Exercise
+        // every split at a read boundary, including the final semicolon.
+        let tag = b"VODKA-CPU:x86-64-v3;";
+        for split in 1..tag.len() {
+            let (left, right) = tag.split_at(split);
+            assert!(check(&["avx2"], || marked_v3(left.chain(right))).is_some());
+            assert!(check(&["avx2"], || marked_v3(left)).is_none());
+        }
+        for i in 0..tag.len() {
+            let mut other = *tag;
+            other[i] ^= 1;
+            assert!(check(&["avx2"], || marked_v3(other.as_slice())).is_none());
+        }
+        let unmarked = &b"VODKA-BUILD-ID:0123456789ab-20261214010000;"[..];
+        assert!(check(&["avx2"], || marked_v3(unmarked)).is_none());
+        assert!(check(&["avx2"], || Err(io::ErrorKind::NotFound.into())).is_none());
+    }
+
+    // These optional probes never run the files or call the launcher.
+    // Compile cpu.rs with rustc --edition 2024 --test -O -C target-cpu=x86-64.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "requires a known x86-64-v3 host and a baseline test binary"]
+    fn known_v3_host_exposes_the_required_features() {
+        assert!(!cfg!(target_feature = "avx2"), "use a baseline CPU target");
+        let missing = unavailable();
+        assert!(missing.is_empty(), "unavailable on this host: {missing:?}");
+    }
+
+    fn inspect_runner(variable: &str, expected: bool) {
+        let path = std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable}"));
+        let path = Path::new(&path);
+        // An I/O error or an empty file cannot pass as a negative control.
+        let mut file = std::fs::File::open(path).unwrap();
+        let mut mz = [0; 2];
+        file.read_exact(&mut mz).unwrap();
+        assert_eq!(&mz, b"MZ", "{variable}: expected a Windows executable");
+        let found = marked_v3(file).unwrap();
+        assert_eq!(found, expected, "{variable}: unexpected marker state");
+        assert_eq!(
+            incompatibility(path).is_some(),
+            expected && !unavailable().is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "set VODKA_TEST_V3_EXE to the packaged x86-64-v3 runtime"]
+    fn packaged_v3_runner_is_marked() {
+        inspect_runner("VODKA_TEST_V3_EXE", true);
+    }
+
+    #[test]
+    #[ignore = "set VODKA_TEST_BASELINE_EXE to a known lower-target runtime, not merely a debug build"]
+    fn lower_target_runner_is_not_marked() {
+        inspect_runner("VODKA_TEST_BASELINE_EXE", false);
+    }
 }
