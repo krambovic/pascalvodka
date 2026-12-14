@@ -154,6 +154,135 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "isolated D3D12 DIRECT conversion and readback, LARP_CARD_TIMES=0"]
+    fn indirect_growth_reads_both_generations_after_fence_direct() {
+        read_growth(crate::queues::GRAPHICS);
+    }
+
+    #[test]
+    #[ignore = "isolated D3D12 COMPUTE conversion and readback, LARP_ASYNC_COMPUTE=1, LARP_CARD_TIMES=0"]
+    fn indirect_growth_reads_both_generations_after_fence_compute() {
+        read_growth(crate::queues::COMPUTE);
+    }
+
+    // Two compute dispatches and copies on one queue, never a graphics draw.
+    // The marker is private to this test. No queue waits or simulated stalls.
+    fn read_growth(q: usize) {
+        use crate::askwhy::{Ask, Who};
+        use crate::barriers::{Wait, wait};
+        use crate::host::wait_test_support::wait_for_marker;
+        use crate::hostmem::Pool;
+        use crate::meshemu::{Batch, compact_run};
+        use crate::shadow::Shadow;
+        use std::mem::ManuallyDrop;
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE,
+            D3D12_RANGE, ID3D12Fence,
+        };
+
+        assert!(!crate::cardzones::times() && !larp_tracy::connected());
+        let host = offline_host().unwrap();
+        let compute = q == crate::queues::COMPUTE;
+        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+        let queue = &host.queues[q];
+        let list = host.new_list_for(compute).unwrap();
+        // SAFETY: query live objects and create an initially unsignalled fence.
+        let marker: ID3D12Fence = unsafe {
+            assert_eq!(queue.GetDesc().Type, kind, "do not substitute a second DIRECT queue");
+            assert_eq!(list.list.GetType(), kind);
+            host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()
+        };
+        let back = host.read_back_buffer(Pool::ReadBack, 3 * 16 + 4).unwrap();
+        let mut work = (list, back, marker);
+        let mut grown = None;
+        for (value, x, y, z) in [(1u64, 7u32, 23u32, 0u32), (2, 41, 5, 11)] {
+            let (list, back, _) = &work;
+            let id = list.id();
+            let (upload, data) = host.upload_buffer(Pool::Upload, 40).unwrap();
+            // SAFETY: one record at byte 0, padding, then two at byte 16.
+            unsafe { data.cast::<[u32; 10]>().write_unaligned([x, 1, 1, 0, y, 1, 1, z, 1, 1]) };
+            let source = Arc::new(Shadow::pieces(upload, 0x10000, 40));
+            let weak = Arc::downgrade(&source);
+            source.refresh(list, 0x10000, 40, Ask::sized(Who::Indirect, 40));
+            if value == 1 {
+                // Reserve the gap without issuing 15 unrelated dispatches.
+                assert_eq!(list.indirect_slot(15 * BATCH).unwrap().1, 0);
+            }
+            let mut first = Batch::open(list, &source).unwrap();
+            let at = first.place(source.id(), 0, 96).unwrap();
+            let second = compact_run(list, source.gpu(0x10010), 103, 2).unwrap();
+            let old = first.scratch.cast::<IUnknown>().unwrap().as_raw();
+            if let Some(buffer) = grown {
+                assert_eq!((at, second.base), (0, BATCH));
+                assert_eq!(first.scratch.as_raw(), buffer);
+                assert_eq!(second.buffer.as_raw(), buffer);
+            } else {
+                assert_eq!((at, second.base), (15 * BATCH, 16 * BATCH));
+                assert_ne!(first.scratch.as_raw(), second.buffer.as_raw());
+                grown = Some(second.buffer.as_raw());
+            }
+            assert_eq!(second.count_at, second.base + 32);
+            // Both the records and the count must change after reset.
+            let expected = if z == 0 {
+                vec![96, x, 0, 0, 103, y, 0, 0, 1]
+            } else {
+                vec![96, x, 0, 0, 103, y, 0, 0, 103, z, 0, 0, 2]
+            };
+            let compact_bytes = if z == 0 { 16 } else { 32 };
+            wait(list, Wait::CopyBefore);
+            // SAFETY: copy only the live records and the compact count.
+            unsafe {
+                list.list.CopyBufferRegion(back, 0, &first.scratch, at, 16);
+                list.list.CopyBufferRegion(back, 16, &second.buffer, second.base, compact_bytes);
+                list.list.CopyBufferRegion(back, 16 + compact_bytes, &second.buffer, second.count_at, 4);
+            }
+            list.note_gpu_work();
+            list.close();
+            drop((first, second, source));
+            assert_eq!(weak.strong_count(), 1, "the recording must own the source");
+            if value == 1 {
+                assert!(list.deferred().kept.iter().any(|obj| obj.as_raw() == old));
+            }
+
+            // On a failed signal or timeout, leave the in-flight resources
+            // alive until the isolated process exits, not freed on unwind.
+            let native = list.list.cast().unwrap();
+            let flight = ManuallyDrop::new(work);
+            // SAFETY: closed list of the verified type, retained through the marker.
+            unsafe {
+                crate::residency::execute(queue, &[Some(native)]);
+                queue.Signal(&flight.2, value).unwrap();
+            }
+            wait_for_marker(&flight.2, value);
+            work = ManuallyDrop::into_inner(flight);
+            let (list, back, _) = &work;
+            let mut got = vec![0u32; expected.len()];
+            assert_eq!(got.len() as u64 * 4, 20 + compact_bytes);
+            // SAFETY: this queue completed all three copies before the marker.
+            unsafe {
+                let mut mapped = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut mapped)).unwrap();
+                assert!(!mapped.is_null());
+                for (i, word) in got.iter_mut().enumerate() {
+                    *word = mapped.cast::<u32>().add(i).read_unaligned();
+                }
+                back.Unmap(0, Some(&D3D12_RANGE::default()));
+            }
+            assert_eq!(got, expected, "queue={q}, marker={value}");
+            assert_eq!(weak.strong_count(), 1);
+            if value == 1 {
+                list.reset();
+            } else {
+                list.release();
+            }
+            assert_ne!(list.id(), id);
+            assert!(weak.upgrade().is_none());
+            assert!(!list.deferred().kept.iter().any(|obj| obj.as_raw() == old));
+        }
+    }
+
     // Previous implementation, kept out of production. Each timed arm
     // starts with an empty recording and the same preallocated resource.
     fn reference(list: &HostList, size: u64) -> Option<(ID3D12Resource, u64)> {
