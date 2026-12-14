@@ -1,6 +1,16 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, reduce temporary flight range collections)
+## Latest checkpoint (2026-12-14, GTX 1070 city comparison)
+
+- Tested code is 5e1c1da, including 3138067. The launcher exposes two, three or all sun cascades under Advanced with Pascal tuning on. Two remains the default and the selected comparison. This still omits distant mesh shadows. The previous 8fac525 log reported up to 12,156 skipped mesh shadow draws per frame in one interval. Local lights are separate.
+- The previous run used 1120x624 to 1920x1080, XeSS Balanced and XeSS FG 2x. Median rates from reports with no missing inputs were 12.5 base / 25.0 displayed early (23 reports) and 8.5 / 16.9 later (22 reports). One late sample showed 6,998 MiB used against a 6,995 MiB DXGI budget. The 848 MiB of default buffer heaps held about 450 MiB live. The difference does not measure reclaimable VRAM. A 5.76 s frame remains unexplained.
+- On this adapter new default heaps drop from 16 to 4 MiB when retained bytes exceed live bytes by at least 96 MiB. Current heaps keep their original bounds, with no reuse. LARP_SLAB_1070=0 restores the old policy. A synthetic placement model retained 0–188 MiB less depending on lifetimes. A standalone D3D12 check with 1,024 fresh 64 KiB buffers per run passed eight readbacks. Median CPU creation time rose from 8.09 to 11.41 ms per batch. Check for allocation stalls under streaming.
+- New local comparison only, separate saves and caches. Adaptive lighting uses ambient 1.8, air 2, most 2, knee 0.45, night 0.075, calm 0.75, specular 0.3 and neutral 0. The diffuse reference and optimized paths matched at every pixel in 32 synthetic comparisons. The volume cap passed four synthetic 3D readbacks. Verify glare, missing shadows, reflection artifacts and temporal behavior on the same route. Inspect GPU timing log, enabled for this comparison, before attributing a cost to any pass. Disable profiling for final FPS comparisons.
+- Offline release builds and installation checks passed. GPU library 755 passed / 68 ignored. Launcher Rust 56 passed / 3 ignored. TypeScript, Vite and targeted field checks passed. Full Node suite had the same seven failures on 8fac525 and candidate (missing modules, stale exports and handler fixtures). No title or GUI launched. No candidate FPS or per-pass GPU measurements. No public release.
+
+AI assistance: Codex · GPT-6 · implementation, log analysis, offline tests and local setup.
+
+## Previous checkpoint (2026-12-14, reduce temporary flight range collections)
 
 - When releasing a flight without any closed groups, borrow the existing list of back ranges. Closed groups still take the original owned merge path, in the same order. No fence, queue, snapshot lifetime or diagnostic policy change. Based on the narrower borrowing idea from vanya890, LarpCity #778 (GPL-3.0-or-later; commit 4775a5770cec7ecbe9b40d388eacbb33d730a1d7).
 - Shadow retirement skips the pending scan if no exact range was freed, and skips the temporary hash set for one free range. Two or more retain the original set path; the snapshot/card tests still run. Inspiration: talfour, MatiasAlfaroDev/larp-nvidia 7d96eac33d2390e20879d9e961f6e989e25ab0ab (GPL-3.0-or-later).
