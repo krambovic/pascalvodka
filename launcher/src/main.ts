@@ -828,6 +828,8 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
+  const recheck = el<HTMLButtonElement>('runtime-recheck')
+  if (recheck) recheck.disabled = runtimeBusy || runtimeLoading
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
   }
@@ -2504,7 +2506,7 @@ function renderRuntimes(): string {
           </div>
         </div>
         <div class="runtimes-top-actions">
-          <button type="button" class="btn sm" data-action="refresh-runtimes"${runtimeLoading ? ' disabled' : ''}>
+          <button type="button" class="btn sm" id="runtime-recheck" data-action="refresh-runtimes"${runtimeBusy || runtimeLoading ? ' disabled' : ''}>
             ${icons.refresh}<span>Recheck</span>
           </button>
           <button type="button" class="btn sm" data-open-runtime-folder="" ${!root ? 'disabled' : ''}>
@@ -3685,7 +3687,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await resetActiveSettingsTab()
       break
     case 'refresh-runtimes':
-      await refreshRuntimes()
+      if (!runtimeBusy && !runtimeLoading) await refreshRuntimes()
       break
     case 'copy-runtime-dir': {
       const dir = larpRootDir()
