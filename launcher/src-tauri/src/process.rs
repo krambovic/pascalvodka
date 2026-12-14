@@ -339,7 +339,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
-    config::validate_path("shaderReplace", &paths.shader_replace)?;
+    config::validate_path("shaderReplace", &paths.shader_replace).with_context(|| {
+        format!(
+            "Check Settings -> Advanced -> Shader Replacements Folder ({})",
+            paths.shader_replace.display()
+        )
+    })?;
 
     fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
     child
@@ -1133,6 +1138,32 @@ mod tests {
         assert!(env.contains_key("LARP_AMBIENT_LIVE"));
         assert_eq!(env["LARP_CARD_TIMES"], "1");
         assert_eq!(env["LARP_MVFG_FAST"], "1");
+    }
+
+    #[test]
+    fn missing_shader_override_identifies_the_setting_before_cache_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"marker").unwrap();
+        fs::create_dir(root.join("shader-replace")).unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("unused.exe"),
+                cache_dir: root.join("cache"),
+                shader_replace: root.join("missing-override"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for kind in [Kind::Shaders, Kind::Play] {
+            let error = prepare_command(&config, root, kind).unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains("Settings -> Advanced -> Shader Replacements Folder"), "{text}");
+            assert!(text.contains("missing-override"), "{text}");
+            assert!(text.contains("Select a shader replacement folder"), "{text}");
+            assert!(!config.paths.cache_dir.exists());
+        }
     }
 
     #[test]
