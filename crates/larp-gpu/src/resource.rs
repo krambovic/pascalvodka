@@ -700,8 +700,49 @@ impl PlacedFootprint {
         };
         Some((host, [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)]))
     }
+
+    pub(crate) fn rgba8_2d(&self) -> bool {
+        self.depth == 1 && (27..=32).contains(&self.format)
+    }
+
+    /// The staging copy and the CPU landing must agree on the bytes the
+    /// GPU actually writes. Keep the guest pitch but derive the GPU pitch
+    /// from the copied width, not the larger destination footprint. The
+    /// box origin is in the source; the destination starts at (0, 0, 0).
+    pub(crate) fn staged_rgba8_rows(
+        &self,
+        src: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+        index: u32,
+        region: Option<[u32; 6]>,
+    ) -> Option<(Self, [u64; 4])> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        if !self.rgba8_2d() || src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || !(27..=32).contains(&src.Format.0) || src.SampleDesc.Count != 1
+        {
+            return self.host_rows();
+        }
+        let mips = u32::from(src.MipLevels);
+        if index >= mips * u32::from(src.DepthOrArraySize) {
+            return None;
+        }
+        let mip = index % mips;
+        let w = u32::try_from(src.Width.checked_shr(mip)?.max(1)).ok()?;
+        let h = src.Height.checked_shr(mip)?.max(1);
+        let [left, top, front, right, bottom, back] = region.unwrap_or([0, 0, 0, w, h, 1]);
+        if front != 0 || back != 1 || right > w || bottom > h || left >= right || top >= bottom {
+            return None;
+        }
+        let (width, height) = (right - left, bottom - top);
+        if width > self.width || height > self.height {
+            return None;
+        }
+        Self { width, height, ..*self }.host_rows()
+    }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
+
+#[cfg(test)]
+mod staged_rgba8_tests;
 
 #[test]
 fn readback_footprint_spans_are_checked_before_recording() {

@@ -1547,7 +1547,7 @@ fn read_back(
     }
     let host = crate::host::host().ok_or("no host")?;
     // Check both pitches before allocating or recording a GPU copy.
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an invalid read-back footprint")?;
+    let (footprint, layout) = dst.footprint.host_rows().ok_or("an invalid read-back footprint")?;
     let bytes = dst.footprint.bytes().ok_or("the read-back destination span overflows")?;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     // A buffer object of `crate::bufobj`'s class there leaves it: the texels
@@ -1601,6 +1601,28 @@ fn read_back(
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
         return Ok(());
     }
+    // Limit the smaller footprint to staged RGBA8 copies. Snapshot the
+    // source box once so the checked extents and the GPU copy cannot differ.
+    let rgba8 = src.kind == 0 && dst.footprint.rgba8_2d();
+    let region = if rgba8 && !source_box.is_null() {
+        let mut bytes = [0u8; 24];
+        if !crate::host::read_title(source_box.cast(), &mut bytes) {
+            return Err("unreadable read-back source box");
+        }
+        Some(std::array::from_fn(|i| u32::from_ne_bytes(bytes[i * 4..][..4].try_into().unwrap())))
+    } else {
+        None
+    };
+    let (footprint, [size, row, rows, pitch]) = if rgba8 {
+        // SAFETY: this resource's live texture; the low 32 bits of the
+        // source location's union are the subresource index.
+        let desc = unsafe { texture.GetDesc() };
+        dst.footprint.staged_rgba8_rows(&desc, src.footprint.offset as u32, region)
+            .ok_or("invalid staged RGBA8 read-back region")?
+    } else {
+        (footprint, layout)
+    };
+    let source_box = region.as_ref().map_or(source_box, std::ptr::from_ref);
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
