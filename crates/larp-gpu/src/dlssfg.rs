@@ -1243,8 +1243,9 @@ impl Presenting {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
-        PRESENTED.fetch_add(1, Relaxed);
+        if crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) }) {
+            PRESENTED.fetch_add(1, Relaxed);
+        }
     }
 
     /// The title's next frame is here: of what still waits, the generated

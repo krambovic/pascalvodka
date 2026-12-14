@@ -16335,6 +16335,8 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
+            // The meter accounts for work on every title frame, including
+            // one the swap chain refused. Only the present counts follow DXGI.
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -16664,13 +16666,21 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
-    if result.0 == 0 {
-        return;
+/// Count a plain DXGI acceptance, not scanout. Positive status codes
+/// (e.g. occluded) pass HRESULT::is_ok but are not S_OK.
+fn count_present(result: windows::core::HRESULT, count: impl FnOnce()) -> bool {
+    if result != windows::Win32::Foundation::S_OK {
+        return false;
+    }
+    count();
+    true
+}
+
+/// The overlay and the local frame generator count the same accepted
+/// calls. Streamline's report of extra frames is for the preceding interval.
+pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
+    if count_present(result, crate::overlay::perf::presented) {
+        return true;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -16681,6 +16691,27 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
+    }
+    false
+}
+
+#[test]
+fn present_count_accepts_only_s_ok_even_after_a_refusal() {
+    use windows::Win32::Foundation::S_OK;
+    use windows::core::HRESULT;
+
+    // Keep this test independent of other threads' overlay updates.
+    let mut counted = 0;
+    for (status, accepted, expected) in [
+        (S_OK, true, 1),
+        (HRESULT(0x087A_0001), false, 1), // DXGI_STATUS_OCCLUDED
+        (HRESULT(0x087A_0007), false, 1), // DXGI_STATUS_MODE_CHANGED
+        (HRESULT(0x087A_0008), false, 1), // DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        (DXGI_ERROR_DEVICE_REMOVED, false, 1),
+        (S_OK, true, 2),
+    ] {
+        assert_eq!(count_present(status, || counted += 1), accepted);
+        assert_eq!(counted, expected);
     }
 }
 
