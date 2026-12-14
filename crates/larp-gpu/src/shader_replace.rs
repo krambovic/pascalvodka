@@ -1179,7 +1179,7 @@ mod tests {
         file.bindings.push(Binding { kind: 4, space: 1, lower: slot, upper: slot, structure: true });
         assert!(matches!(replacement_form(&file, true), Form::Miss(m) if std::ptr::eq(m, file.miss.as_ref().unwrap())));
         assert!(matches!(replacement_form(&file, false), Form::Full));
-        file.miss = None;
+        let miss = file.miss.take();
         assert!(matches!(replacement_form(&file, true), Form::Translation));
         assert!(matches!(replacement_form(&file, false), Form::Full));
 
@@ -1190,6 +1190,14 @@ mod tests {
         file.views.push(View { k: 0, slot: 1, dword: 0, positions: false });
         assert!(matches!(replacement_form(&file, true), Form::Translation));
         assert!(matches!(replacement_form(&file, false), Form::Full));
+
+        // A declared view still needs the miss form when PSV0 lists only a raw SRV.
+        file.miss = miss;
+        for heap in [false, true] {
+            file.heap = heap;
+            assert!(matches!(replacement_form(&file, true), Form::Miss(_)));
+            assert!(matches!(replacement_form(&file, false), Form::Full));
+        }
     }
 
     #[test]
