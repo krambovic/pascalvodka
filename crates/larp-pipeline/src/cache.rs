@@ -180,6 +180,54 @@ mod tests {
     }
 
     #[test]
+    fn cache_paths_keep_every_lowercase_prefix_and_the_public_hex_suffix() {
+        let cache = Cache { root: PathBuf::from("cache [é]") };
+        for first in 0..=u8::MAX {
+            let bytes = std::array::from_fn(|i| first.wrapping_add(i as u8));
+            let key = CacheKey(blake3::Hash::from_bytes(bytes));
+            let hex = key.to_hex();
+            assert_eq!(hex.len(), 64);
+            assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            let expected = cache.root.join(format!("{first:02x}")).join(&hex[2..]);
+            assert_eq!(cache.path_for(&key).as_os_str(), expected.as_os_str());
+        }
+    }
+
+    #[test]
+    fn cache_paths_reuse_old_entries_until_the_reader_rejects_them() {
+        let scratch = Scratch::new("shader-paths");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let normal = Reverse::new("shader.dxil", 2);
+        let masked = Reverse::new("shader-quad-mask.dxil", 2);
+        let input = b"\xff\0abc";
+        let legacy = |converter: &Reverse| {
+            let hex = CacheKey::new(converter, input).to_hex();
+            scratch.0.join(&hex[..2]).join(&hex[2..])
+        };
+        let old = legacy(&normal);
+        let other = legacy(&masked);
+        assert_ne!(old, other);
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"truncated").unwrap();
+
+        // The store returns an existing file as-is. The caller validates its contents.
+        assert_eq!(cache.get_or_convert(&normal, input).unwrap(), old);
+        assert_eq!(normal.runs(), 0);
+        assert_eq!(std::fs::read(&old).unwrap(), b"truncated");
+        assert_eq!(cache.get_or_convert(&masked, input).unwrap(), other);
+        assert_eq!(cache.get_or_convert(&masked, input).unwrap(), other);
+        assert_eq!(masked.runs(), 1);
+        assert_eq!(std::fs::read(&other).unwrap(), b"cba\0\xff");
+
+        // Model the shader reader deleting a bad entry before retrying the same key.
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(cache.get_or_convert(&normal, input).unwrap(), old);
+        assert_eq!(normal.runs(), 1);
+        assert_eq!(std::fs::read(&old).unwrap(), b"cba\0\xff");
+        assert_eq!(files(&scratch.0).len(), 2);
+    }
+
+    #[test]
     fn an_output_is_stored_under_its_key_and_converted_once() {
         let scratch = Scratch::new("once");
         let cache = Cache::open(&scratch.0).unwrap();
