@@ -385,7 +385,7 @@ fn check(
 fn compare_full_object(
     host: &Host,
     queue: &ID3D12CommandQueue,
-    rb: &Readback,
+    request: impl FnOnce(),
     ptr: *const u8,
     number: u64,
     equal: bool,
@@ -401,7 +401,7 @@ fn compare_full_object(
         LANDED_BYTES,
     ];
     let start = counters.map(|i| EVER[i].load(Relaxed));
-    locked(rb, true);
+    request();
     let list = host.new_list().unwrap();
     list.close();
     let mut tail = None;
@@ -507,7 +507,7 @@ fn readback_write_ranges_on_hardware() {
             if !equal {
                 guest.fill(SIZE / 2..SIZE / 2 + 1, 0x7e);
             }
-            compare_full_object(host, &queue, rb, ptr, number + 1, equal);
+            compare_full_object(host, &queue, || locked(rb, true), ptr, number + 1, equal);
         }
         guest.release();
     }
@@ -543,4 +543,56 @@ fn readback_write_ranges_on_hardware() {
         &mut errors,
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers; run alone"]
+fn grouped_writes_take_precedence_over_verification_on_hardware() {
+    let host = crate::host::host().expect("LARP D3D12 host");
+    let queue = adapter_and_queue(host);
+    let mut guest = Guest::new();
+    guest.fill(0..SIZE, 0x11); // Matches the card seed in run_writes.
+    let ptr = guest.pointer().cast_const();
+    let shadow = guest.create();
+    let rb = shadow.readback().unwrap();
+    let seq = rb.seq.load(Relaxed);
+    let before = counts();
+    let skipped = EVER[VERIFY_SKIPPED].load(Relaxed);
+    let compares = EVER[VERIFY_COPIES].load(Relaxed);
+    locked(rb, true);
+    assert!(rb.verify.lock().unwrap().is_some());
+    let frame = rb.verified.load(Relaxed) - 1;
+
+    // Two lists, one overlapping prefix and a disjoint suffix. A queued
+    // diagnostic read must not claim a second buffer or compare the old
+    // hash with the bytes these lists are about to write.
+    let writes: &[&[(usize, usize)]] = &[&[(0, 8)], &[(4, 8), (TAIL, 4)]];
+    run_writes(host, &queue, &shadow, writes, 1, || {
+        // The real fence has completed, but CPU delivery has not run.
+        assert_eq!(rb.in_air.lock().unwrap().len(), 1);
+        assert_eq!(rb.seq.load(Relaxed), seq);
+        assert_eq!(rb.landed_sent.load(Relaxed), 0);
+        assert!(rb.verify.lock().unwrap().is_none());
+        assert_eq!(EVER[VERIFY_SKIPPED].load(Relaxed), skipped + 1);
+        assert_eq!(EVER[VERIFY_COPIES].load(Relaxed), compares);
+    });
+    let mut expected = vec![0x11; SIZE];
+    expected[..12].fill(0x42);
+    expected[..4].copy_from_slice(&HEADWORD);
+    expected[TAIL..].copy_from_slice(&TAILWORD);
+    let mut errors = Vec::new();
+    check("writer before verification", ptr, &expected, before, [16, 16, 1, 1, 1, 0], &mut errors);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    assert!(rb.in_air.lock().unwrap().is_empty());
+    assert_eq!(rb.seq.load(Relaxed), seq + 2);
+
+    // Advance only this object's diagnostic sample clock, not the global
+    // frame. The first eligible read should now see the new data.
+    super::check(rb, true, frame + 7);
+    assert!(rb.verify.lock().unwrap().is_none());
+    compare_full_object(host, &queue, || super::check(rb, true, frame + 8), ptr, 2, true);
+    assert_eq!(rb.sent.load(Relaxed), 1);
+    assert_eq!(rb.landings.load(Relaxed), 1);
+    assert_eq!(rb.seq.load(Relaxed), seq + 2);
 }
