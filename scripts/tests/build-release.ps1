@@ -36,10 +36,15 @@ try {
     }
     foreach ($file in @('CREDITS.md', 'Run-Pascal.cmd', 'Install.cmd', 'ambient-live.txt', 'ambient-live-defaut.txt',
         'scripts/check-install.ps1', 'scripts/import-game.ps1', 'scripts/install.ps1', 'scripts/frame-report.py',
-        'third-party/meshemu/d3d12.dll', 'third-party/agility/D3D12Core.dll',
-        'third-party/agility/d3d12SDKLayers.dll', 'third-party/agility/README.md')) {
+        'third-party/meshemu/d3d12.dll', 'third-party/agility/README.md')) {
         Set-FixtureFile $file 'fixture'
     }
+    # Equal lengths, different final bytes: names and sizes alone cannot detect a mix-up.
+    $agility = [ordered]@{
+        'D3D12Core.dll' = 'agility-C'
+        'd3d12SDKLayers.dll' = 'agility-L'
+    }
+    foreach ($name in $agility.Keys) { Set-FixtureFile "third-party/agility/$name" $agility[$name] }
     foreach ($tool in 'meshemu-conv.exe', 'dxcompiler.dll', 'meshemu-conv-licenses.txt') {
         Set-FixtureFile "third-party/meshemu/meshemu/tools/$tool" 'fixture'
     }
@@ -174,6 +179,17 @@ try {
     if ($sums -ne "$((Get-FileHash -LiteralPath $zip).Hash)  vodka-win64.zip") { throw 'Incorrect sums.' }
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
+        foreach ($name in $agility.Keys) {
+            $entry = $archive.GetEntry("D3D12/$name")
+            if (-not $entry) { throw "Missing D3D12/$name in ZIP." }
+            $stream = $entry.Open()
+            try {
+                foreach ($byte in [Text.Encoding]::UTF8.GetBytes($agility[$name])) {
+                    if ($stream.ReadByte() -ne $byte) { throw "Wrong bytes for D3D12/$name in ZIP." }
+                }
+                if ($stream.ReadByte() -ne -1) { throw "Trailing bytes for D3D12/$name in ZIP." }
+            } finally { $stream.Dispose() }
+        }
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
