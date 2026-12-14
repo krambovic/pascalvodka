@@ -199,8 +199,15 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'pascalTuning',
     label: 'Pascal lighting and scheduling',
-    description: 'Use indirect lighting and skip distant shadow meshes. Skip optional GPU buffer copies when less than 2 GiB of system RAM is free. Prepare MVFG during loading only if frame generation is on and MVFG is selected and available.',
+    description: 'Use indirect lighting and the selected sun shadow distance. Skip optional GPU buffer copies when less than 2 GiB of system RAM is free. Prepare MVFG during loading only if frame generation is on and MVFG is selected and available.',
     control: 'toggle',
+  },
+  {
+    key: 'pascalShadows',
+    label: 'Pascal sun shadows',
+    description: 'With Pascal tuning enabled, draw more distant sun shadows to reduce pop-in while driving. Longer distances increase GPU work. Local lights are unaffected.',
+    control: 'select',
+    choices: [['two', 'Near · 2 cascades'], ['three', 'Extended · 3 cascades'], ['full', 'Full distance']],
   },
   {
     key: 'pipelineLimit',
@@ -489,6 +496,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
   'pascalTuning',
+  'pascalShadows',
   'pipelineLimit',
   'mvfgFast',
   'cardTimes',

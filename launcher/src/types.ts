@@ -45,6 +45,7 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   pascalTuning: boolean
+  pascalShadows: string
   mvfgFast: boolean
   cardTimes: boolean
   pipelineLimit: string

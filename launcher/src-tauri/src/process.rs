@@ -292,7 +292,12 @@ fn configure_pascal(child: &mut Command, root: &Path, launch: &config::LaunchOpt
             .env("LARP_SKIP_PIPELINES", "f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0")
             .env("LARP_FG_HUDLESS", "1")
             .env("LARP_FG_TURN_RESET", "8")
-            .env("LARP_SKIP_SHADOW_MESH", "far")
+            // The core names the cascades it skips. "all" would drop even nearby shadows.
+            .env("LARP_SKIP_SHADOW_MESH", match launch.pascal_shadows.as_str() {
+                "three" => "keep=3",
+                "full" => "off",
+                _ => "far",
+            })
             .env("LARP_HOST_RAM_FLOOR_MB", "2048")
             .env("LARP_MVFG_PREWARM", "1");
         let light = root.join("ambient-live.txt");
@@ -1128,6 +1133,16 @@ mod tests {
         let env = environment(&launch);
         assert_eq!(env["LARP_IN_WORLD_PIPELINE_WORKERS"], "1");
         assert_eq!(env["LARP_SKIP_SHADOW_MESH"], "far");
+        for (distance, expected) in [("three", "keep=3"), ("full", "off")] {
+            launch.pascal_shadows = distance.into();
+            let changed = environment(&launch);
+            let mut expected_env = env.clone();
+            expected_env.insert("LARP_SKIP_SHADOW_MESH".into(), expected.into());
+            assert_eq!(changed, expected_env);
+        }
+        launch.pascal_tuning = false;
+        assert!(!environment(&launch).contains_key("LARP_SKIP_SHADOW_MESH"));
+        launch.pascal_tuning = true;
         assert!(!env.contains_key("LARP_MVFG_FAST"));
         assert!(!env.contains_key("LARP_CARD_TIMES"));
         assert!(!env.contains_key("LARP_AMBIENT_LIVE"));

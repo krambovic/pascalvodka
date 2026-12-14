@@ -53,6 +53,7 @@ pub struct LaunchOptions {
     pub rt: String,
     pub mip_bias: Option<f32>,
     pub pascal_tuning: bool,
+    pub pascal_shadows: String,
     pub mvfg_fast: bool,
     pub card_times: bool,
     pub pipeline_limit: String,
@@ -92,6 +93,7 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             mip_bias: None,
             pascal_tuning: false,
+            pascal_shadows: "two".into(),
             mvfg_fast: false,
             card_times: false,
             pipeline_limit: DEFAULT.into(),
@@ -327,6 +329,10 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
+            matches!(options.pascal_shadows.as_str(), "two" | "three" | "full"),
+            "Choose a supported Pascal shadow distance"
+        );
+        ensure!(
             matches!(options.pipeline_limit.as_str(), "default" | "1" | "2"),
             "Choose a supported background worker limit"
         );
@@ -496,6 +502,19 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pascal_shadows_preserve_old_configs_and_validate_the_selected_distance() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"pascalTuning":true}}"#).unwrap();
+        assert_eq!(config.launch.pascal_shadows, "two");
+        for distance in ["two", "three", "full"] {
+            config.launch.pascal_shadows = distance.into();
+            config.validate().unwrap();
+            assert_eq!(serde_json::to_value(&config).unwrap()["launch"]["pascalShadows"], distance);
+        }
+        config.launch.pascal_shadows = "all".into();
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
