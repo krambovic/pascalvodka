@@ -3629,6 +3629,27 @@ pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
 
+#[cfg(feature = "diagnostics")]
+fn take_unlocked_counts(frame: &[AtomicU64; COUNTS]) -> [u64; COUNTS] {
+    std::array::from_fn(|i| match i {
+        DROPPED | DROPPED_BYTES => 0,
+        _ => frame[i].swap(0, Relaxed),
+    })
+}
+
+// Store::drop_named adds both counters under MIPS. Drain them with the
+// store snapshot: a bytes-only interval can go unreported once kept is empty.
+#[cfg(feature = "diagnostics")]
+fn take_kept_counts(
+    store: &Store,
+    frame: &[AtomicU64; COUNTS],
+    counts: &mut [u64; COUNTS],
+) -> (usize, u64, usize) {
+    counts[DROPPED] = frame[DROPPED].swap(0, Relaxed);
+    counts[DROPPED_BYTES] = frame[DROPPED_BYTES].swap(0, Relaxed);
+    (store.kept.len(), store.kept_bytes, store.by_name.len())
+}
+
 /// The periodic line, beside the allocator's (`crate::host`): in a
 /// diagnostics build the handles' counts per frame; in every build the
 /// premises found wrong since the start, when one of the counts moved since
@@ -3636,7 +3657,10 @@ pub(crate) fn remade(n: u64) {
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
-        let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+        let mut counts = take_unlocked_counts(&FRAME);
+        let (kept, kept_bytes, stored) =
+            with_mips(|m| take_kept_counts(&m.store, &FRAME, &mut counts));
+        let c = counts.map(|n| n as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
         if c.iter().any(|&n| n > 0.0) {
             let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
@@ -3702,7 +3726,6 @@ pub(crate) fn line(frames: f64) {
                 c[EARLY_PANICKED],
             );
         }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
@@ -3844,6 +3867,36 @@ mod row_tests {
 #[cfg(test)]
 mod kept_limit_tests {
     use super::{compaction_pressure, kept_limit};
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_last_mip_drop_and_its_bytes_stay_in_one_sample() {
+        use super::{
+            AtomicU64, COUNTS, DROPPED, DROPPED_BYTES, READS, Relaxed, Store, take_kept_counts,
+            take_unlocked_counts,
+        };
+
+        let frame = [const { AtomicU64::new(0) }; COUNTS];
+        let store = Store::default();
+        // The unlocked sweep may run between the two adds in drop_named.
+        // The store snapshot can only run after the writer finishes.
+        frame[READS].store(3, Relaxed);
+        frame[DROPPED].fetch_add(1, Relaxed);
+        let mut first = take_unlocked_counts(&frame);
+        frame[DROPPED_BYTES].fetch_add(32 << 20, Relaxed);
+        assert_eq!(take_kept_counts(&store, &frame, &mut first), (0, 0, 0));
+        assert_eq!((first[READS], first[DROPPED], first[DROPPED_BYTES]), (3, 1, 32 << 20));
+
+        // A complete pair must also survive the sweep and drain exactly once.
+        frame[DROPPED].fetch_add(2, Relaxed);
+        frame[DROPPED_BYTES].fetch_add(48 << 20, Relaxed);
+        let mut next = take_unlocked_counts(&frame);
+        take_kept_counts(&store, &frame, &mut next);
+        assert_eq!((next[READS], next[DROPPED], next[DROPPED_BYTES]), (0, 2, 48 << 20));
+        let mut empty = take_unlocked_counts(&frame);
+        take_kept_counts(&store, &frame, &mut empty);
+        assert_eq!(empty, [0; COUNTS]);
+    }
 
     #[test]
     fn a_returning_budget_counts_pending_drops_once_at_the_reserve_boundary() {
