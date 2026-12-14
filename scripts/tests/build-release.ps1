@@ -78,8 +78,10 @@ try {
     $unusedMiss = "shader-replace/$shadow.miss.dxil"
     Set-FixtureFile "target/$unusedMiss" ('4' * 32)
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
-    Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
-    Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
+    $coreFile = 'target/x86_64-pc-windows-msvc/release/vodka.exe'
+    $launcherFile = 'target/launcher/release/larp-launcher.exe'
+    Set-FixtureFile $coreFile $id
+    Set-FixtureFile $launcherFile $id
     & git.exe init --quiet $fixture
     if ($LASTEXITCODE) { throw 'Fixture git init failed.' }
     # Ignore only the baseline files and outputs. New inputs must remain visible.
@@ -204,7 +206,28 @@ try {
     Set-FixtureFile $extra 'user file'
     Assert-PackageFailure 'Move .*nvidia-od.*bbbbbbbbbbbbbbbb'
     Remove-Item -LiteralPath (Join-Path $fixture $extra)
-    & $packager -TargetDir $target -SkipBuild -SkipInstaller
+
+    # A repeated stamp is allowed, but conflicting core IDs and a launcher
+    # from another build of this same commit must still fail before staging.
+    $other = $id.Replace('20260101000000', '20260101000001')
+    Set-FixtureFile $coreFile ($id + $other)
+    Assert-PackageFailure 'was not built by this script'
+    Set-FixtureFile $coreFile ($id + $id)
+    Set-FixtureFile $launcherFile $other
+    Assert-PackageFailure 'vodka-launcher\.exe has build ID'
+    Set-FixtureFile $launcherFile $id
+
+    # Count only pre-archive core reads in the fixture copy, not the
+    # independent verification of the bytes inside the finished ZIP.
+    $original = [IO.File]::ReadAllText($packager)
+    $coreReads = [Collections.Generic.List[string]]::new()
+    $site = '[IO.File]::ReadAllBytes($exe)'
+    $probe = '[IO.File]::ReadAllBytes($($coreReads.Add($exe); $exe))'
+    try {
+        [IO.File]::WriteAllText($packager, $original.Replace($site, $probe))
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller
+        if ($coreReads.Count -ne 1) { throw "Expected one core stamp read, got $($coreReads.Count)." }
+    } finally { [IO.File]::WriteAllText($packager, $original) }
 
     Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', '1.2.4')
     Assert-PackageFailure 'Versions disagree: .*Cargo\.lock=1\.2\.4'

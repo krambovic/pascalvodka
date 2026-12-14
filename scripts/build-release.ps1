@@ -268,9 +268,11 @@ if ($SkipBuild) {
         CARGO_TARGET_DIR = $launcherTargetDir
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked }
-}
 
-Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+    # -SkipBuild already checked the core and took its unique ID as the
+    # reference. Both paths still verify both programs inside the ZIP.
+    Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+}
 Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
