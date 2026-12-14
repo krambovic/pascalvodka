@@ -43,10 +43,20 @@ function Invoke-Selection([hashtable]$Options, [string]$Reject, [switch]$Prepare
     if ($before -cne (Get-Tree $NewFile)) { throw 'Unexpected change to the portable tree.' }
     if ($Reject) {
         if (!$failure) { throw "Expected selection to fail: $Reject" }
-        if ("$($failure.FullyQualifiedErrorId) $failure" -notmatch $Reject) { throw $failure }
+        $cause = $failure.Exception.GetBaseException().GetType().Name
+        if ("$($failure.FullyQualifiedErrorId) $cause $failure" -notmatch $Reject) { throw $failure }
     } elseif ($failure) { throw $failure }
     $script:cases++
     if (!$Reject) { return $result }
+}
+
+# Inject only in the launch-disabled fixture. Never put fault switches in the selector.
+function Set-PrepareFault([string]$Site, [string]$Replacement) {
+    $at = $offline.IndexOf($Site, [StringComparison]::Ordinal)
+    if ($at -lt 0 -or $at -ne $offline.LastIndexOf($Site, [StringComparison]::Ordinal)) {
+        throw "Review the first-config fault site: $Site"
+    }
+    [IO.File]::WriteAllText($selector, $offline.Replace($Site, $Replacement))
 }
 
 function Assert-Plan([hashtable]$Options, [string]$Name, [string]$Dir, [switch]$Configured, [switch]$Prepare) {
@@ -195,6 +205,27 @@ try {
     # Switching with warm caches must not merge, relocate or clear either backend.
     Set-FixtureFile $mesh 'cache/shaders/warm' 'MeshEmu cache'
     Set-FixtureFile $nomesh 'cache/shaders/warm' 'NoMesh cache'
+
+    # A partial first write must not leave a visible profile or a staging file.
+    Set-PrepareFault '$stream.Write($bytes, 0, $bytes.Length)' '$stream.WriteByte(123); throw "Interrupted write"'
+    Invoke-Selection $chooseMesh 'Interrupted write' -Prepare
+
+    # Losing a staging-name collision must never delete the other writer's file.
+    Set-FixtureFile $mesh 'occupied.part' 'other writer'
+    Set-PrepareFault '[IO.Path]::GetRandomFileName()' "'occupied'"
+    Invoke-Selection $chooseMesh 'IOException' -Prepare
+    Remove-Item -LiteralPath (Join-Path $mesh 'occupied.part')
+
+    # Simulate another writer winning after the initial absence check, before publication.
+    $move = '[IO.File]::Move($part, $config)'
+    $winner = 'if ([IO.File]::Exists($config)) { throw "Early publication" }; [IO.File]::WriteAllText($config, ''{}''); '
+    Set-PrepareFault $move ($winner + $move)
+    Invoke-Selection $chooseMesh 'IOException' -Prepare -NewFile $default.ConfigPath
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($default.ConfigPath)) -cne '{}') {
+        throw 'A competing profile was overwritten.'
+    }
+    Remove-Item -LiteralPath $default.ConfigPath
+    [IO.File]::WriteAllText($selector, $offline)
     Assert-PortableConfig $chooseMesh $default
     [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh -Prepare)
     $original = [IO.File]::ReadAllText($default.ConfigPath)
