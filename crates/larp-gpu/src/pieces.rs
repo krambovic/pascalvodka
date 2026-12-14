@@ -1342,6 +1342,33 @@ fn made_bind(bind: u16, kind: Kind, vtable: usize) {
     }
 }
 
+/// The live pieces' coverage on each hypothetical allocation grid, including
+/// own buffers. As in Sparse::span, the grid starts at the resource, not at
+/// guest address zero. Address order groups pieces by buffer and then offset;
+/// a buffer's first slot identifies it even when it occupies several slots.
+#[cfg(feature = "diagnostics")]
+fn live_piece_steps(pieces: &BTreeMap<u64, Piece>) -> [u64; 4] {
+    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
+    let mut held = [0; 4];
+    let mut next = [0; 4];
+    let mut slot = None;
+    for p in pieces.values() {
+        if slot != Some(p.slot) {
+            slot = Some(p.slot);
+            next = [0; 4];
+        }
+        for (i, &step) in STEPS.iter().enumerate() {
+            let first = (p.offset / step).max(next[i]);
+            let end = (p.offset + p.len).div_ceil(step);
+            if end > first {
+                held[i] += (end - first) * step;
+                next[i] = end;
+            }
+        }
+    }
+    held
+}
+
 /// The frame lines (diagnostics), with the range open.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
@@ -1402,24 +1429,7 @@ pub(crate) fn report(frames: f64) {
     );
     let n = crate::sparse::counts(crate::sparse::Class::Geometry);
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
-    // What the live pieces would hold with memory in steps of each size:
-    // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
-        let mut held = [0u64; 4];
-        let mut next = [0u64; 4];
-        for (&address, p) in &s.pieces {
-            for (i, step) in STEPS.iter().enumerate() {
-                let first = (address / step).max(next[i]);
-                let end = (address + p.len).div_ceil(*step);
-                if end > first {
-                    held[i] += (end - first) * step;
-                    next[i] = end;
-                }
-            }
-        }
-        held
-    });
+    let on_steps = state().as_ref().map_or([0; 4], |s| live_piece_steps(&s.pieces));
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
          tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
@@ -1512,6 +1522,89 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod grid_tests {
+    use super::*;
+
+    const K: u64 = 1 << 10;
+    const M: u64 = 1 << 20;
+
+    fn table(base: u64, spans: &[(u32, u64, u64)]) -> BTreeMap<u64, Piece> {
+        let mut pieces = BTreeMap::new();
+        for &(slot, offset, len) in spans {
+            let address = base + u64::from(slot) * LARGE + offset;
+            let piece = Piece {
+                id: address / UNIT,
+                slot,
+                offset,
+                len,
+                system: 0,
+                used: len as usize,
+                object: 0,
+                bind: 0,
+                kind: Kind::Placed,
+                written: false,
+                span: None,
+                bound: false,
+            };
+            pieces.insert(address, piece);
+        }
+        pieces
+    }
+
+    #[test]
+    fn piece_grids_ignore_guest_base_in_both_directions() {
+        let base = 64 * K;
+        // Old single-piece estimate on the absolute guest grid.
+        let old = |at: u64, len: u64| {
+            [64 * K, 256 * K, M, 4 * M].map(|step| {
+                ((base + at + len).div_ceil(step) - (base + at) / step) * step
+            })
+        };
+        assert_eq!(old(0, 4 * M), [4 * M, 4 * M + 256 * K, 5 * M, 8 * M]);
+        assert_eq!(live_piece_steps(&table(base, &[(0, 0, 4 * M)])), [4 * M; 4]);
+
+        let at = 4 * M - 64 * K;
+        let len = 128 * K;
+        assert_eq!(old(at, len), [len, 256 * K, M, 4 * M]);
+        for origin in [0, base, M, 3 * M, 4 * M] {
+            let pieces = table(origin, &[(0, at, len)]);
+            assert_eq!(live_piece_steps(&pieces), [len, 512 * K, 2 * M, 8 * M]);
+        }
+    }
+
+    #[test]
+    fn piece_grids_share_only_within_one_resource() {
+        assert_eq!(live_piece_steps(&BTreeMap::new()), [0; 4]);
+        // Adjacent suballocations share a step; equal offsets in another
+        // resource never do. Input order is not the map's address order.
+        let rows = [(1, 0, UNIT), (0, UNIT, UNIT), (0, 0, UNIT)];
+        assert_eq!(live_piece_steps(&table(64 * K, &rows)), [128 * K, 512 * K, 2 * M, 8 * M]);
+        // One own buffer spans two slots. The next resource starts afresh.
+        let rows = [(0, 0, LARGE + UNIT), (2, 0, UNIT)];
+        let extra = [128 * K, 512 * K, 2 * M, 8 * M];
+        assert_eq!(live_piece_steps(&table(64 * K, &rows)), extra.map(|n| LARGE + n));
+    }
+
+    #[test]
+    fn piece_grids_count_the_replacement_after_old_units_return() {
+        // The second allocation precedes the first one's return. One extra
+        // byte before rounding puts the replacement across a chunk boundary.
+        for (size, chunks) in [(2 * M, 1), (2 * M + 1, 2)] {
+            let n = size.div_ceil(UNIT) as u32;
+            let mut free = BTreeMap::from([(0, UNITS)]);
+            let old = take_units(&mut free, n).unwrap();
+            let new = take_units(&mut free, n).unwrap();
+            give(&mut free, old, n);
+            assert_eq!((old, new), (0, n));
+            let pieces = table(64 * K, &[(0, u64::from(new) * UNIT, u64::from(n) * UNIT)]);
+            assert_eq!(live_piece_steps(&pieces)[3], chunks * CHUNK);
+            give(&mut free, new, n);
+            assert_eq!(free, BTreeMap::from([(0, UNITS)]));
         }
     }
 }
