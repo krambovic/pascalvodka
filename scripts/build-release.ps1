@@ -328,7 +328,8 @@ $shaderFiles = foreach ($source in $sources) {
     # cards below ray-tracing tier 1.1.
     if ($source.Extension -eq '.hlsl') {
         # A deleted include has no timestamp to disqualify an existing pair.
-        $needsMiss = Test-ShaderNeedsMiss $source
+        # As in build.rs, an old file in target does not request a miss.
+        if (-not (Test-ShaderNeedsMiss $source)) { continue }
         $missPath = Join-Path $shaderOutput ([IO.Path]::ChangeExtension($source.Name, '.miss.dxil'))
         if (Test-Path -LiteralPath $missPath -PathType Leaf) {
             $miss = Get-Item -LiteralPath $missPath
@@ -337,7 +338,7 @@ $shaderFiles = foreach ($source in $sources) {
                 throw "Shader output '$missPath' is incomplete or stale. Rebuild before packaging."
             }
             $miss
-        } elseif ($needsMiss) {
+        } else {
             throw "Missing shader output '$missPath'. Rebuild before packaging."
         }
     }
