@@ -49,6 +49,33 @@ fn staged_rgba8_region_keeps_guest_pitch_and_checks_the_source_mip() {
 }
 
 #[test]
+fn staged_bgra8_unorm_region_leaves_the_other_texels_alone() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    let (mut dst, mut src) = shape();
+    src.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    dst.format = src.Format.0 as u32;
+    let full = dst.host_rows().unwrap();
+    assert_eq!(full.1, [1536, 260, 3, 272]);
+    assert_eq!(dst.staged_rgba8_rows(&src, 0, None), Some(full));
+
+    let (fp, plan) = dst.staged_rgba8_rows(&src, 0, Some(REGION)).unwrap();
+    let [_, row, rows, pitch] = plan;
+    // The full plan lands 780 bytes. The box replaces only 24, starting
+    // at the destination origin even though the source starts at (3, 1).
+    assert_eq!((plan, row * rows), ([512, 12, 2, 272], 24));
+    assert!(dst.rgba8_2d()); // The recording path must select the region helper.
+    assert_eq!((fp.format, fp.width, fp.height, fp.depth, fp.row_pitch), (87, 3, 2, 1, 256));
+    let spans: Vec<_> = (0..rows).map(|y| y * pitch..y * pitch + row).collect();
+    assert_eq!(spans, [0..12, 272..284]);
+
+    // Slice 1, mip 1 is 32x1 even without a source box.
+    src.MipLevels = 2;
+    src.DepthOrArraySize = 2;
+    assert_eq!(dst.staged_rgba8_rows(&src, 3, None).unwrap().1, [256, 128, 1, 272]);
+}
+
+#[test]
 #[ignore = "requires an isolated hardware D3D12 process with enhanced barriers"]
 fn staged_rgba8_partial_copy_preserves_earlier_rows_on_hardware() {
     use crate::host::wait_test_support::adapter_name;
