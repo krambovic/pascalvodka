@@ -249,8 +249,11 @@ function isGtx1070(): boolean {
   return hardware?.vendorId === 0x10de && hardware.deviceId === 0x1b81
 }
 
-function isNvidiaGpu(): boolean {
-  return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
+function isNvidiaGpu(): boolean | undefined {
+  // A pending or unavailable DXGI result must not select either vendor preset.
+  const gpu = hardware?.gpu?.trim()
+  if (!gpu) return isGtx1070() ? true : undefined
+  return /nvidia|geforce|rtx|gtx/i.test(gpu)
 }
 
 function isIntelGpu(): boolean {
@@ -1568,6 +1571,7 @@ function renderUpscalingCallout(): string {
       </div>`
   }
   const nvidia = isNvidiaGpu()
+  if (nvidia === undefined) return ''
   const stack = dlssFgStackState()
 
   if (!nvidia) {
@@ -3264,6 +3268,7 @@ function applyBestPreset(): void {
     return
   }
   const nvidia = isNvidiaGpu()
+  if (nvidia === undefined) return
   if (nvidia) {
     config.launch.useMfgUnlocker = true
     void saveConfig('MFG-Unlocker: On').catch(() => undefined)
