@@ -190,6 +190,17 @@ impl Shape {
     }
 }
 
+/// Place one zero-based query after the preceding ranges. GetCopyableFootprints
+/// reports an invalid description as UINT64_MAX in pTotalBytes; in that case
+/// do not use the returned offsets or row counts.
+fn footprint_range(total: u64, bytes: u64) -> Option<std::ops::Range<u64>> {
+    if bytes == u64::MAX {
+        return None;
+    }
+    let start = total.checked_next_multiple_of(PLACEMENT)?;
+    Some(start..start.checked_add(bytes)?)
+}
+
 /// The footprints of the subresources from `first` on of a texture with
 /// the host description `d`, for title levels from `base` on: of one slice
 /// (or a 3D texture) every subresource from `first`; of several slices the
@@ -212,8 +223,6 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut subs = Vec::with_capacity(subresources as usize);
     let mut total = 0u64;
     for (start, count) in ranges {
-        // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut bytes = 0;
@@ -230,14 +239,15 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 Some(&mut bytes),
             );
         }
+        let range = footprint_range(total, bytes)?;
         for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+            footprint.Offset += range.start;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
             parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
             subs.push(sub);
         }
-        total += bytes;
+        total = range.end;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -5757,6 +5767,33 @@ mod filled_tests {
         assert_eq!(shown_from_levels(2, 11, 12), 11);
         // Past the host texture's levels: as before.
         assert_eq!(shown_from_levels(2, 12, 12), 2);
+    }
+}
+
+#[cfg(test)]
+mod footprint_range_tests {
+    use super::footprint_range;
+
+    #[test]
+    fn refuses_invalid_query_even_in_the_first_range() {
+        assert_eq!(footprint_range(0, u64::MAX), None);
+        assert_eq!(footprint_range(260, u64::MAX), None);
+    }
+
+    #[test]
+    fn aligns_only_the_start_and_keeps_zero_distinct_from_failure() {
+        assert_eq!(footprint_range(0, 260), Some(0..260));
+        assert_eq!(footprint_range(260, 12), Some(512..524));
+        assert_eq!(footprint_range(512, 12), Some(512..524));
+        assert_eq!(footprint_range(524, 0), Some(1024..1024));
+    }
+
+    #[test]
+    fn neither_alignment_nor_addition_can_wrap_to_a_shorter_range() {
+        let last = u64::MAX - 511;
+        assert_eq!(footprint_range(last, 510), Some(last..u64::MAX - 1));
+        assert_eq!(footprint_range(last, 512), None);
+        assert_eq!(footprint_range(last + 1, 0), None);
     }
 }
 
