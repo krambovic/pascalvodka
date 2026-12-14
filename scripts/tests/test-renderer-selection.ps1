@@ -230,6 +230,12 @@ try {
     [IO.File]::Move($selector, $fromSource)
     $selector = $fromSource
     Invoke-Selection @{} 'source tree'
+    # Match updater::tests::standard_update_rejects_nomesh_runner_or_launcher:
+    # even an empty marker disqualifies an otherwise valid standard install.
+    Set-FixtureFile $mesh 'nomesh-manifest.json' ''
+    Invoke-Selection $chooseMesh 'NoMesh manifest found in MeshEmu'
+    Invoke-Selection $chooseMesh 'NoMesh manifest found in MeshEmu' -Prepare
+    Remove-Item -LiteralPath (Join-Path $mesh 'nomesh-manifest.json')
     foreach ($prepare in $false, $true) {
         [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh -Configured -Prepare:$prepare)
         [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh -Prepare:$prepare)
