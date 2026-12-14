@@ -110,6 +110,17 @@ fn staged_byte_color_regions_stay_within_their_copy_family() {
 #[test]
 #[ignore = "requires an isolated hardware D3D12 process with enhanced barriers"]
 fn staged_rgba8_partial_copy_preserves_earlier_rows_on_hardware() {
+    check_staged_byte_color_copy(DXGI_FORMAT_R8G8B8A8_UNORM);
+}
+
+#[test]
+#[ignore = "requires an isolated hardware D3D12 process with enhanced barriers"]
+fn staged_bgra8_unorm_partial_copy_preserves_earlier_rows_on_hardware() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    check_staged_byte_color_copy(DXGI_FORMAT_B8G8R8A8_UNORM);
+}
+
+fn check_staged_byte_color_copy(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
     use crate::host::wait_test_support::adapter_name;
     use crate::hostmem::Pool;
     use std::mem::ManuallyDrop;
@@ -118,7 +129,10 @@ fn staged_rgba8_partial_copy_preserves_earlier_rows_on_hardware() {
 
     let host = crate::host::host().expect("D3D12 host");
     eprintln!("D3D12 adapter: {}", adapter_name(host));
-    let (dst, src) = shape();
+    let (mut dst, mut src) = shape();
+    src.Format = format;
+    dst.format = format.0 as u32;
+    assert!(dst.rgba8_2d());
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: private device resources; the queue has one producer.
@@ -172,6 +186,14 @@ fn staged_rgba8_partial_copy_preserves_earlier_rows_on_hardware() {
     for region in [None, Some(REGION)] {
         let list = host.new_list().unwrap();
         let (fp, [size, row, rows, pitch]) = dst.staged_rgba8_rows(&src, 0, region).unwrap();
+        let plan: (u32, u32, u32, [u64; 4]) = if region.is_some() {
+            (3, 2, 256, [512, 12, 2, 272])
+        } else {
+            (65, 3, 512, [1536, 260, 3, 272])
+        };
+        assert_eq!((fp.format, fp.offset, fp.depth), (dst.format, 0, 1));
+        assert_eq!((fp.width, fp.height, fp.row_pitch, [size, row, rows, pitch]), plan);
+        assert_eq!(row * rows, if region.is_some() { 24 } else { 780 });
         let buffer = host.read_back_buffer(Pool::ReadBack, size).unwrap();
         // SAFETY: both copies fit their footprints. The second list uses
         // the texture left in COPY_SOURCE by the first, on the same queue.
@@ -218,5 +240,5 @@ fn staged_rgba8_partial_copy_preserves_earlier_rows_on_hardware() {
         lists[i].land_readbacks_for_test();
         assert_eq!(guest, expected, "all rows, padding and both guards after list {i}");
     }
-    eprintln!("RGBA8: 65x3 then 3x2 at source (3,1), repeated; pitch 512/256 -> 272; full destination matched");
+    eprintln!("DXGI {}: 65x3 then 3x2 at (3,1), repeated; pitch 512/256 -> 272; all 848 bytes matched", format.0);
 }
