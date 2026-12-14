@@ -1,6 +1,30 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, targeted GTX 1070 ports)
+## Latest checkpoint (2026-12-14, GPU readback and presentation)
+
+Validated source revision 2bec902bcb348aca417e814f77f34f36eef7d6c7:
+Windows passed 675 GPU library tests (50 ignored) and the offline release
+check with diagnostics. MeshEmu, Balanced, and the separate experimental
+NoMesh option remain unchanged.
+
+- The readback registry retires overlapping writers outside the registry
+  lock. It reserves their address ranges while they finish, then rechecks
+  overlaps and the replacement baseline before publication.
+- Deferred texture readback validates source and destination row spans.
+  A failed middle row no longer prevents a later valid row from being
+  copied, and the test checks a retry after the page is available again.
+- Presentation accounting counts accepted DXGI S_OK Presents; MVFG
+  generation counters join the other backends in diagnostics. The shown
+  counter remains a software estimate, not verified display scanout.
+
+The larger exploratory GTX 1070 tree 41a4a3c passed 33 targeted checks,
+including D3D12 readback, and a separate two-queue MeshEmu fixture matched
+120 out of 120 counted draw results. Neither the experimental SOURCE width
+nor the sampler, heap-gap, cache, or frame-skipping experiments were
+promoted. Existing desktop binaries, title files, settings, and save data
+were left intact. Do not start the title or its GUI launcher.
+
+## Previous checkpoint (2026-12-14, targeted GTX 1070 ports)
 
 Validated source revision: 461226f73fb4f13054469e0a93adb9e1bffdc795,
 based on 390c107. Keep MeshEmu and Balanced as defaults; NoMesh stays
