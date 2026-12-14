@@ -267,6 +267,18 @@ try {
     Invoke-Selection $chooseMesh 'NoMesh manifest found in MeshEmu'
     Invoke-Selection $chooseMesh 'NoMesh manifest found in MeshEmu' -Prepare
     Remove-Item -LiteralPath (Join-Path $mesh 'nomesh-manifest.json')
+
+    # All staged hashes still match after a stale driver variant is left
+    # behind. Only the runtime copy should block NoMesh, not the warm cache.
+    $variant = 'nvidia-od/heap-2097152/0123456789abcdef.compute.dxil'
+    $orphan = "shader-replace/$variant"
+    Set-FixtureFile $nomesh "cache/shaders/$variant" 'warm cache'
+    Set-FixtureFile $nomesh $orphan 'retired shader'
+    $reason = [regex]::Escape("NoMesh manifest does not cover: $orphan")
+    Invoke-Selection $chooseNoMesh $reason
+    Invoke-Selection $chooseNoMesh $reason -Prepare
+    [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh -Configured)
+    Remove-Item -LiteralPath (Join-Path $nomesh $orphan)
     foreach ($prepare in $false, $true) {
         [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh -Configured -Prepare:$prepare)
         [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh -Prepare:$prepare)
