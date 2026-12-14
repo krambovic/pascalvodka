@@ -123,6 +123,68 @@ fn drain_active_signals(fence: &Fence) {
     }
 }
 
+/// Blocking callers have no event handle. Keep their completion under the
+/// same lock as event selection; a later signal may lower the fence again.
+enum NullWait {
+    Vacant,
+    Pending(u64),
+    Reached,
+}
+
+#[derive(Default)]
+struct Waiters {
+    events: Vec<(u64, usize)>,
+    // Indices stay valid across growth. Reuse holes without moving a live
+    // slot, and keep the allocation for the next blocking wait.
+    blocking: Vec<NullWait>,
+}
+
+impl Waiters {
+    fn register(&mut self, value: u64) -> usize {
+        let slot = self.blocking.iter().position(|w| matches!(w, NullWait::Vacant));
+        if let Some(i) = slot {
+            self.blocking[i] = NullWait::Pending(value);
+            i
+        } else {
+            self.blocking.push(NullWait::Pending(value));
+            self.blocking.len() - 1
+        }
+    }
+
+    fn retire(&mut self, slot: usize) {
+        self.blocking[slot] = NullWait::Vacant;
+        while matches!(self.blocking.last(), Some(NullWait::Vacant)) {
+            self.blocking.pop();
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.events.len() + self.blocking.iter().filter(|w| !matches!(w, NullWait::Vacant)).count()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.blocking.is_empty()
+    }
+}
+
+/// Retire the slot even if settle unwinds. Normal completion retires it
+/// while still holding the lock from the final check.
+struct NullRegistration<'a> {
+    fence: &'a Fence,
+    slot: usize,
+    active: bool,
+}
+
+impl Drop for NullRegistration<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.fence.waiters.lock().unwrap_or_else(|e| e.into_inner()).retire(self.slot);
+        }
+    }
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
@@ -139,7 +201,7 @@ struct Fence {
     /// fence rewinds cannot wake a waiter registered after a rewind.
     /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
     /// unless TLS is already tearing down).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    waiters: Mutex<Waiters>,
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
@@ -163,7 +225,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         rewind_seq: AtomicU64::new(0),
-        waiters: Mutex::new(Vec::new()),
+        waiters: Mutex::new(Waiters::default()),
         changed: Condvar::new(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
@@ -312,23 +374,27 @@ impl Fence {
                 return S_OK;
             }
         }
-        // If a rewind was observed (odd `seq0` or `rewind_seq` changed across
-        // the fast-path check), re-check under `waiters` before calling
-        // `settle` so a rewind that still leaves `value` reached (e.g. `9 -> 3`
-        // while waiting for `2`) returns `S_OK` without needlessly settling.
-        if (seq0 & 1) != 0 || self.rewind_seq.load(Ordering::Acquire) != seq0 {
-            let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        // The locked recheck and registration are indivisible with respect
+        // to set(). Register before settle: a single landing can reach the
+        // target and rewind it before this thread checks the fence again.
+        let mut registration = {
+            let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
             if self.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
-            drop(waiters);
-        }
+            NullRegistration { fence: self, slot: waiters.register(value), active: true }
+        };
         settle();
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        let _waiters = self
+        let mut waiters = self
             .changed
-            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+            .wait_while(waiters, |w| {
+                !matches!(w.blocking[registration.slot], NullWait::Reached)
+                    && self.value.load(Ordering::Acquire) < value
+            })
             .unwrap_or_else(|e| e.into_inner());
+        waiters.retire(registration.slot);
+        registration.active = false;
         S_OK
     }
 }
@@ -385,7 +451,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
         return S_OK;
     }
-    waiters.as_mut().unwrap().push((value, event as usize));
+    waiters.as_mut().unwrap().events.push((value, event as usize));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -416,7 +482,13 @@ pub(crate) fn set(this: This, value: u64) {
         fence.value.store(value, Ordering::Release);
         wake_address((&raw const fence.value).cast());
         {
-            let list = waiters.as_mut().unwrap();
+            let pending = waiters.as_mut().unwrap();
+            for slot in &mut pending.blocking {
+                if matches!(slot, NullWait::Pending(target) if *target <= value) {
+                    *slot = NullWait::Reached;
+                }
+            }
+            let list = &mut pending.events;
             if !list.is_empty() {
                 list.retain(|&(wanted, event)| {
                     let reached = wanted <= value;
@@ -751,6 +823,36 @@ mod tests {
         assert_eq!(entered, Ok(None));
         assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
         assert_eq!(recv.try_recv(), Ok(Some(S_OK)));
+    }
+
+    #[test]
+    fn null_event_reuses_a_slot_without_sharing_its_completion() {
+        let f = TestFence::new(0);
+        let state = fence(f.ptr());
+        let (first, later) = {
+            let mut w = state.waiters.lock().unwrap();
+            (w.register(8), w.register(10))
+        };
+        set(f.ptr(), 9);
+        set(f.ptr(), 3);
+        let next = {
+            let mut w = state.waiters.lock().unwrap();
+            assert!(matches!(w.blocking[first], NullWait::Reached));
+            assert!(matches!(w.blocking[later], NullWait::Pending(10)));
+            w.retire(first);
+            let next = w.register(8);
+            assert_eq!(next, first);
+            assert!(matches!(w.blocking[next], NullWait::Pending(8)));
+            next
+        };
+        // Abandon one registration as on unwind. The other index stays live.
+        drop(NullRegistration { fence: state, slot: next, active: true });
+        set(f.ptr(), 10);
+        let mut w = state.waiters.lock().unwrap();
+        assert_eq!(w.len(), 1);
+        assert!(matches!(w.blocking[later], NullWait::Reached));
+        w.retire(later);
+        assert!(w.is_empty());
     }
 
     #[test]
