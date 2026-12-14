@@ -897,6 +897,7 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    const COMPUTE_TAG: &str = " (compute queue)";
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -910,7 +911,7 @@ pub(crate) fn report() {
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
-        let tag = ["", " (compute queue)"][queue];
+        let tag = ["", COMPUTE_TAG][queue];
         for (name, s) in &sums {
             if name == MESH_CONVERSION {
                 conversion_ms += ms(s.ticks) / frames;
@@ -973,14 +974,20 @@ pub(crate) fn report() {
         std::env::var("LARP_CARD_TIMES").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 40).unwrap_or(40)
     });
     // The card's time by kind of work, over every kind (not only the heaviest).
+    // Without a shader-name entry, program() emits a bare stage and 16-digit hash.
+    let bare = |text: &str, prefix: &str| {
+        text.strip_prefix(prefix).is_some_and(|hash| hash.len() == 16 && hash.as_bytes().iter().all(u8::is_ascii_hexdigit))
+    };
     let mut kinds = [0.0f64; 6];
     for (ms, _, _, name) in &all {
         if name.starts_with(BETWEEN) {
             continue;
         }
-        let i = if let Some(rest) = name.strip_prefix(DRAWS) {
-            if rest.contains("[mesh ") { 0 } else { 1 }
-        } else if name.contains("[compute ") || name.starts_with("dispatches") {
+        let programs = name.strip_suffix(COMPUTE_TAG).unwrap_or(name);
+        let i = if let Some(rest) = programs.strip_prefix(DRAWS) {
+            let first = rest.split_once(" + ").map_or(rest, |(first, _)| first);
+            if rest.contains("[mesh ") || (bare(first, "mesh ") && !rest.contains("[vertex ")) { 0 } else { 1 }
+        } else if name.contains("[compute ") || name.starts_with("dispatches") || bare(programs, "compute ") {
             2
         } else if name.starts_with("layer") {
             3
