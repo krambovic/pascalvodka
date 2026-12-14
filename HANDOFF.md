@@ -1,6 +1,11 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, separate Play readiness from shader preparation)
+## Latest checkpoint (2026-12-14, clarify safe side-by-side updates and rollback)
+
+- README explains that a new MeshEmu version needs a separate parent folder and a freshly prepared launcher-config.json. The absolute paths in an old JSON can still direct a new launcher opened by itself to the previous copy. The selector detects this mismatch without rewriting that file. Returning to the previous version means choosing its original Root, not only changing Renderer.
+- This is a source review and a documentation-only change. The configured core executable determines the updater's target; no rollback, updater, game or real installation was opened or changed. 750 library tests passed, 68 were ignored; offline release diagnostics checked. No distribution or configuration shipped.
+
+## Previous checkpoint (2026-12-14, separate Play readiness from shader preparation)
 
 - The launcher now distinguishes missing optional settings from invalid configured paths. The Play page gives the existing Browse/Clear actions when a configured bindings file or shader path is invalid. Picking a restored path again runs the existing check without writing settings.
 - Prepare Shaders requires the game, core and cache paths and a valid shader override only if configured. Invalid bindings or data paths do not disable preparation; progress and Cancel stay available. The previously existing startup scan is reused. FSR, presets, backend validation and game configuration were not changed.
