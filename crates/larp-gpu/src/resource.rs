@@ -922,7 +922,7 @@ fn t1_bc1_array_base_offset_query_only() {
         let aligned = base.next_multiple_of(512);
         let relative = ([base, base + 512], 800u64);
         let absolute = ([aligned, aligned + 512], 800 + (aligned - base));
-        let label = |value| match value {
+        let label = |value: ([u64; 2], u64)| match value {
             v if v == relative && v == absolute => "both",
             v if v == relative => "relative",
             v if v == absolute => "absolute",
