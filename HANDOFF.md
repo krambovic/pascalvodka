@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, reuse first bounded pin buffer)
+## Latest checkpoint (2026-12-14, reject empty MeshEmu proxy)
+
+- The installer check refuses an empty or unreadable local MeshEmu d3d12.dll in both file-only and full modes. A different nonzero length is still informational, not file authentication. The selector still defaults to MeshEmu and never silently switches to the adjacent NoMesh variant.
+- Both Windows PowerShell 5.1 and PowerShell 7 reproduced the old successful exit on a zero-byte fake DLL, then passed 11 install checks and 71 selector checks on inert fixtures. 711 GPU-library unit cases passed (64 ignored), and the offline release diagnostics check passed.
+- No installed files, game, launcher, or renderer profile were opened or changed.
+
+## Previous checkpoint (2026-12-14, reuse first bounded pin buffer)
 
 - The thin command-recording front adopts its first nonempty pin vector only when the destination owns no allocation and the incoming capacity is at most 128 entries. Other buffers are appended as before. Pin ordering, duplicates, publication, and reference lifetime are unchanged.
 - Windows: 711 GPU-library unit tests passed (64 ignored), the offline diagnostics release check passed, and both pin cases plus six scheduling tests passed in the isolated candidate. Three paired standalone CPU-vector runs showed less CPU work (e.g. roughly 245–247 to 190–195 ns for eight draws worth of synthetic integer pins); no rendering, COM workload, or whole-game FPS was measured.
