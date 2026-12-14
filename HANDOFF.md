@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, correct upload cancellation and optional pacing)
+## Latest checkpoint (2026-12-14, clarify cache roots and separate queue diagnostics)
+
+- Launcher copy calls cacheDir the cache root, not its shaders subfolder; MeshEmu and NoMesh still keep separate caches. The current launcher source passed TypeScript no-output checking in isolation. No path, setting or default was altered.
+- Opt-in submit-ahead diagnostics stop the list-taking clock before enqueue. Waiting for room and a possible inline submission no longer overlap that field. Existing output format, queue behavior, frame samples and settings are unchanged. In a separate native Rust fake-clock fixture, 5 of 10 baseline cases already passed; all 10 passed with the correction. This is diagnostic correctness, not a performance improvement.
+- Inert package coverage now confirms that a redirected shader root is rejected without enumeration, even in a bracketed non-ASCII path; the same normal directory passes. Sixteen checks passed in each of Windows PowerShell 5.1 and 7. No actual junction, installer or executable was used by this test.
+- Selected source: 732 library tests passed, zero failed, 68 ignored; offline release diagnostics check passed. The game, GUI and installed package were untouched.
+
+## Previous checkpoint (2026-12-14, correct upload cancellation and optional pacing)
 
 - A texture worker's pending queue charge now survives the Reading-to-Read transition and is returned exactly once on cancellation. Released work cannot charge the next batch; the original 256 MiB admission bound, oversized-first rule, drain behavior and lock order remain. An independent native Rust model failed the same two old accounting cases and passed all four after the fix; three integrated CPU tests passed. No device I/O or actual streaming measurements.
 - The opt-in plain-present FPS cap keeps the original deadline if the thread is delayed before it starts waiting. The guest clock, enabled settings and wake rebase are unchanged. Five integrated CPU tests passed. Fake-clock replays are evidence about the calculation, not about actual Windows wait time or FPS.
