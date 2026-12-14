@@ -187,7 +187,9 @@ if ($null -eq $shader) { throw "$Renderer missing shader-replace/*.dxil" }
 $null = Assert-Item $shader.FullName $false
 $cache = Join-Path $runtime 'cache'
 $data = Join-Path $runtime 'data'
-$writableRoots = @($cache, $data)
+# Both cores use cache_subdir("shaders"). Check the parent before this
+# fixed child: even an ordinary cache directory can contain a junction.
+$writableRoots = @($cache, $data, (Join-Path $cache 'shaders'))
 # The single-title MeshEmu launcher also checks this fixed directory
 # (launcher/src-tauri/src/config.rs::data_dir). Never enumerate its contents.
 if (-not $experimental) { $writableRoots += (Join-Path $data '7952987A') }

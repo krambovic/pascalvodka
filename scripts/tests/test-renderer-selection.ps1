@@ -197,7 +197,13 @@ try {
     foreach ($selection in $chooseMesh, $chooseNoMesh) {
         $isMesh = $selection.Renderer -eq 'MeshEmu'
         $dir = if ($isMesh) { $mesh } else { $nomesh }
-        foreach ($leaf in 'cache', 'data') {
+        # The parent alone is not enough: shader translation opens this child.
+        Set-FixtureFile $dir 'cache\shaders' 'not a directory'
+        Invoke-Selection $selection 'unexpected file type: .*cache[\\/]shaders'
+        Invoke-Selection $selection 'unexpected file type: .*cache[\\/]shaders' -Prepare
+        Remove-Item -LiteralPath (Join-Path $dir 'cache\shaders')
+        [void](Assert-Plan $selection $selection.Renderer $dir) # empty parent
+        foreach ($leaf in 'cache', 'data', 'cache\shaders') {
             $marker = "$leaf\.larp-root"
             Set-FixtureFile $dir $marker ''
             Invoke-Selection $selection 'source tree'
@@ -206,6 +212,7 @@ try {
             else { [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh) }
             Remove-Item -LiteralPath (Join-Path $dir $marker) -Force
         }
+        [void](Assert-Plan $selection $selection.Renderer $dir) # empty shader directory
     }
 
     # A regular file in place of the launcher's title directory must block
