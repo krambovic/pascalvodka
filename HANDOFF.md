@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, reject empty MeshEmu proxy)
+## Latest checkpoint (2026-12-14, report geometry on resource-local grids)
+
+- The optional geometry diagnostic now counts prospective 64 KiB, 256 KiB, 1 MiB and 4 MiB chunks from each buffer's start, like sparse spans. Misaligned absolute reservations no longer add or hide a modeled chunk. This is not a change to allocations, resource lifetime or actual VRAM consumption.
+- Three diagnostics CPU fixtures passed on Windows (shifted base in both directions, separate/large resources, and replacement boundary). 711 plain GPU-library unit cases passed (64 ignored), and the offline release diagnostics check passed.
+- No game/launcher was opened. Existing installation, package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, reject empty MeshEmu proxy)
 
 - The installer check refuses an empty or unreadable local MeshEmu d3d12.dll in both file-only and full modes. A different nonzero length is still informational, not file authentication. The selector still defaults to MeshEmu and never silently switches to the adjacent NoMesh variant.
 - Both Windows PowerShell 5.1 and PowerShell 7 reproduced the old successful exit on a zero-byte fake DLL, then passed 11 install checks and 71 selector checks on inert fixtures. 711 GPU-library unit cases passed (64 ignored), and the offline release diagnostics check passed.
