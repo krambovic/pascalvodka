@@ -129,6 +129,26 @@ class ReportTest(unittest.TestCase):
         self.invoke(2, root="Private")
         self.invoke(2, root=self.root / ".." / self.root.name)
 
+    def test_conflicting_pins_cannot_be_shadowed_by_matching_ones(self):
+        proxy = self.root / "d3d12.dll"
+        proxy.write_bytes(b"proxy")
+        core, gui, dll = (hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.core, self.gui, proxy))
+        for extra in (
+            ("--expected-sha256", gui, core, "--expected-sha256", core, gui),
+            ("--expected-proxy-sha256", "0" * 64, "--expected-proxy-sha256=" + dll),
+        ):
+            with self.subTest(extra[0]):
+                result = self.invoke(2, *extra)
+                self.assertEqual(result["reason"], "invalid-arguments")
+                self.assertNotIn("core", result)
+
+    def test_repeated_options_fail_before_file_checks(self):
+        with patch.object(Path, "lstat", side_effect=AssertionError):
+            for extra in (("--root", "Private"), ("--expected-commit", "b" * 40),
+                          ("--expected-proxy-sha256", "a" * 64) * 2):
+                with self.subTest(extra[0]):
+                    self.assertEqual(self.invoke(2, *extra)["reason"], "invalid-arguments")
+
     def test_unavailable_or_ambiguous_not_reported_as_mismatch(self):
         self.gui.unlink()
         self.assertEqual(self.invoke(2)["pair"], "unknown")

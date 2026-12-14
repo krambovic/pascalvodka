@@ -5,6 +5,7 @@ Run from a trusted checkout against a stationary, trusted local directory:
 Optionally add --expected-sha256 CORE_SHA256 LAUNCHER_SHA256 from a trusted build.
 Only --expected-proxy-sha256 HEX compares the adjacent d3d12.dll to that
 trusted digest (proxyHash in the report). It checks bytes, not DLL validity.
+Supply each option at most once. Repeated options fail before file checks.
 Each file is read twice (128 MiB per file per pass). This tests consistency,
 not an atomic snapshot of the pair or protection against concurrent writers.
 Exit 0: stamps agree with the commit prefix and any supplied hashes match;
@@ -34,6 +35,14 @@ class Unknown(Exception):
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Unknown("invalid-arguments")
+
+
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        # Never let a later argument silently replace the target or a trusted pin.
+        if getattr(namespace, self.dest, None) is not None:
+            raise Unknown("invalid-arguments")
+        setattr(namespace, self.dest, values)
 
 
 def checked_stat(path, directory=False):
@@ -160,10 +169,10 @@ def report(args):
 
 def main(argv=None):
     parser = Parser(prog="portable-report.py", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--root", required=True)
-    parser.add_argument("--expected-commit", required=True)
-    parser.add_argument("--expected-sha256", nargs=2, metavar=("CORE", "LAUNCHER"))
-    parser.add_argument("--expected-proxy-sha256", metavar="HEX")
+    parser.add_argument("--root", action=Once, required=True)
+    parser.add_argument("--expected-commit", action=Once, required=True)
+    parser.add_argument("--expected-sha256", action=Once, nargs=2, metavar=("CORE", "LAUNCHER"))
+    parser.add_argument("--expected-proxy-sha256", action=Once, metavar="HEX")
     args = None
     try:
         args = parser.parse_args(argv)
