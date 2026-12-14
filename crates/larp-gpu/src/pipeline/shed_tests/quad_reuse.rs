@@ -1,10 +1,13 @@
-//! No device or title input: synthetic output signatures for the real
-//! quad-mask pixel generator.
+//! CPU checks use synthetic output signatures. The separate ignored Pascal
+//! test turns those layouts into executable shaders. Neither uses title data.
 use super::*;
 use std::cell::Cell;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX,
 };
+
+#[cfg(windows)]
+mod pascal;
 
 fn position_output() -> Vec<u8> {
     let mut bytes = b"DXBC".to_vec();
