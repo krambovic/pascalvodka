@@ -552,18 +552,55 @@ pub(crate) struct Part {
     pub(crate) rows: u32,
 }
 
+impl Part {
+    /// What Layout::detile writes, ending at the last active element. The
+    /// upload cut need not include the last row's trailing pitch padding.
+    fn upload_range(&self, layout: &larp_formats::texture::Layout, total: u64) -> Option<std::ops::Range<usize>> {
+        let m = layout.mips.get(self.mip as usize)?;
+        let f = self.footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let active = (m.width as usize).checked_mul(layout.desc.element_bytes as usize)?;
+        if active > pitch || m.height > self.rows || m.depth > f.Depth {
+            return None;
+        }
+        let stride = pitch.checked_mul(self.rows as usize)?;
+        let z = (m.depth.checked_sub(1)? as usize).checked_mul(stride)?;
+        let y = (m.height.checked_sub(1)? as usize).checked_mul(pitch)?;
+        let start = usize::try_from(self.footprint.Offset).ok()?;
+        let end = start.checked_add(z)?.checked_add(y)?.checked_add(active)?;
+        (end <= isize::MAX as usize && (end as u64) <= total).then_some(start..end)
+    }
+}
+
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
-/// reach) into upload memory at `data`. False if one could not be detiled
-/// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+/// reach) into the `total` bytes of the upload cut at `data`. False if one
+/// could not be detiled (said once).
+pub(crate) fn detile_into(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    data: *mut u8,
+    total: u64,
+    parts: &[Part],
+) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    let checked = |p: &Part| {
+        let range = p.upload_range(layout, total);
+        if range.is_none() {
+            once!(mip = p.mip, slice = p.slice, total, "texture of a title event does not fit its upload cut");
+        }
+        range
+    };
+    // The loop checks the first part before writing. Preflight the others
+    // too, without allocating a vector of ranges or doubling single-part work.
+    if parts.iter().skip(1).any(|p| checked(p).is_none()) {
+        return false;
+    }
     for p in parts {
-        let f = p.footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
-        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
+        let Some(range) = checked(p) else { return false };
+        let pitch = p.footprint.Footprint.RowPitch as usize;
+        // SAFETY: the caller supplies the mapped cut; the range lies in it.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(range.start), range.len()) };
         if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
@@ -571,6 +608,9 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
     }
     true
 }
+
+#[cfg(test)]
+mod detile_upload_tests;
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).

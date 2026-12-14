@@ -1739,7 +1739,7 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(&r, bytes, data, total, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
