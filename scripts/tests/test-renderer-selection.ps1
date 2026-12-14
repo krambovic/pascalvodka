@@ -202,6 +202,14 @@ try {
         }
     }
 
+    # A regular file in place of the launcher's title directory must block
+    # first-time preparation before any portable profile is published.
+    $slot = 'data/7952987A'
+    Set-FixtureFile $mesh $slot 'not a directory'
+    Invoke-Selection $chooseMesh 'unexpected file type: .*7952987A'
+    Invoke-Selection $chooseMesh 'unexpected file type: .*7952987A' -Prepare
+    Remove-Item -LiteralPath (Join-Path $mesh $slot)
+
     # Switching with warm caches must not merge, relocate or clear either backend.
     Set-FixtureFile $mesh 'cache/shaders/warm' 'MeshEmu cache'
     Set-FixtureFile $nomesh 'cache/shaders/warm' 'NoMesh cache'
@@ -282,6 +290,27 @@ try {
     foreach ($prepare in $false, $true) {
         [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh -Configured -Prepare:$prepare)
         [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh -Prepare:$prepare)
+    }
+
+    # Resolve a relative installation root against the caller, not the script.
+    # The warm custom profile is read-only and must survive both outcomes.
+    $profileFile = [IO.FileInfo]::new($default.ConfigPath)
+    Push-Location -LiteralPath $fixture
+    try {
+        $profileFile.IsReadOnly = $true
+        $relativeMesh = @{ Root = '.\stable release'; Renderer = 'MeshEmu' }
+        Set-FixtureFile $mesh "$slot/.larp-root" ''
+        Invoke-Selection $relativeMesh 'source tree'
+        Invoke-Selection $relativeMesh 'source tree' -Prepare
+        [void](Assert-Plan @{ Root = '.\stable release'; Renderer = 'NoMesh' } 'NoMesh' $nomesh)
+        Remove-Item -LiteralPath (Join-Path $mesh "$slot/.larp-root") -Force
+        [void](Assert-Plan $relativeMesh 'MeshEmu' $mesh -Configured)
+        [void](Assert-Plan $relativeMesh 'MeshEmu' $mesh -Configured -Prepare)
+        $profileFile.Refresh()
+        if (!$profileFile.IsReadOnly) { throw 'Selector changed the profile attributes.' }
+    } finally {
+        Pop-Location
+        $profileFile.IsReadOnly = $false
     }
     foreach ($key in $oldEnv.Keys) {
         if ([Environment]::GetEnvironmentVariable($key) -cne (Join-Path $root "foreign\$key")) {

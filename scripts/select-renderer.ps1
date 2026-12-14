@@ -177,7 +177,11 @@ if ($null -eq $shader) { throw "$Renderer missing shader-replace/*.dxil" }
 $null = Assert-Item $shader.FullName $false
 $cache = Join-Path $runtime 'cache'
 $data = Join-Path $runtime 'data'
-foreach ($path in $cache, $data) {
+$writableRoots = @($cache, $data)
+# The single-title MeshEmu launcher also checks this fixed directory
+# (launcher/src-tauri/src/config.rs::data_dir). Never enumerate its contents.
+if (-not $experimental) { $writableRoots += (Join-Path $data '7952987A') }
+foreach ($path in $writableRoots) {
     if (Test-Path -LiteralPath $path) {
         $null = Assert-Item $path $true
         # A writable root can itself be a source tree below the checked runtime.
