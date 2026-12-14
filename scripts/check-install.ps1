@@ -26,7 +26,8 @@ if (Test-Path -LiteralPath (Join-Path $root 'vodka.exe') -PathType Leaf) { Pass 
 $proxy = Join-Path $root 'd3d12.dll'
 if (Test-Path -LiteralPath $proxy -PathType Leaf) {
     $len = (Get-Item -LiteralPath $proxy).Length
-    if ($len -eq 698880) { Pass ("d3d12.dll (mesh proxy, " + $len + " bytes)") }
+    if (-not $len) { Fail 'd3d12.dll (empty or unavailable mesh proxy)' 're-extract the release ZIP' }
+    elseif ($len -eq 698880) { Pass ("d3d12.dll (mesh proxy, " + $len + " bytes)") }
     else { Info ("d3d12.dll is " + $len + " bytes, expected 698880 - probably a different pack version") }
 } else {
     Fail 'd3d12.dll beside vodka.exe (mesh-shader proxy)' 're-extract the release ZIP; without it the world renders almost empty'

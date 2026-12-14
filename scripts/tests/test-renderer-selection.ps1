@@ -175,6 +175,12 @@ try {
     [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh)
     Set-FixtureFile $mesh 'vodka.exe' 'MeshEmu vodka.exe'
 
+    Set-FixtureFile $mesh 'd3d12.dll' ''
+    Invoke-Selection @{} 'MeshEmu empty file: .*d3d12\.dll'
+    Invoke-Selection $chooseMesh 'MeshEmu empty file: .*d3d12\.dll' -Prepare
+    [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh)
+    Set-FixtureFile $mesh 'd3d12.dll' 'MeshEmu d3d12.dll'
+
     foreach ($file in 'd3d12.dll', 'tools/meshemu-conv.exe', 'vodka-launcher.exe', 'launcher-config.json') {
         Set-FixtureFile $nomesh $file 'wrong proxy'
         Invoke-Selection $chooseNoMesh 'proxy|meshemu|launcher'

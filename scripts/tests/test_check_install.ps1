@@ -46,11 +46,17 @@ try {
     Assert-Check 1 '[MISS] fsr\amd_fidelityfx_upscaler_dx12.dll'
     Add-File 'fsr\amd_fidelityfx_upscaler_dx12.dll'
     Assert-Check 0 'All checks passed'
+    # A truncated proxy is not merely a different pack version.
+    [IO.File]::WriteAllText((Join-Path $root 'd3d12.dll'), '')
+    Assert-Check 1 '[MISS] d3d12.dll (empty or unavailable mesh proxy)' -PortableOnly
+    Assert-Check 1 '[MISS] d3d12.dll (empty or unavailable mesh proxy)'
+    Add-File 'd3d12.dll'
+    Assert-Check 0 'probably a different pack version' -PortableOnly
     Assert-Check 1 'game not found:' -GameExe (Join-Path $root 'missing.exe')
     Remove-Item -LiteralPath (Join-Path $root 'tools\meshemu-conv.exe')
     Assert-Check 1 '[MISS] tools\meshemu-conv.exe' -PortableOnly
     Assert-Check 1 '[MISS] tools\meshemu-conv.exe'
-    Write-Host 'Install checker: 8 cases passed.'
+    Write-Host 'Install checker: 11 cases passed.'
 } finally {
     $env:PASCALVODKA_GAME = $previousGame
     $env:LARP_AGILITY = $previousAgility
