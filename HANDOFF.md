@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, reuse one CPU job vector per MeshEmu thread)
+## Latest checkpoint (2026-12-14, optional read-only portable version report)
+
+- Validated source 38bad304b0636cedb2cb457cd229642a394e51ff. Windows GPU library 707 passed, 63 ignored, zero failures; offline release diagnostics check passed.
+- From the trusted source checkout, scripts/portable-report.py can compare explicitly supplied local MeshEmu copies of vodka.exe and vodka-launcher.exe without executing them. It compares full embedded build stamps, a supplied commit prefix, and optionally trusted reference SHA-256 values. Matching stamps alone do not authenticate the binaries or prove launch readiness. No automatic discovery, configuration changes or package workflow changes.
+- Nine synthetic Windows unit tests and three inert CLI cases validated match, modified hashes and unknown input. The existing user installation was not read by this tool, altered or started.
+
+## Previous checkpoint (2026-12-14, reuse one CPU job vector per MeshEmu thread)
 
 - Validated source 9e8beb986b114c49e22aa7c5641bb54f6bd30989. Windows GPU library 707 passed, 63 ignored, zero failures; offline release diagnostics check passed.
 - Reuse one cleared and capped CPU Vec of jobs per thread. No GPU address, resource, list, fence ticket or COM hold persists in the spare. The restored buffer starts with no entries or lookup links; simultaneous nested records own separate vectors.
