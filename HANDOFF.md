@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, optional read-only portable version report)
+## Latest checkpoint (2026-12-14, retain completed fence waits across rewinds)
+
+- Validated source caa5fb69ca3bd1a8916b8486182660c1c79a4fa1. Windows GPU library 709 passed, 63 ignored, zero failures; offline release diagnostics check passed.
+- A blocking null-event fence wait now registers before settling submitted work and remembers its own completion under the existing waiter lock. The 0 to 9 to 3 sequence satisfies an already pending wait for 8; a new wait for 8 after the rewind sees 3 and still waits. No global maximum, queue order or existing fast path replacement.
+- The old implementation reproducibly timed out in the bounded CPU test, which released and joined the blocked thread before exiting. The fixed version used a separately compiled test executable with the new sentinel confirmed, and passed all 14 fence tests, including non-null events, concurrent rewinds and slot reuse. The synthetic sequence did not require a GPU submission, driver error or game hang. Cost limited to slow waits: reserved slots under the same lock, reused, and an added vector header per fence.
+- No title, GUI, installed file, driver, quality default, Gemini or binary release touched.
+
+## Previous checkpoint (2026-12-14, optional read-only portable version report)
 
 - Validated source 38bad304b0636cedb2cb457cd229642a394e51ff. Windows GPU library 707 passed, 63 ignored, zero failures; offline release diagnostics check passed.
 - From the trusted source checkout, scripts/portable-report.py can compare explicitly supplied local MeshEmu copies of vodka.exe and vodka-launcher.exe without executing them. It compares full embedded build stamps, a supplied commit prefix, and optionally trusted reference SHA-256 values. Matching stamps alone do not authenticate the binaries or prove launch readiness. No automatic discovery, configuration changes or package workflow changes.
