@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, stream small shader source candidates during offline preparation)
+## Latest checkpoint (2026-12-14, keep short sparse tile runs in the scratch buffer)
+
+- The temporary sparse tile coalescer keeps up to four output runs inline and grows normally when necessary. Sorting, exact runs, mapping order, D3D12 argument arrays, resource ownership, and budgets do not change.
+- Two integrated CPU cases passed. The standalone optimized CPU excerpt matched all 14 cases with 12 -> 4 heap-backed finished scratch lists and repeated seven-block ABBA timings over 12 input patterns three times. For one mapped run the isolated timing was about 47–48 -> 6 ns per group; spill cases also improved in this fixture. These are isolated vector operations, not D3D12, frame time, or FPS.
+- 721 plain GPU-library tests passed (66 ignored), and the offline release diagnostics check passed. The game, launcher, installed package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, stream small shader source candidates during offline preparation)
 
 - Small files up to one MiB no longer build a temporary list of shader sources. Keep the same file reads, packed-first then raw byte order, recognized formats and downstream de-duplication, while respecting the consumer's first refusal before parsing additional entries. The existing windowed scan shares the visitor without changing its ranges.
 - Two exact Windows CPU-only test cases exercised every short-output prefix, both packed and raw sources, damaged packed data, and the previous queue probe controls. 720 plain GPU-library tests passed (65 ignored) along with the offline release diagnostics check. This removes temporary storage, not a measured game or preparation time gain.
