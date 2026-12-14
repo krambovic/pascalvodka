@@ -765,6 +765,19 @@ mod sampler {
         }
     }
 
+    /// Upper middle of the graph's last (at most GRAPH) frame times.
+    fn graph_median(times: &VecDeque<f32>) -> f32 {
+        let n = times.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let mut scratch = [0.0; GRAPH];
+        let (first, second) = times.as_slices();
+        scratch[..first.len()].copy_from_slice(first);
+        scratch[first.len()..n].copy_from_slice(second);
+        *scratch[..n].select_nth_unstable_by(n / 2, f32::total_cmp).1
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
@@ -823,9 +836,7 @@ mod sampler {
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let median = graph_median(&self.times);
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
@@ -950,6 +961,21 @@ mod sampler {
                     assert!(row.spans[0].text.len() < value.column as usize);
                     assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
                 }
+            }
+        }
+
+        #[test]
+        fn graph_median_matches_sorted_upper_middle_through_wraparound() {
+            let mut times = VecDeque::with_capacity(GRAPH + 1);
+            assert_eq!(graph_median(&times), 0.0);
+            for i in 0..3 * GRAPH {
+                times.push_back((i * 37 % 53) as f32 + 0.5);
+                if times.len() > GRAPH {
+                    times.pop_front();
+                }
+                let mut sorted: Vec<_> = times.iter().copied().collect();
+                sorted.sort_by(f32::total_cmp);
+                assert_eq!(graph_median(&times), sorted[sorted.len() / 2]);
             }
         }
 
