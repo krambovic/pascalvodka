@@ -191,8 +191,13 @@ $settings.DXC = $Dxc
 $settings.VODKA_BUILD_ID = $buildId
 Invoke-Tool $cargo $integration @('build','--offline','--locked','--release','--target',$triple,'-p','larp','--bin','vodka')
 $exe = Join-Path $settings.CARGO_TARGET_DIR "$triple\release\vodka.exe"
-$marker = "VODKA-BUILD-ID:$buildId;"
-if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe)).Contains($marker)) {
+# Match the selector before staging: identical stamps are fine, conflicting IDs are not.
+$binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+$ids = @([regex]::Matches($binary, 'VODKA-BUILD-ID:([A-Za-z0-9_.-]+);') |
+    ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+$binary = $null
+if ($ids.Count -gt 1) { throw 'NoMesh vodka.exe has conflicting build IDs.' }
+if ($ids.Count -eq 0 -or $ids[0] -cne $buildId) {
     throw 'The core does not carry the fresh NoMesh build ID.'
 }
 

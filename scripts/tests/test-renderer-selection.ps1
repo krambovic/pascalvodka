@@ -166,23 +166,57 @@ try {
     Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace($manifest.buildId, '2a724bba5099-20261214010001'))
     Invoke-Selection $chooseNoMesh 'NoMesh manifest buildId does not match vodka\.exe\.'
 
+    # Check a literal copy of the pre-stage guard against the same text files as the
+    # offline selector. Never load or execute code from the preparation script.
+    $buildGuard = {
+        $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+        $ids = @([regex]::Matches($binary, 'VODKA-BUILD-ID:([A-Za-z0-9_.-]+);') |
+            ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        $binary = $null
+        if ($ids.Count -gt 1) { throw 'NoMesh vodka.exe has conflicting build IDs.' }
+        if ($ids.Count -eq 0 -or $ids[0] -cne $buildId) {
+            throw 'The core does not carry the fresh NoMesh build ID.'
+        }
+    }
+    $prep = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\prepare-nomesh.ps1')) -replace '\r?\n[ \t]*', "`n"
+    $guard = $buildGuard.ToString().Trim() -replace '\r?\n[ \t]*', "`n"
+    $coreAt = $prep.IndexOf('$exe = Join-Path $settings.CARGO_TARGET_DIR', [StringComparison]::Ordinal)
+    $guardAt = $prep.IndexOf($guard, [StringComparison]::Ordinal)
+    $stageAt = $prep.IndexOf('$stage = Join-Path $renderers', [StringComparison]::Ordinal)
+    if ($coreAt -lt 0 -or $guardAt -le $coreAt -or $stageAt -le $guardAt) {
+        throw 'Review the offline NoMesh build guard before staging.'
+    }
+
     # Keep the digest correct for each text placeholder so the stamp check runs.
-    function Set-NoMeshCoreFixture([string]$Text) {
+    function Set-NoMeshCoreFixture([string]$Text, [string]$Expected = '') {
         Set-FixtureFile $nomesh 'vodka.exe' $Text
-        $hash = (Get-FileHash -LiteralPath (Join-Path $nomesh 'vodka.exe')).Hash
+        $exe = Join-Path $nomesh 'vodka.exe'
+        $buildId = $manifest.buildId
+        $failure = ''
+        try { & $buildGuard } catch { $failure = $_.Exception.Message }
+        if ($failure -cne $Expected) { throw "NoMesh build guard expected '$Expected', got '$failure'." }
+        $hash = (Get-FileHash -LiteralPath $exe).Hash
         Set-FixtureFile $nomesh 'nomesh-manifest.json' ($identity.Replace($manifest.files['vodka.exe'], $hash))
     }
     $stamp = $contents['vodka.exe']
-    Set-NoMeshCoreFixture 'unstamped placeholder'
+    $otherStamp = 'VODKA-BUILD-ID:2a724bba5099-20261214010001;'
+    $notFresh = 'The core does not carry the fresh NoMesh build ID.'
+    Set-NoMeshCoreFixture 'unstamped placeholder' $notFresh
     Invoke-Selection $chooseNoMesh 'NoMesh vodka\.exe has no recognized build ID\.'
-    Set-NoMeshCoreFixture ($stamp + 'VODKA-BUILD-ID:2a724bba5099-20261214010001;')
-    Invoke-Selection $chooseNoMesh 'NoMesh vodka\.exe has conflicting build IDs\.'
+    foreach ($text in $otherStamp, $stamp.ToUpperInvariant()) {
+        Set-NoMeshCoreFixture $text $notFresh
+        Invoke-Selection $chooseNoMesh 'NoMesh manifest buildId does not match vodka\.exe\.'
+    }
+    foreach ($text in ($stamp + $otherStamp), ($otherStamp + $stamp), ($stamp + $stamp.ToUpperInvariant()),
+        ($stamp + 'VODKA-BUILD-ID:old_7.v-1;')) {
+        Set-NoMeshCoreFixture $text 'NoMesh vodka.exe has conflicting build IDs.'
+        Invoke-Selection $chooseNoMesh 'NoMesh vodka\.exe has conflicting build IDs\.'
+    }
     Set-NoMeshCoreFixture ($stamp + $stamp)
     $repeated = Assert-Plan $chooseNoMesh 'NoMesh' $nomesh
     if ($repeated.BuildId -cne $manifest.buildId) { throw 'Identical stamps changed the selected build ID.' }
 
-    Set-FixtureFile $nomesh 'vodka.exe' $stamp
-    Set-FixtureFile $nomesh 'nomesh-manifest.json' $identity
+    Set-NoMeshCoreFixture $stamp
     $experimental = Assert-Plan $chooseNoMesh 'NoMesh' $nomesh
     [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh)
 
