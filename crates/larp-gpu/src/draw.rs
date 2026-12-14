@@ -1259,6 +1259,9 @@ struct UploadBlock {
     copy: Option<(ID3D12Resource, u64, u64)>,
 }
 
+#[cfg(test)]
+mod upload_view_tests;
+
 /// Root views bound inside a list's upload block, and their bytes, since
 /// the last report.
 #[cfg(feature = "diagnostics")]
@@ -3471,16 +3474,16 @@ impl State {
         }
     }
 
-    /// Whether `address` lies in a block the list handed out.
-    fn in_upload_block(&self, address: u64) -> bool {
-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
+    /// Keep the first hit for the bind. A miss may use a shadow; failure
+    /// to allocate scratch for an existing block must not do so for SRVs.
+    fn upload_block_at(&mut self, address: u64) -> Option<&mut UploadBlock> {
+        self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)
     }
 
     /// For a root view at `address` inside a block the list handed out:
     /// the address's offset and GPU address in the host list's upload
     /// memory. The list fills the bytes at submission, once per block.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+    fn upload_view(list: &HostList, block: &mut UploadBlock, address: u64) -> Option<(u64, u64)> {
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
@@ -4727,9 +4730,8 @@ impl State {
                     }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
-                    let block = (!self.upload_blocks.is_empty())
-                        .then(|| self.upload_view(list, address))
-                        .flatten()
+                    let block = self.upload_block_at(address)
+                        .and_then(|block| Self::upload_view(list, block, address))
                         .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
@@ -4906,8 +4908,8 @@ impl State {
         if crate::shadow::in_null_page(address) {
             return None;
         }
-        let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((offset, gpu)) = self.upload_view(list, address) else {
+        let (gpu, offset) = if let Some(block) = self.upload_block_at(address) {
+            let Some((offset, gpu)) = Self::upload_view(list, block, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
