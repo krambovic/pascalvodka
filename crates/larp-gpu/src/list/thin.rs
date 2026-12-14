@@ -583,6 +583,30 @@ impl RecordingTrace {
     }
 }
 
+/// External calls wait for a snapshot of the handed count, not for each
+/// intermediate chunk. On overlapping waits keep notifying as before until
+/// the group drains: either caller could leave first or time out.
+#[derive(Default)]
+struct ProgressWaiters {
+    count: usize,
+    target: u64,
+}
+
+impl ProgressWaiters {
+    fn enter(&mut self, target: u64) {
+        self.target = if self.count == 0 { target } else { 0 };
+        self.count += 1;
+    }
+
+    fn leave(&mut self) {
+        self.count -= 1;
+    }
+
+    fn needs_wake(&self, closed: bool, translated: u64, waiters: &std::sync::atomic::AtomicU32) -> bool {
+        (self.count != 0 && translated >= self.target) || (closed && waiters.load(Acquire) != 0)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     trace: Option<Box<RecordingTrace>>,
@@ -599,20 +623,18 @@ struct Inner {
     back: usize,
     /// External calls need intermediate progress. Submitters only need CLOSE.
     /// Registered and checked under the same lock as the translated count.
-    progress_waiters: usize,
+    progress: ProgressWaiters,
     /// That list was closed by the stream.
     closed: bool,
 }
 
 impl Inner {
-    fn needs_wake(&self, closed: bool, waiters: &std::sync::atomic::AtomicU32) -> bool {
-        self.progress_waiters != 0 || (closed && waiters.load(Acquire) != 0)
-    }
-
     /// Only advance these counters under the recording lock. With writers
     /// serialized, a release store publishes the new count to waiters.
-    fn advance(&mut self, count: &AtomicU64) {
-        count.store(count.load(Relaxed).wrapping_add(1), Release);
+    fn advance(&mut self, count: &AtomicU64) -> u64 {
+        let next = count.load(Relaxed).wrapping_add(1);
+        count.store(next, Release);
+        next
     }
 
     fn has_pending(&self) -> bool {
@@ -721,24 +743,24 @@ impl Recording {
                 return;
             }
             // A claim can race the worker that takes the next chunk.
-            self.wait_for_change(inner, whole, std::time::Duration::from_millis(2));
+            self.wait_for_change(inner, (!whole).then_some(target), std::time::Duration::from_millis(2));
         }
     }
 
     fn wait_for_change(
         &self,
         mut inner: std::sync::MutexGuard<'_, Inner>,
-        whole: bool,
+        progress_target: Option<u64>,
         timeout: std::time::Duration,
     ) -> bool {
-        if !whole {
-            inner.progress_waiters += 1;
+        if let Some(target) = progress_target {
+            inner.progress.enter(target);
         }
         self.waiters.fetch_add(1, AcqRel);
         let (mut inner, result) = self.moved.wait_timeout(inner, timeout).unwrap_or_else(|e| e.into_inner());
         self.waiters.fetch_sub(1, Release);
-        if !whole {
-            inner.progress_waiters -= 1;
+        if progress_target.is_some() {
+            inner.progress.leave();
         }
         !result.timed_out()
     }
@@ -772,11 +794,8 @@ impl Recording {
                         }
                     }
                     inner.finish_chunk(done_chunk);
-                    inner.advance(&self.translated);
-                    // Waking a submitter for each chunk makes it rescan a
-                    // batch that is still running. handoff() still checks
-                    // every waiter, including those waiting for CLOSE.
-                    let wake = inner.needs_wake(closed, &self.waiters);
+                    let translated = inner.advance(&self.translated);
+                    let wake = inner.progress.needs_wake(closed, translated, &self.waiters);
                     if closed {
                         inner.closed = true;
                         let kept = inner.take_finished();
@@ -804,7 +823,8 @@ impl Recording {
                         if worker
                             && completed.is_multiple_of(WORKER_QUANTUM)
                             && inner.has_pending()
-                            && !wake
+                            // Even a waiter below its target still prevents handoff.
+                            && inner.progress.count == 0
                             && !self.required.load(Acquire)
                             && SUBMITTING.load(Acquire) != 0
                             && let Ok(mut ready) = READY.try_lock()
@@ -1166,7 +1186,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                target.wait_for_change(inner, true, std::time::Duration::from_millis(1));
+                target.wait_for_change(inner, None, std::time::Duration::from_millis(1));
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
                     waits += 1;
@@ -2230,6 +2250,52 @@ mod pin_handoff_tests {
 }
 
 #[cfg(test)]
+mod progress_wake_tests {
+    use super::ProgressWaiters;
+    use std::sync::atomic::AtomicU32;
+
+    // Four completions, the last one CLOSE. Test notification decisions
+    // directly; OS wakeups can be spurious or coalesced.
+    fn mask(progress: &ProgressWaiters, whole: u32) -> [bool; 4] {
+        let total = AtomicU32::new(progress.count as u32 + whole);
+        [1, 2, 3, 4].map(|n| progress.needs_wake(n == 4, n, &total))
+    }
+
+    #[test]
+    fn idle_close_and_partial_targets() {
+        let mut progress = ProgressWaiters::default();
+        assert_eq!(mask(&progress, 0), [false; 4]);
+        assert_eq!(mask(&progress, 1), [false, false, false, true]);
+        progress.enter(1);
+        assert_eq!(mask(&progress, 1), [true; 4]);
+        progress.leave();
+        progress.enter(3);
+        for whole in [0, 1] {
+            assert_eq!(mask(&progress, whole), [false, false, true, true]);
+        }
+        progress.leave();
+        progress.enter(5);
+        assert_eq!(mask(&progress, 0), [false, false, false, true]);
+    }
+
+    #[test]
+    fn overlapping_targets_fall_back_until_the_last_waiter_leaves() {
+        for [a, b] in [[1, 3], [3, 1], [3, 3]] {
+            let mut progress = ProgressWaiters::default();
+            progress.enter(a);
+            progress.enter(b);
+            assert_eq!(mask(&progress, 0), [true; 4]);
+            progress.leave();
+            assert_eq!(mask(&progress, 0), [true; 4]);
+            progress.leave();
+            assert_eq!(mask(&progress, 0), [false; 4]);
+            progress.enter(3);
+            assert_eq!(mask(&progress, 0), [false, false, true, true]);
+        }
+    }
+}
+
+#[cfg(test)]
 mod scheduler_tests {
     use super::*;
 
@@ -2264,57 +2330,101 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn submission_waits_for_close_but_external_calls_see_each_chunk() {
-        let rec = job(false);
-        let mut inner = held(&rec.inner);
-        assert!(!inner.needs_wake(true, &rec.waiters));
-        rec.waiters.store(1, Release);
-        assert!(!inner.needs_wake(false, &rec.waiters));
-        assert!(inner.needs_wake(true, &rec.waiters));
-        inner.progress_waiters += 1;
-        rec.waiters.fetch_add(1, AcqRel);
-        assert!(inner.needs_wake(false, &rec.waiters));
-        assert!(inner.needs_wake(true, &rec.waiters));
-        inner.progress_waiters -= 1;
-        rec.waiters.fetch_sub(1, Release);
-        assert!(!inner.needs_wake(false, &rec.waiters));
-        assert!(inner.needs_wake(true, &rec.waiters));
+    fn mixed_waiters_reach_their_own_targets_before_timeout() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        for early in [false, true] {
+            let rec = job(false);
+            rec.handed.store(4, Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let left = || deadline.saturating_duration_since(Instant::now());
+            std::thread::scope(|scope| {
+                let (register, registered) = mpsc::channel();
+                let (finish, finished) = mpsc::channel();
+                let targets: &[Option<u64>] = if early { &[Some(1), Some(3), None] } else { &[Some(3), None] };
+                for &target in targets {
+                    let (r, register, finish) = (&rec, register.clone(), finish.clone());
+                    scope.spawn(move || {
+                        let mut inner = held(&r.inner);
+                        register.send(()).unwrap();
+                        while target.map_or_else(|| !r.done(), |n| r.translated.load(Acquire) < n) {
+                            let timeout = left();
+                            assert!(!timeout.is_zero() && r.wait_for_change(inner, target, timeout));
+                            inner = held(&r.inner);
+                        }
+                        finish.send(target).unwrap();
+                    });
+                }
+                for _ in targets {
+                    registered.recv_timeout(left()).unwrap();
+                }
+                // Publish one completion at a time under the registration lock.
+                // No later chunk or CLOSE can rescue a missed notification.
+                for n in 1..=4 {
+                    let mut inner = held(&rec.inner);
+                    let translated = inner.advance(&rec.translated);
+                    let closed = n == 4;
+                    if closed {
+                        rec.done.store(true, Release);
+                    }
+                    let wake = inner.progress.needs_wake(closed, translated, &rec.waiters);
+                    drop(inner);
+                    if wake {
+                        rec.moved.notify_all();
+                    }
+                    let expected = (!closed).then_some(n);
+                    if targets.contains(&expected) {
+                        assert_eq!(finished.recv_timeout(left()).unwrap(), expected);
+                    }
+                }
+            });
+            assert_eq!(rec.waiters.load(Acquire), 0);
+            assert_eq!(held(&rec.inner).progress.count, 0);
+        }
     }
 
     #[test]
     fn partial_and_close_waiters_are_notified_before_timeout() {
+        use std::time::{Duration, Instant};
+
         let rec = job(false);
         // Exercise the real worker with a CPU-only back list. A live D3D
         // list must be reset before CLOSE, which this fixture never submits.
         let back = Box::into_raw(super::upload_tests::closed_list()) as usize;
         held(&rec.inner).back = back;
         rec.back_ptr.store(back, Release);
-        for whole in [false, true] {
+        for target in [Some(3), None] {
+            let whole = target.is_none();
             {
                 let mut inner = held(&rec.inner);
                 inner.scheduled = true;
-                inner.chunks.push(if whole { vec![CLOSE] } else { vec![] });
-                inner.advance(&rec.handed);
+                for _ in 0..target.unwrap_or(1) {
+                    inner.chunks.push(if whole { vec![CLOSE] } else { vec![] });
+                    inner.advance(&rec.handed);
+                }
             }
             std::thread::scope(|scope| {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let r = &rec;
+                let deadline = Instant::now() + Duration::from_secs(5);
                 let waiter = scope.spawn(move || {
                     let mut inner = held(&r.inner);
                     tx.send(()).unwrap();
-                    while if whole { !r.done() } else { r.translated.load(Acquire) == 0 } {
-                        assert!(r.wait_for_change(inner, whole, std::time::Duration::from_secs(5)));
+                    while target.map_or_else(|| !r.done(), |n| r.translated.load(Acquire) < n) {
+                        let timeout = deadline.saturating_duration_since(Instant::now());
+                        assert!(!timeout.is_zero() && r.wait_for_change(inner, target, timeout));
                         inner = held(&r.inner);
                     }
                 });
-                rx.recv().unwrap();
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
                 // The worker cannot acquire the lock until registration.
                 assert!(rec.run(false).is_none());
                 waiter.join().unwrap();
             });
             assert_eq!(rec.done(), whole);
             assert_eq!(rec.waiters.load(Acquire), 0);
-            assert_eq!(held(&rec.inner).progress_waiters, 0);
+            assert_eq!(held(&rec.inner).progress.count, 0);
         }
         let back = std::mem::take(&mut held(&rec.inner).back);
         rec.back_ptr.store(0, Release);
