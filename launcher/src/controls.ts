@@ -32,9 +32,9 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'cacheDir',
-    label: 'Shader Cache Directory',
+    label: 'Cache Root Folder',
     shortLabel: 'Cache',
-    help: 'Compiled shaders and pipeline cache',
+    help: 'Choose the cache folder, not its shaders subfolder. With the renderer selector, use the cache folder inside MeshEmu. NoMesh has its own cache.',
   },
   {
     key: 'bindings',
