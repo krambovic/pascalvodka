@@ -1,4 +1,5 @@
 //! Offline checks for the Pascal replacement path. No title inputs or assets.
+mod amer_wind;
 use super::{
     HostShader, HwStage, ROOT_CBV_SPACE, RootType, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_TABLES, StaticSampler, UserData,
 };
