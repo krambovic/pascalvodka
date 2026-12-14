@@ -2426,16 +2426,24 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
+    /// Match the indirect corner path: collapsing nonempty Y and Z to one
+    /// must never create work out of an empty grid. Keep the existing X=0
+    /// bind and query path, rather than dropping the command on replay.
+    pub(super) fn mesh_groups_1d(x: u32, y: u32, z: u32) -> u32 {
+        if y == 0 || z == 0 { 0 } else { x }
+    }
+
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
+        let groups = mesh_groups_1d(x, y, z);
+        if groups != 0 && (y > 1 || z > 1) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, groups));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)

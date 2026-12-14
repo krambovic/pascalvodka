@@ -93,6 +93,58 @@ fn state_query_mask_and_wait_boundaries_preserve_scalar_order() {
 }
 
 #[test]
+fn empty_mesh_axes_stay_empty_without_joining_indirect_runs() {
+    let (_front, rec) = record(|this| {
+        indirect(this, 0, 8);
+        dispatch_mesh(this, 7, 0, 1);
+        indirect(this, 8, 8);
+        set_pipeline(this, null());
+        dispatch_mesh(this, 7, 1, 0);
+        dispatch_mesh(this, 0, 1, 1);
+        dispatch_mesh(this, 11, 1, 1);
+        dispatch_mesh(this, 13, 2, 3);
+        dispatch_mesh(this, 17, u32::MAX, u32::MAX);
+        dispatch_mesh_x(this, 19, 0, 0, 0);
+    });
+    let inner = held(&rec.inner);
+    let [chunk] = &inner.chunks[..] else { panic!("expected one chunk") };
+    let mut back = upload_tests::closed_list();
+    let mut runs = Vec::new();
+    let mut groups = Vec::new();
+    let mut reset_at = None;
+    let mut single = None;
+    let result = translate_with(
+        (&raw mut *back).cast_const().cast(),
+        chunk,
+        &rec.abandoned,
+        || true,
+        |_, args, n| {
+            runs.push((args[3], n));
+            true
+        },
+        |op, _, args| {
+            if op == Plain::DISPATCH_MESH as u64 {
+                let &[x, y, z] = args else { panic!("expected three mesh dimensions") };
+                groups.push(state::mesh_groups_1d(x as u32, y as u32, z as u32));
+            } else if op == Plain::SET_PIPELINE as u64 {
+                reset_at = Some(groups.len());
+            } else if op == Plain::DISPATCH_MESH_X as u64 {
+                // A zero flags or payload word here is not a group count.
+                single = Some(args.to_vec());
+            } else {
+                return false;
+            }
+            true
+        },
+    );
+    assert_eq!(result, (26, true));
+    assert_eq!(runs, [(16, 8), (16 + 8 * 12, 8)]);
+    assert_eq!(groups, [0, 0, 0, 11, 13, 17]);
+    assert_eq!(reset_at, Some(1));
+    assert_eq!(single, Some(vec![19, 0, 0, 0]));
+}
+
+#[test]
 fn mesh_runs_end_at_handoff_even_with_contiguous_offsets() {
     let (_front, rec) = record(|this| {
         indirect(this, 0, 7);
