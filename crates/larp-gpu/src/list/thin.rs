@@ -2144,6 +2144,9 @@ const MINE: [(usize, *const ()); 56] = [
     (124, super::ignored_state as *const ()),
 ];
 
+#[cfg(all(test, not(feature = "aftermath")))]
+mod copy_handoff_tests;
+
 #[cfg(test)]
 mod mesh_replay_tests;
 
