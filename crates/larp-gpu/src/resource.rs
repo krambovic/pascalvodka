@@ -880,6 +880,88 @@ pub(crate) extern "system" fn copyable_footprints(
     }
 }
 
+/// Diagnostic probe only. An unaligned base is a query input, never an
+/// offset for a submitted command. Do not set a guest policy from this.
+#[test]
+#[ignore = "T1 BC1 two-slice GetCopyableFootprints query only; requires GTX 1070"]
+fn t1_bc1_array_base_offset_query_only() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
+    use windows::core::Interface;
+
+    // SAFETY: only enumerate adapters and create a device. No host,
+    // resources, command queue, debug-layer enablement or profile changes.
+    let device = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let adapter = (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .find(|a| a.GetDesc1().is_ok_and(|d| (d.VendorId, d.DeviceId) == (0x10de, 0x1b81)))
+            .expect("requires 10de:1b81");
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        device.unwrap()
+    };
+    let info = device.cast::<ID3D12InfoQueue>().ok();
+    // SAFETY: observe the existing message count without clearing it.
+    let messages = || info.as_ref().map(|q| unsafe { q.GetNumStoredMessages() });
+    let native = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 16, Height: 8, DepthOrArraySize: 2, MipLevels: 1,
+        Format: DXGI_FORMAT_BC1_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let desc = ResourceDesc {
+        dimension: 3, alignment: 0, width: 16, height: 8, depth_or_array_size: 2, mip_levels: 1,
+        format: 71, sample_count: 1, sample_quality: 0, layout: 0, flags: 0,
+    };
+    for base in [0u64, 64, 512] {
+        // Per slice: two rows of four 8-byte blocks, 256 + 32 bytes.
+        // Aligning the relative cursor gives 512 + 288 = 800 in total.
+        let aligned = base.next_multiple_of(512);
+        let relative = ([base, base + 512], 800u64);
+        let absolute = ([aligned, aligned + 512], 800 + (aligned - base));
+        let label = |value| match value {
+            v if v == relative && v == absolute => "both",
+            v if v == relative => "relative",
+            v if v == absolute => "absolute",
+            ([0, 512], 800) => "base-ignored",
+            (_, u64::MAX) => "sentinel",
+            _ => "other",
+        };
+        let (mut g, mut gr, mut gs, mut gt) = ([NO_FOOTPRINT; 2], [0; 2], [0; 2], 0);
+        copyable_footprints(std::ptr::null(), &desc, 0, 2, base, g.as_mut_ptr(), gr.as_mut_ptr(), gs.as_mut_ptr(), &mut gt);
+        let guest = (g.map(|p| p.offset), gt);
+        let mut n = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        let (mut nr, mut ns, mut nt) = ([0u32; 2], [0u64; 2], 0u64);
+        let before = messages();
+        // SAFETY: one layout, row count and row size per array slice.
+        unsafe {
+            device.GetCopyableFootprints(
+                &native, 0, 2, base, Some(n.as_mut_ptr()), Some(nr.as_mut_ptr()), Some(ns.as_mut_ptr()), Some(&mut nt),
+            );
+        }
+        let hints = messages().zip(before).map(|(end, start)| end.saturating_sub(start));
+        let actual = (n.map(|p| p.Offset), nt);
+        let guest_shape = (gr, gs, g.map(|p| p.row_pitch));
+        let native_shape = (nr, ns, n.map(|p| p.Footprint.RowPitch));
+        eprintln!(
+            "T1/BC1 10de:1b81 16x8 array=2 query-only base={base} relative={relative:?} absolute={absolute:?} \
+             guest={guest:?} ({}) native={actual:?} ({}) rows/bytes/pitch={guest_shape:?}/{native_shape:?} new_debug_messages={hints:?}",
+            label(guest), label(actual),
+        );
+        // Only aligned controls are normative. Record the unaligned
+        // result even if this runtime coerces the base or rejects it.
+        if base == aligned {
+            assert_eq!(guest, relative);
+            assert_eq!(actual, relative);
+            assert_eq!(guest_shape, ([2; 2], [32; 2], [256; 2]));
+            assert_eq!(native_shape, guest_shape);
+        }
+    }
+}
+
 /// Device method: the footprint of resources placed one after another.
 /// Returns a 16-byte value, through a hidden first argument. Invalid input
 /// gives the documented size `u64::MAX`.
