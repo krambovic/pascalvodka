@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, clarify cache roots and separate queue diagnostics)
+## Latest checkpoint (2026-12-14, skip unnecessary shader parsing and preserve late present reports)
+
+- The offline shader build's miss-form scanner skips include parsing when already-read UTF-8 text has no hash character. Include traversal when one is present, error behavior, timestamps, DXC and artifact identity are unchanged. Four focused Windows tests passed. Three optimized synthetic CPU runs on 108 already-loaded texts took about 18.8–18.9 ms before and 9.2–9.4 ms after; the smaller subset containing a hash was slightly slower. This is not a reduction in disk reads, build time or FPS.
+- The NoMesh selector distinguishes missing, conflicting and single mismatched executable build IDs. Duplicate identical IDs and all accept/reject checks, including SHA verification, are unchanged. The old generic message was reproduced; both PowerShell versions passed 88 isolated offline checks with text stand-ins.
+- Opt-in async Present reporting includes completed presents in windows with no new submissions, instead of carrying their timing into the next window. No dispatch, wait, cap or output format changed. Exact fake-time Rust replay improved from 4/10 to 10/10; the Python report and launcher reader were unchanged on independent synthetic inputs.
+- Selected source: 732 library tests passed, zero failed, 68 ignored; offline release diagnostics check passed. The game, GUI and installed package were untouched.
+
+## Previous checkpoint (2026-12-14, clarify cache roots and separate queue diagnostics)
 
 - Launcher copy calls cacheDir the cache root, not its shaders subfolder; MeshEmu and NoMesh still keep separate caches. The current launcher source passed TypeScript no-output checking in isolation. No path, setting or default was altered.
 - Opt-in submit-ahead diagnostics stop the list-taking clock before enqueue. Waiting for room and a possible inline submission no longer overlap that field. Existing output format, queue behavior, frame samples and settings are unchanged. In a separate native Rust fake-clock fixture, 5 of 10 baseline cases already passed; all 10 passed with the correction. This is diagnostic correctness, not a performance improvement.
