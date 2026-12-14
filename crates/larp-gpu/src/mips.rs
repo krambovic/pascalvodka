@@ -3764,6 +3764,9 @@ pub(crate) fn line(frames: f64) {
 mod wc_tests;
 
 #[cfg(test)]
+mod shows_tests;
+
+#[cfg(test)]
 mod row_tests {
     use super::*;
 
