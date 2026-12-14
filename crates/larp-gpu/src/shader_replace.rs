@@ -1155,6 +1155,52 @@ mod tests {
     use std::sync::OnceLock;
 
     #[test]
+    fn rejected_interface_keeps_its_shader_and_the_next_interface() {
+        use super::{Form, replacement_form};
+        use std::fs;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Both containers are valid. The duplicate declaration sorts first.
+        const FILES: [(&str, &str); 2] = [
+            ("0000000000000001.pixel", "user 7 group-base\nuser 7 group-base\n"),
+            ("0000000000000002.pixel", "strides\n"),
+        ];
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                for (stem, _) in FILES {
+                    let _ = fs::remove_file(self.0.join(format!("{stem}.dxil")));
+                    let _ = fs::remove_file(self.0.join(format!("{stem}.interface")));
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-interfaces-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let dxil = larp_shader::emit::host::stub_ps().dxil;
+        for (stem, text) in FILES {
+            fs::write(scratch.0.join(format!("{stem}.dxil")), &dxil).unwrap();
+            fs::write(scratch.0.join(format!("{stem}.interface")), text).unwrap();
+        }
+
+        let set = super::read(&scratch.0).unwrap();
+        assert_eq!(set.files.len(), 2);
+        let first = set.active((ReplacementHash(1), "pixel"), false).unwrap();
+        assert!(first.interface.is_none());
+        assert!(first.bytes == dxil);
+        let next = set.active((ReplacementHash(2), "pixel"), false).unwrap();
+        assert_eq!(next.path, scratch.0.join("0000000000000002.pixel.dxil"));
+        assert!(next.bytes == dxil);
+        let interface = next.interface.as_ref().unwrap();
+        assert!(interface.strides && interface.group_base.is_none() && interface.samplers.is_empty());
+        assert!(matches!(replacement_form(next, true), Form::Full));
+    }
+
+    #[test]
     fn miss_selection_checks_psv_structures_even_without_view_declarations() {
         use super::{Binding, Form, MissForm, View, replacement_form};
 
