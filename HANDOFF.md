@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, clarify offline device and package diagnostics)
+## Latest checkpoint (2026-12-14, verify deferred copy ordering on physical GTX 1070)
+
+- An opt-in ignored test covers three natural command chunks, close, and actual deferred upload/readback ordering. A physical GTX 1070 produced all 932 expected bytes (including guarded edges); the dependent CPU tail after the snapshot ran exactly once. No intentional GPU wait gate and no title workload. The separate offline test process used a reviewed signed Microsoft Agility core and bounded dispatch completion.
+- 715 standard GPU-library tests passed (65 ignored), the targeted native test passed separately, and the offline release diagnostics check passed. Only test source changed besides this handoff. This does not measure FPS, scheduling frequency or game compatibility.
+- Existing installation, launcher, package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, clarify offline device and package diagnostics)
 
 - Offline shader pipeline preparation and translation now fail if the device used by joined workers reports removal after actual pipeline checks. Skips and ordinary per-pipeline refusals on a live device are unchanged. The launcher can show exit 1; for the precise HRESULT find the D3D12 device removed line in Console > Shaders > ERR or logs/launcher.log [stderr]. Exit 1 alone does not establish device removal.
 - Optional portable-report checks plausible UTC stamps and re-reads both files for consistent hashes, bounded to 128 MiB per file per pass. It does not prove atomicity, provenance or authenticity. Missing DXGI texture-budget samples are now marked not reported, not falsely shown as genuine zero.
