@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod indirect_slots;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -2457,7 +2458,7 @@ pub(crate) struct HostList {
     card_budget: OnceLock<Option<ID3D12Resource>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
-    indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    indirect_args: Mutex<indirect_slots::Scratch<ID3D12Resource>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
@@ -4350,8 +4351,8 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
-    /// The bytes of the indirect scratch buffer the clamps of this
-    /// recording wrote, from its start ([`HostList::indirect_slot`]).
+    /// Only the three-lock reference arm of the offline CPU comparison.
+    #[cfg(test)]
     indirect_used: u64,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
@@ -4451,6 +4452,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            #[cfg(test)]
             indirect_used,
             open_uses,
             at_close,
@@ -4478,7 +4480,10 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
-        *indirect_used = 0;
+        #[cfg(test)]
+        {
+            *indirect_used = 0;
+        }
         open_uses.reuse();
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
@@ -13835,58 +13840,6 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
-    }
-
-    /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
-    /// [`HostList::reset`].
-    pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        let needed = size.max(64 << 10);
-        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
-        {
-            return Some(buffer.clone());
-        }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
-        drop(slot);
-        if let Some((old_buf, _)) = old {
-            self.keep(&old_buf);
-        }
-        Some(buffer)
-    }
-
-    /// A place of `size` bytes in the list's indirect scratch buffer
-    /// ([`HostList::indirect_scratch`]) that no earlier clamp of this
-    /// recording wrote: from where the last one's ended, in a bigger buffer
-    /// when the one in use is full (nothing of this recording read that
-    /// one). A clamp's write is ordered after nothing, so it must not land
-    /// where an earlier execution of the list fetches. The buffer and the
-    /// offset.
-    pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
-        let at = self.deferred().indirect_used;
-        let buffer = self.indirect_scratch(at.checked_add(size)?)?;
-        self.deferred().indirect_used = at + size;
-        Some((buffer, at))
     }
 
     /// The list uses the buffer object `object` (`crate::bufobj`) while a
