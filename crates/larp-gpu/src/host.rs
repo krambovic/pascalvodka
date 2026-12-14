@@ -7404,6 +7404,16 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     back
 }
 
+/// Only the submission queues are consumed. The list retains the rows
+/// for replay; the snapshot owns another reference to each buffer.
+fn read_back_snapshot<T, B, R: Clone>(
+    textures: &mut Vec<T>,
+    objects: &mut Vec<B>,
+    rows: &[R],
+) -> (Vec<T>, Vec<B>, Vec<R>) {
+    (std::mem::take(textures), std::mem::take(objects), rows.to_vec())
+}
+
 /// After `list` has run: the texels its read-backs copied into host
 /// buffers of ours go to the title's memory (`HostList::defer_read_back`).
 ///
@@ -7412,22 +7422,22 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
-    // Diagnostics: the constants the list read in the heap view, against
-    // what they held at its submission.
-    #[cfg(feature = "diagnostics")]
-    list.deferred().heap_constants.compare();
-    let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
+    // The closed list is not reset until it has landed. Take both
+    // per-submission queues under the same lock, even on an empty list.
+    // Drop the lock before copyback callbacks, Map or any write guard.
+    let (texture_backs, readback_backs, backs) = {
+        let mut deferred = list.deferred();
+        #[cfg(feature = "diagnostics")]
+        deferred.heap_constants.compare();
+        let Deferred { texture_backs, readback_backs, backs, .. } = &mut *deferred;
+        read_back_snapshot(texture_backs, readback_backs, backs)
+    };
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
     }
-    let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    // Unlike the per-submission copies above, these also run on replay.
-    // Retain the COM resources (and their heap pieces) independently of a
-    // list reset. Drop the deferred lock before taking the write guards.
-    let backs = list.deferred().backs.clone();
     for (buffer, at, shape) in backs {
         // SAFETY: the snapshot holds this read-back buffer alive.
         let capacity = unsafe { buffer.GetDesc() }.Width;
@@ -7518,7 +7528,22 @@ impl TextureBackRows {
 
 #[cfg(test)]
 mod texture_back_rows_tests {
-    use super::{TextureBackRows, write_mapped};
+    use super::{TextureBackRows, read_back_snapshot, write_mapped};
+
+    #[test]
+    fn snapshot_consumes_submission_queues_once_but_retains_replay_rows() {
+        use std::sync::Arc;
+        let (mut textures, mut objects, rows) = (vec![1, 2], vec![3], vec![Arc::new(4)]);
+        let (t, b, first) = read_back_snapshot(&mut textures, &mut objects, &rows);
+        assert_eq!((t, b), (vec![1, 2], vec![3]));
+        let (t, b, replay) = read_back_snapshot(&mut textures, &mut objects, &rows);
+        assert!(t.is_empty() && b.is_empty());
+        assert!(Arc::ptr_eq(&rows[0], &first[0]));
+        assert!(Arc::ptr_eq(&first[0], &replay[0]));
+        drop(rows);
+        drop(first);
+        assert_eq!(Arc::strong_count(&replay[0]), 1);
+    }
 
     #[test]
     fn both_pitches_and_last_row_ends_are_checked_before_writing() {
