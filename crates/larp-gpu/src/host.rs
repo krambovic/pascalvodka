@@ -4784,6 +4784,47 @@ fn landable(line: &[Late], completed: [u64; 2]) -> Result<usize, (usize, u64)> {
     Ok(line.len())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RelayStep {
+    Land,
+    WaitFor(usize, u64),
+    DeviceRemoved,
+}
+
+/// Select the relay's next action while holding LINE. All reporting,
+/// landing and waiting happens after the caller releases the lock.
+fn take_relay_step(line: &mut Line, completed: [u64; 2], items: &mut Vec<Late>) -> RelayStep {
+    debug_assert!(items.is_empty() && line.in_hand.is_empty());
+    let prefix = landable(&line.line, completed);
+    // GetCompletedValue returns UINT64_MAX on device removal. Both queues
+    // share the device. Even a signal alone behind a settle must not publish
+    // (there is no flight to trigger relay_land's second removal check).
+    let (n, step) = if completed.contains(&u64::MAX) {
+        // Retain exactly the original prefix for DRED, if it has flights.
+        // Keep the ranges and list count live; never recycle these lists.
+        let n = prefix.unwrap_or(0);
+        if !line.line[..n].iter().any(|item| matches!(item, Late::Run(_))) {
+            return RelayStep::DeviceRemoved;
+        }
+        (n, RelayStep::DeviceRemoved)
+    } else {
+        match prefix {
+            Ok(n) => (n, RelayStep::Land),
+            Err((queue, target)) => return RelayStep::WaitFor(queue, target),
+        }
+    };
+    line.settling = true;
+    items.extend(line.line.drain(..n));
+    // late_met treats in_hand as GPU-complete, without a fence dependency.
+    if step == RelayStep::Land {
+        line.in_hand.extend(items.iter().filter_map(|l| match l {
+            Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+            _ => None,
+        }));
+    }
+    step
+}
+
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -6977,23 +7018,15 @@ fn relay_worker() {
                 }
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = match landable(&line.line, completed) {
-                    Ok(n) => n,
-                    Err(fence) => break Err(fence),
-                };
-                line.settling = true;
-                debug_assert!(items.is_empty() && line.in_hand.is_empty());
-                items.extend(line.line.drain(..n));
-                line.in_hand.extend(items.iter().filter_map(|l| match l {
-                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                    _ => None,
-                }));
-                break Ok(());
+                break take_relay_step(&mut line, completed, &mut items);
             }
         };
         match next {
-            Ok(()) => host.relay_land(&mut items, &mut fetch),
-            Err((queue, target)) => {
+            RelayStep::Land => host.relay_land(&mut items, &mut fetch),
+            // Report only after releasing LINE. No copy-back, guest
+            // publication, list recycling or second wait on this path.
+            RelayStep::DeviceRemoved => host.relay_removed(&relay_flights(&items)),
+            RelayStep::WaitFor(queue, target) => {
                 let waiting = std::time::Instant::now();
                 wait_fence(&host.fences[queue], target, Some(event), "the relay");
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -10298,6 +10331,27 @@ impl Host {
         true
     }
 
+    /// Keep ownership of the lists and their upload storage until termination.
+    /// On removal, the fences may read as reached even for flights that did
+    /// not finish. Name every flight in the prefix, not just the first one.
+    /// With vkd3d-proton fault reporting on, fences can instead stay
+    /// blocked: the wait for the first unfinished flight names it
+    /// ([`wait_card`]).
+    fn relay_removed(&self, flights: &[&Flight]) -> ! {
+        if flights.is_empty() {
+            fail(format_args!("host GPU device removed at relay fence{}", self.removal_data(&[])));
+        }
+        say_flights(flights, "landing at the removal", 3, true);
+        let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+        fail(format_args!(
+            "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
+            flights.len(),
+            runs.len(),
+            self.removal_data(&runs),
+            last_notes(&runs)
+        ));
+    }
+
     /// [`late`], on the thread that lands flights: `items` are the first
     /// things of the line, flights the card has run and what follows them.
     /// What their shaders wrote goes into title memory (copies in the
@@ -10311,32 +10365,11 @@ impl Host {
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
         {
-            let flights: Vec<&Flight> = items
-                .iter()
-                .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
-                    _ => None,
-                })
-                .collect();
+            let flights = relay_flights(items);
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    // A removed device's fences read as reached (vkd3d-proton
-                    // with its fault report and breadcrumbs off), so these are
-                    // every flight the line held, the ones the card finished
-                    // before the fault among them: which one it stood in is
-                    // not known here, so all are named. (With the fault
-                    // report on, fences stay blocked and the wait for the
-                    // first unfinished flight names it, [`wait_card`].)
-                    say_flights(&flights, "landing at the removal", 3, true);
-                    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
-                        flights.len(),
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
+                    self.relay_removed(&flights);
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -14644,7 +14677,11 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
 
 /// The flights in `line`, oldest first.
 fn flights_of(line: &Line) -> Vec<&Flight> {
-    line.line
+    relay_flights(&line.line)
+}
+
+fn relay_flights(items: &[Late]) -> Vec<&Flight> {
+    items
         .iter()
         .filter_map(|l| match l {
             Late::Run(flight) => Some(flight),
@@ -18911,6 +18948,56 @@ mod lazy_touch_and_submit_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn relay_rejects_device_loss_before_a_ready_prefix_or_a_fence_wait() {
+        use crate::fence::{FenceRef, value};
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let guest = FenceRef::for_test();
+        let signal = |v| Late::Signal(FenceRef::retain(guest.as_this()), v);
+        let word = std::sync::atomic::AtomicU64::new(0);
+        let at = word.as_ptr() as usize;
+        let write = |v| Late::Write(at, crate::queue::Written::Value(v), 8, v);
+        let batch = || Line {
+            line: vec![run(GRAPHICS, 5), write(5), signal(5), run(COMPUTE, 7), write(7), signal(7)],
+            written: vec![(at, at + 8)],
+            lists: 2,
+            ..Line::default()
+        };
+        for lost in [GRAPHICS, COMPUTE] {
+            let mut completed = [0; 2];
+            completed[lost] = u64::MAX;
+            // A signal alone behind a settle, a write, or a signal ahead
+            // of a blocked flight. No list in the prefix to take for DRED.
+            for line in [vec![signal(1)], vec![write(1)], vec![signal(1), run(1 - lost, 2)]] {
+                let n = line.len();
+                let mut q = Line { line, ..Line::default() };
+                let mut items = Vec::new();
+                assert_eq!(take_relay_step(&mut q, completed, &mut items), RelayStep::DeviceRemoved);
+                assert!(items.is_empty() && q.line.len() == n && q.in_hand.is_empty() && !q.settling);
+            }
+            for other in [0, u64::MAX - 1, u64::MAX] {
+                completed[1 - lost] = other;
+                let mut q = batch();
+                let mut items = Vec::new();
+                assert_eq!(take_relay_step(&mut q, completed, &mut items), RelayStep::DeviceRemoved);
+                let n = if other != 0 { 6 } else if lost == GRAPHICS { 3 } else { 0 };
+                assert_eq!((items.len(), q.line.len(), q.settling), (n, 6 - n, n != 0));
+                assert_eq!(relay_flights(&items).len(), n / 3);
+                assert!(q.in_hand.is_empty() && q.landed.is_empty());
+                assert_eq!(q.lists, 2);
+                assert_eq!(q.written, [(at, at + 8)]);
+            }
+        }
+        assert_eq!(value(guest.as_this()), 0);
+        assert_eq!(word.load(Ordering::Acquire), 0);
+        let mut q = batch();
+        let mut items = Vec::new();
+        assert_eq!(take_relay_step(&mut q, [4, 7], &mut items), RelayStep::WaitFor(GRAPHICS, 5));
+        assert!(items.is_empty() && !q.settling);
+        assert_eq!(take_relay_step(&mut q, [u64::MAX - 1, 0], &mut items), RelayStep::Land);
+        assert_eq!((items.len(), q.line.len(), q.in_hand.len()), (3, 3, 1));
     }
 
     #[test]
