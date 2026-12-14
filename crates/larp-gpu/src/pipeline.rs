@@ -1557,6 +1557,74 @@ mod shed_tests {
         assert_eq!(q.dxil_bytes_with(true, false, &reload_q).as_deref(), Some(&[5u8, 6, 7][..]));
         assert!(q.quad_translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
     }
+    // The last worker may still be verifying held DXIL when the render-phase
+    // waiter observes WAITING == 0. Both sweeps see the same Arc<Shader>.
+    // Gate the first probe, not the second: a skipped probe never calls back.
+    #[test]
+    fn overlapping_sweeps_probe_held_dxil_once() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+        use std::time::Duration;
+
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let before = kept();
+        let s = Arc::new(shader("pixel", b"shared", Some(translated(vec![7; 4], false)), None));
+        let other = Arc::clone(&s);
+        assert!(Arc::ptr_eq(&s, &other));
+        let probes = AtomicUsize::new(0);
+        let probe = |container: &[u8], quad: bool| {
+            assert_eq!(container, b"shared");
+            assert!(!quad);
+            probes.fetch_add(1, Ordering::Relaxed);
+            Some(Arc::from(&[7u8; 4][..]))
+        };
+        let (one, two) = std::thread::scope(|scope| {
+            let (entered, ready) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let first_probe = &probe;
+            let first = scope.spawn(move || {
+                other.shed_dxil_if_safe_with(false, true, &|bytes, quad| {
+                    let result = first_probe(bytes, quad);
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    result
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            // The probe must not block a pipeline reading its still-held DXIL.
+            let slot = &s.translated().unwrap().dxil;
+            assert_eq!(slot.try_lock().unwrap().as_deref(), Some(&[7; 4][..]));
+            let second = s.shed_dxil_if_safe_with(false, true, &probe);
+            release.send(()).unwrap();
+            (first.join().unwrap(), second)
+        });
+        let after = kept();
+        assert!(matches!((one, two), (Some(4), None) | (None, Some(4))));
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
+        assert_eq!(&after[2..], &before[2..], "exactly one release");
+        assert_eq!(probes.load(Ordering::Relaxed), 1, "duplicate held DXIL probe");
+        assert_eq!((one, two), (Some(4), None));
+    }
+
+    #[test]
+    fn unsuccessful_shed_probes_allow_a_later_attempt() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let before = kept();
+        let s = shader("pixel", b"retry", Some(translated(vec![1, 2], false)), None);
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &|_, _| None), None);
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &|_, _| Some(Arc::from(&[9u8, 9][..]))), None);
+        #[cfg(panic = "unwind")]
+        {
+            use std::panic::{AssertUnwindSafe, catch_unwind};
+            let interrupted = catch_unwind(AssertUnwindSafe(|| {
+                s.shed_dxil_if_safe_with(false, true, &|_, _| panic!("probe interrupted"))
+            }));
+            assert!(interrupted.is_err());
+        }
+        assert_eq!(s.translated().unwrap().dxil.lock().unwrap().as_deref(), Some(&[1, 2][..]));
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &|_, _| Some(Arc::from(&[1u8, 2][..]))), Some(2));
+        assert_eq!(&kept()[2..], &before[2..]);
+    }
+
     #[test]
     fn shed_dxil_opt_out_replaced_and_unpersisted_are_not_shed() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
