@@ -904,6 +904,8 @@ pub(crate) fn report() {
             continue;
         };
         let Some(hz) = hz else {
+            // Drop this queue's probes with its sums, not into the next window's frame count.
+            *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()) = Sum::default();
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
