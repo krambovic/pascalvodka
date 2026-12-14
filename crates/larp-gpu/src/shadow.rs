@@ -681,6 +681,19 @@ impl Pending {
         });
     }
 
+    /// Remove only exact ranges the last flight released. No temporary set
+    /// is needed when every range is still held or only one became free.
+    fn remove_free(&mut self, free: Vec<(usize, usize)>) {
+        match free.as_slice() {
+            [] => {}
+            [only] => self.retain(|r| r != only),
+            _ => {
+                let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
+                self.retain(|r| !free.contains(r));
+            }
+        }
+    }
+
     /// Whether `range` is declared only as closed ([`Shadow::closing`]).
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
@@ -2998,8 +3011,7 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-        let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
-        pending.retain(|r| !free.contains(r));
+        pending.remove_free(free);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -6313,6 +6325,44 @@ mod taken_memory_tests {
                 assert_eq!(line, Some(want), "offset {offset:#x}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::{Flights, Pending};
+
+    #[test]
+    fn release_matches_the_set_filter_across_shared_flights() {
+        let [a, b, c, d] = [(0, 128), (64, 128), (128, 256), (0, 64)];
+        let mut pending = Pending::default();
+        let mut reference = Pending::default();
+        for p in [&mut pending, &mut reference] {
+            for range in [a, b, a, c, d] {
+                p.push(range);
+            }
+            p.closed.extend([b, c]);
+        }
+        let mut flights = Flights::default();
+        for (number, range) in [(1, a), (1, a), (2, a), (2, b), (3, a), (3, c)] {
+            flights.declare(range, number);
+        }
+        let mut land = |ranges: &[(usize, usize)], expected: &[(usize, usize)]| {
+            let free = flights.done(ranges);
+            assert_eq!(free.as_slice(), expected);
+            let set: std::collections::HashSet<_> = free.iter().copied().collect();
+            reference.retain(|r| !set.contains(r));
+            pending.remove_free(free);
+            assert_eq!(pending.list, reference.list);
+            assert_eq!(pending.set, reference.set);
+            assert_eq!(pending.closed, reference.closed);
+        };
+        land(&[a], &[]);
+        land(&[a, b], &[b]); // Same end as a; only b is free.
+        land(&[a, c], &[a, c]);
+        land(&[d], &[d]); // Declared before counting began.
+        assert!(pending.is_empty());
+        assert!(flights.0.is_empty());
     }
 }
 
