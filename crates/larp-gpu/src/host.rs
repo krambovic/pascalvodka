@@ -7391,20 +7391,171 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    // Unlike the per-submission copies above, these also run on replay.
+    // Retain the COM resources (and their heap pieces) independently of a
+    // list reset. Drop the deferred lock before taking the write guards.
+    let backs = list.deferred().backs.clone();
+    for (buffer, at, shape) in backs {
+        // SAFETY: the snapshot holds this read-back buffer alive.
+        let capacity = unsafe { buffer.GetDesc() }.Width;
+        let Some(rows) = TextureBackRows::checked(at, shape, capacity) else {
+            static INVALID: std::sync::Once = std::sync::Once::new();
+            INVALID.call_once(|| tracing::warn!("invalid texture read-back range; skipped (said once)"));
+            continue;
+        };
+        let read = D3D12_RANGE { Begin: 0, End: rows.read_len };
         let mut data = std::ptr::null_mut();
-        // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                buffer.Unmap(0, None);
+        // SAFETY: the GPU has finished writing the checked buffer range.
+        let mapped = unsafe { buffer.Map(0, Some(&read), Some(&mut data)) }.is_ok();
+        let result = (mapped && !data.is_null())
+            .then(|| rows.write(data.cast::<u8>().cast_const(), write_mapped));
+        if mapped {
+            // SAFETY: one successful Map above; the CPU wrote nothing.
+            unsafe { buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
+        }
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(line)) => {
+                static INCOMPLETE: std::sync::Once = std::sync::Once::new();
+                INCOMPLETE.call_once(|| {
+                    tracing::warn!(line, "texture read-back row not written in full (said once)")
+                });
+            }
+            None => {
+                static UNMAPPED: std::sync::Once = std::sync::Once::new();
+                UNMAPPED.call_once(|| tracing::warn!("texture read-back buffer could not be mapped (said once)"));
             }
         }
+    }
+}
+
+/// Host rows use the D3D12 pitch, title rows use the recorded pitch.
+/// Neither range includes the padding after the last row.
+struct TextureBackRows {
+    at: usize,
+    row: usize,
+    rows: usize,
+    pitch: usize,
+    host_pitch: usize,
+    read_len: usize,
+    write_len: usize,
+}
+
+impl TextureBackRows {
+    fn checked(at: usize, [row, rows, pitch]: [usize; 3], capacity: u64) -> Option<Self> {
+        if at == 0 || row == 0 || (rows > 1 && pitch < row) {
+            return None;
+        }
+        let last = rows.checked_sub(1)?;
+        let host_pitch = row.checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize)?;
+        let read_len = last.checked_mul(host_pitch)?.checked_add(row)?;
+        let write_len = last.checked_mul(pitch)?.checked_add(row)?;
+        // User addresses only; even the final kernel fallback page must
+        // have a representable end. Check before opening any write guards.
+        if host_pitch > u32::MAX as usize || pitch > u32::MAX as usize
+            || read_len > isize::MAX as usize || read_len as u64 > capacity
+            || at.checked_add(write_len)? > isize::MAX as usize
+        {
+            return None;
+        }
+        Some(Self { at, row, rows, pitch, host_pitch, read_len, write_len })
+    }
+
+    /// Attempt every row in order, even after a destination page has
+    /// disappeared since recording. Return the first incomplete row.
+    fn write(
+        &self,
+        from: *const u8,
+        mut store: impl FnMut(*mut u8, *const u8, usize) -> bool,
+    ) -> Result<(), usize> {
+        crate::watch::our_write(self.at, self.write_len, || {
+            let mut result = Ok(());
+            for line in 0..self.rows {
+                let dst = (self.at + line * self.pitch) as *mut u8;
+                let src = from.wrapping_add(line * self.host_pitch);
+                let complete = store(dst, src, self.row);
+                if !complete && result.is_ok() {
+                    result = Err(line);
+                }
+            }
+            result
+        })
+    }
+}
+
+#[cfg(test)]
+mod texture_back_rows_tests {
+    use super::{TextureBackRows, write_mapped};
+
+    #[test]
+    fn both_pitches_and_last_row_ends_are_checked_before_writing() {
+        let at = 0x1_0000;
+        let shape = [257, 3, 300];
+        let rows = TextureBackRows::checked(at, shape, 1281).unwrap();
+        assert_eq!((rows.host_pitch, rows.read_len, rows.write_len), (512, 1281, 857));
+        assert!(TextureBackRows::checked(at, shape, 1280).is_none());
+        assert!(TextureBackRows::checked(at, [7, 1, 0], 7).is_some());
+        assert!(TextureBackRows::checked(usize::MAX - 856, shape, 1281).is_none());
+        for invalid in [
+            [0, 3, 1], [1, 0, 1], [4, 2, 3], [usize::MAX, 1, 0],
+            [1, usize::MAX, 1], [1, 3, usize::MAX], [2, 2, usize::MAX - 1],
+            [u32::MAX as usize, 1, 0], [1, 2, u32::MAX as usize + 1],
+        ] {
+            assert!(TextureBackRows::checked(at, invalid, u64::MAX).is_none(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn decommitted_middle_row_does_not_skip_the_tail_or_copy_padding() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        struct Reservation(*mut std::ffi::c_void);
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the full reservation.
+                assert_ne!(unsafe { VirtualFree(self.0, 0, MEM_RELEASE) }, 0);
+            }
+        }
+        const PITCH: usize = 64 << 10;
+        const ROW: usize = 13;
+        // SAFETY: reserve and commit private test memory, initially zero.
+        let dst = unsafe {
+            VirtualAlloc(std::ptr::null(), 3 * PITCH, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!dst.is_null());
+        let guest = Reservation(dst);
+        let mut src = [0xccu8; 3 * 256];
+        for i in 0..3 {
+            src[i * 256..i * 256 + ROW].fill(i as u8 + 1);
+        }
+        let rows = TextureBackRows::checked(dst as usize, [ROW, 3, PITCH], src.len() as u64).unwrap();
+        // SAFETY: retire just the middle row after recording its layout.
+        let middle = guest.0.wrapping_byte_add(PITCH);
+        assert_ne!(unsafe { VirtualFree(middle, PITCH, MEM_DECOMMIT) }, 0);
+        let mut calls = Vec::with_capacity(3);
+        let result = rows.write(src.as_ptr(), |to, from, len| {
+            let ok = write_mapped(to, from, len);
+            calls.push((to as usize - dst as usize, from as usize - src.as_ptr() as usize, len, ok));
+            ok
+        });
+        assert_eq!(result, Err(1));
+        assert_eq!(
+            calls,
+            [(0, 0, ROW, true), (PITCH, 256, ROW, false), (2 * PITCH, 512, ROW, true)]
+        );
+        for i in [0usize, 2] {
+            // SAFETY: only the outer two regions are committed.
+            let bytes = unsafe { std::slice::from_raw_parts(dst.cast::<u8>().add(i * PITCH), ROW + 1) };
+            assert_eq!(&bytes[..ROW], &[i as u8 + 1; ROW]);
+            assert_eq!(bytes[ROW], 0);
+        }
+        // SAFETY: recommit the missing region inside the live reservation.
+        assert_eq!(unsafe { VirtualAlloc(middle, PITCH, MEM_COMMIT, PAGE_READWRITE) }, middle);
+        assert_eq!(rows.write(src.as_ptr(), write_mapped), Ok(()));
+        // SAFETY: the middle region is committed again.
+        let bytes = unsafe { std::slice::from_raw_parts(middle.cast::<u8>(), ROW) };
+        assert_eq!(bytes, &[2; ROW]);
     }
 }
 
