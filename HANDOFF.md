@@ -1,6 +1,35 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, AURA source ports)
+## Latest checkpoint (2026-12-14, targeted GTX 1070 ports)
+
+Validated source revision: 461226f73fb4f13054469e0a93adb9e1bffdc795,
+based on 390c107. Keep MeshEmu and Balanced as defaults; NoMesh stays
+separate and experimental. Do not start the title or its GUI launcher.
+
+- Paging rejects an overflowing range before changing allocator state.
+- Lazy shadow replay refreshes cascade state; a failed Darp readback cannot
+  publish a partial landing as complete.
+- Private frame-generation resize waits for pending work on either side.
+  The hitch counters now retain copy totals across a one-second rollover.
+- Aligned, write-combined upload reads can use AVX2. Unaligned and unsupported
+  reads retain the scalar path; the change does not apply to readback memory.
+- The AMER wind shader has a test-only contract and output oracle; it is not
+  selected by the production renderer.
+
+Windows: 669 GPU library tests passed (50 ignored in that run); the offline
+release check with diagnostics passed. Separate D3D12 checks on a GTX 1070
+passed for delayed frame-generation resize and the AMER wind shader. The
+wind test reported 0, 4 and 2 changed elements out of 512, with all remaining
+guards intact. The AVX2 and memcpy paths matched byte for byte in four
+write-combined upload cases, 100 trials per path and case. Median times
+(memcpy / AVX2) were 1.4 / 0.3 us for 32 x 8, 373.2 / 87.2 us for 240 x 512,
+3.494 / 0.282 ms for 4016 x 256, and 4.274 / 0.249 ms for 4096 x 256.
+These are synthetic transfer timings, not in-title FPS or image validation.
+
+The existing desktop package is still 71ceec3. No package, game files,
+settings, save data, driver profiles, or Gemini worktree state were changed.
+
+## Previous checkpoint (2026-12-14, AURA source ports)
 
 Reviewed AURA v1.0.3 at e0a28e2402cac47ba6907fdcc3ccfb3b68fc4e55 against
 vodka-oldGPUs 71ceec3. Keep MeshEmu and Balanced as defaults and NoMesh
