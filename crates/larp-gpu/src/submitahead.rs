@@ -187,8 +187,9 @@ fn push(work: Work) {
 pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
-    push(Work::Lists(ahead));
+    // Stop before push: it can wait for room (FULL_US) or run the work inline.
     add(TAKE_US, began.elapsed().as_micros() as u64);
+    push(Work::Lists(ahead));
 }
 
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
