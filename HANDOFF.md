@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, reuse CPU mip staging metadata)
+## Latest checkpoint (2026-12-14, correct upload cancellation and optional pacing)
+
+- A texture worker's pending queue charge now survives the Reading-to-Read transition and is returned exactly once on cancellation. Released work cannot charge the next batch; the original 256 MiB admission bound, oversized-first rule, drain behavior and lock order remain. An independent native Rust model failed the same two old accounting cases and passed all four after the fix; three integrated CPU tests passed. No device I/O or actual streaming measurements.
+- The opt-in plain-present FPS cap keeps the original deadline if the thread is delayed before it starts waiting. The guest clock, enabled settings and wake rebase are unchanged. Five integrated CPU tests passed. Fake-clock replays are evidence about the calculation, not about actual Windows wait time or FPS.
+- Offline shader preparation drops the original input after the selection policy and drops the owned translation before returning the worker slot. Code paths and counters are preserved. Two native old tests failed for the expected reasons; all 15 native CPU preparation tests passed with the fix. No measured RSS or time claim.
+- The launcher tooltip distinguishes a 2 GiB free-RAM cutoff from reserving memory and describes conditional MVFG prewarm. TypeScript no-output check passed; no control defaults changed. 732 library tests passed, zero failed, 68 ignored; offline release diagnostics check passed in the selected tree. Game, GUI and installed package were untouched.
+
+## Previous checkpoint (2026-12-14, reuse CPU mip staging metadata)
 
 - The texture staging path retains its existing vector of footprints when all work stays on CPU, and reuses the same allocation with stable order when compute takes some pieces. Compute sees original offsets; CPU offsets are repacked only after a piece actually moves to compute. Two exact Windows CPU tests cover all selection masks, disabled compute/hash cases, empty selection, alignment and allocation identity.
 - Full CPU texture rows borrow the immutable mip layout instead of cloning its mip table for each slice. Partial reads still use an owned, relocated layout; byte and padding results are unchanged. The old pointer-identity check alone failed, and all three exact native CPU cases pass with the fix.
