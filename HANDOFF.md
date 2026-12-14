@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, fewer CPU locks in MeshEmu scratch)
+## Latest checkpoint (2026-12-14, portable MeshEmu path preflight)
+
+- Validated source 477443eb594c28a2c073bc32a74893f3e35a1627. Windows GPU library 702 passed, 62 ignored, zero failures; offline release diagnostics check passed.
+- Check MeshEmu's expected title data directory before preparing the profile. A regular file or a source-tree marker at that path is refused without listing or changing its contents. NoMesh paths remain separately validated.
+- Plain relative roots resolve against the local FileSystem provider, fixing a reproduced Windows PowerShell 5.1 error when the parent path has brackets. Relative roots from a non-filesystem provider are refused. Existing absolute-path and item/reparse checks stay in place.
+- 68 offline cases passed separately in Windows PowerShell 5.1 and PowerShell 7, including read-only custom profiles and synthetic stale directories. No executable ran, no desktop installation or launch default changed.
+
+## Previous checkpoint (2026-12-14, fewer CPU locks in MeshEmu scratch)
 
 - Validated source dad1f59786c697821bca6029a869792f00b08f8c. Windows GPU library 702 passed, 62 ignored, zero failures; offline release diagnostics check passed.
 - The indirect scratch cursor lives with the per-list resource under one lock instead of three lock acquisitions. A new recording ID starts at zero; a failed reservation does not consume space; the displaced resource stays alive through list completion. No submission order, fence or quality change.
