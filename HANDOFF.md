@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, bound CPU texture upload cuts)
+## Latest checkpoint (2026-12-14, targeted renderer coverage and bounded F9 graph scratch)
+
+- The expanded F9 frame-time graph now selects the same upper median using bounded stack scratch rather than a temporary heap Vec. In 73,205 Windows CPU cases (35,700 wrapped rings), median bits, bars and styles matched exactly. For a full graph the isolated median operation made one 480-byte allocation before and none after. The recording path, minute history, refresh rate and whole-game FPS were not changed or measured.
+- Added a test showing that a byte-identical warm NoMesh cache cannot replace a manifest-listed runtime shader. 95 inert cases passed under Windows PowerShell 5.1 and PowerShell 7. Runtime selection, manifest trust policy, packages and files were not changed.
+- Extended the shader-form test for declared views without a fixed PSV structure. Eight native CPU cases passed, including expected rejections of three mutants. Production shaders, hardware features and variant selection logic were unchanged.
+- 748 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only, no title, settings, existing installation or distribution touched.
+
+## Previous checkpoint (2026-12-14, bound CPU texture upload cuts)
 
 - CPU detiling respects the exact mapped upload range and ends after the last active element. In the 960x960 two-layer/two-mip integer-only example, the old range would be 128 bytes longer than the logical upload buffer. No old out-of-range slice was constructed, and no physical overwrite, crash or live driver failure was observed.
 - All three callers provide the exact upload cut bound. If a placement cannot fit, that group is rejected before the first write. The row and depth stride, allocation size, copy plan, valid packing, and existing recoverable fallback are preserved. No new heap allocation.
