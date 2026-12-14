@@ -15037,6 +15037,31 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
     }
 }
 
+/// Only deduplicate a confirmed removal of the process's one host device.
+/// A live device, a different reason or an unrelated allocation failure
+/// must still be reported. No state is checked on successful allocations.
+fn readback_warning_due(last: &AtomicU32, reason: Option<windows::core::HRESULT>) -> bool {
+    let code = reason.map_or(0, |hr| hr.0 as u32);
+    let previous = last.swap(code, Ordering::Relaxed);
+    code == 0 || code != previous
+}
+
+#[test]
+fn readback_warning_only_coalesces_repeated_confirmed_removals() {
+    let last = AtomicU32::new(0);
+    let hung = Some(DXGI_ERROR_DEVICE_HUNG);
+    let reset = Some(DXGI_ERROR_DEVICE_RESET);
+    assert!(readback_warning_due(&last, hung));
+    for _ in 0..1024 {
+        assert!(!readback_warning_due(&last, hung));
+    }
+    assert!(readback_warning_due(&last, reset));
+    assert!(!readback_warning_due(&last, reset));
+    assert!(readback_warning_due(&last, None));
+    assert!(readback_warning_due(&last, None));
+    assert!(readback_warning_due(&last, reset));
+}
+
 impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need, counted in `pool`
@@ -15093,7 +15118,16 @@ impl Host {
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
+                static LAST_REMOVAL: AtomicU32 = AtomicU32::new(0);
+                let reason = if e.code() == DXGI_ERROR_DEVICE_REMOVED {
+                    // SAFETY: a status query on the live COM object.
+                    unsafe { self.device.GetDeviceRemovedReason() }.err().map(|why| why.code())
+                } else {
+                    None
+                };
+                if readback_warning_due(&LAST_REMOVAL, reason) {
+                    tracing::warn!(error = %e, size, ?reason, "host buffers: no read-back buffer");
+                }
                 None
             }
         }
