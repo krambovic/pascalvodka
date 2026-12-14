@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, correct telemetry and skip redundant preparation work)
+## Latest checkpoint (2026-12-14, reuse CPU mip staging metadata)
+
+- The texture staging path retains its existing vector of footprints when all work stays on CPU, and reuses the same allocation with stable order when compute takes some pieces. Compute sees original offsets; CPU offsets are repacked only after a piece actually moves to compute. Two exact Windows CPU tests cover all selection masks, disabled compute/hash cases, empty selection, alignment and allocation identity.
+- Full CPU texture rows borrow the immutable mip layout instead of cloning its mip table for each slice. Partial reads still use an owned, relocated layout; byte and padding results are unchanged. The old pointer-identity check alone failed, and all three exact native CPU cases pass with the fix.
+- Independent optimized CPU microfixtures repeated three times. Eleven placement records took 307–313 ns before and 62–64 ns after per synthetic batch. In a separate six-slice tiled array fixture, layout selection plus detile took 730–743 vs 653–665 ns per slice with identical output; the partial case is unchanged in intent and no speed claim is made for it. Not title FPS or measured loading time.
+- The combined source passed 728 library tests, zero failed, 68 ignored; offline release diagnostics check passed. The game and UI were not launched. No backend defaults, driver, existing installation or saves changed.
+
+## Previous checkpoint (2026-12-14, correct telemetry and skip redundant preparation work)
 
 - Capture diagnostics keep slot-exhaustion misses with the draw they belong to. Two Windows CPU tests reproduced cross-frame miscounting and all four diagnostics-only tests passed after correction. The capture limit, GPU work, and text format are unchanged.
 - The launcher accepts FPS and frame time as a finite pair from the same real host sample. A pacing limit no longer overwrites the readout. Verified with four inert Node tests and the local TypeScript no-output check. No whole-window aggregation or FPS multiplier added.
