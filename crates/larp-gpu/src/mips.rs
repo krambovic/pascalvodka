@@ -1932,7 +1932,7 @@ struct Store {
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
-    /// and the frame at the drop, the bytes.
+    /// and the frame at the drop, the bytes grouped by those two clocks.
     going: VecDeque<(u64, u64, u64)>,
     /// The frame and the time ([`crate::host::now_ms`]) of the last look
     /// at the card's memory ([`Store::trim`]).
@@ -1955,7 +1955,54 @@ fn mip_trim_refreshes_while_frames_are_stalled() {
     assert!(trim_due(Some((1, 100)), 2, 101));
 }
 
+#[test]
+fn mip_trim_groups_stalled_drops_without_losing_either_retirement_clock() {
+    let mut store = Store::default();
+    let mut separate = Vec::new();
+    // At a zero keep limit (including missing DXGI figures), every release
+    // enters this accounting. A long load can stay in a single frame.
+    for (started, frame, drops) in [(7, 40, 65_536), (8, 40, 512), (8, 41, 128), (9, 41, 32)] {
+        for i in 0..drops {
+            let bytes = (1 + (i % 8) as u64) << 12;
+            separate.push((started, frame, bytes));
+            store.record_drop(started, frame, bytes);
+        }
+    }
+    assert_eq!(store.going.len(), 4);
+    println!("pending drop records: {} separate, {} grouped", separate.len(), store.going.len());
+    // The budget can return before the frame moves. Later the first
+    // submission finishes before the second; the last finishes after
+    // both frames are old enough. The old per-texture sum is the oracle.
+    for (finished, frame, expected) in [(7, 41, 4), (7, 42, 4), (7, 43, 3), (8, 43, 2), (8, 44, 1), (9, 44, 0)] {
+        separate.retain(|&(started, at, _)| finished < started || frame - at < GOING_FRAMES);
+        store.expire_drops(finished, frame);
+        assert_eq!(store.going.len(), expected);
+        assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), separate.iter().map(|g| g.2).sum::<u64>());
+    }
+    // Never wrap a coalesced record, even on an impossible byte estimate.
+    store.record_drop(9, 44, u64::MAX);
+    store.record_drop(9, 44, 1);
+    assert_eq!(store.going.len(), 2);
+}
+
 impl Store {
+    /// These entries hold no resources, only an estimate of bytes still
+    /// charged. Adjacent drops with both clocks equal always expire together.
+    fn record_drop(&mut self, started: u64, frame: u64, bytes: u64) {
+        if let Some((submission, at, held)) = self.going.back_mut()
+            && (*submission, *at) == (started, frame)
+            && let Some(sum) = held.checked_add(bytes)
+        {
+            *held = sum;
+            return;
+        }
+        self.going.push_back((started, frame, bytes));
+    }
+
+    fn expire_drops(&mut self, finished: u64, frame: u64) {
+        self.going.retain(|&(started, at, _)| finished < started || frame.saturating_sub(at) < GOING_FRAMES);
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -2046,8 +2093,7 @@ impl Store {
             return;
         }
         self.looked = Some((frame, now));
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame.saturating_sub(at) < GOING_FRAMES);
+        self.expire_drops(crate::host::finished(), frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
@@ -2110,7 +2156,7 @@ impl Store {
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.record_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
