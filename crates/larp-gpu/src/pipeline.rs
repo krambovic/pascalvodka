@@ -594,11 +594,25 @@ fn depth_first(container: &[u8]) -> bool {
     })
 }
 
+/// DXIL used to generate a pixel stage. A replacement and its translation
+/// share the same Shader but may write SV_Position in different registers.
+#[cfg_attr(test, derive(Clone))]
+struct QuadSource<'a> {
+    first: &'a Arc<Shader>,
+    fallback: bool,
+    bytes: Arc<[u8]>,
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let first_dxil = first.dxil_bytes(false, false)?;
+/// nothing of the title's and stores nothing. Return the exact input too:
+/// the same build will need it for the first stage of the host pipeline.
+fn quad_mask_stage<'a>(
+    first: &'a Arc<Shader>,
+    fallback: bool,
+    load: impl FnOnce(&Shader, bool, bool) -> Option<Arc<[u8]>>,
+) -> Option<(Arc<Shader>, QuadSource<'a>)> {
+    let first_dxil = load(first, false, fallback)?;
     let mut host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
@@ -619,7 +633,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         dxil: Mutex::new(Some(dxil)),
         plan: OnceLock::new(),
     }));
-    Some(Arc::new(Shader {
+    let pixel = Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
@@ -631,7 +645,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
         ambient: None,
-    }))
+    });
+    Some((pixel, QuadSource { first, fallback, bytes: first_dxil }))
 }
 
 /// For a program that does not translate, what its replacement binds when
@@ -1458,6 +1473,7 @@ pub(crate) fn live_quads_report() {
 #[cfg(test)]
 mod shed_tests {
     use super::*;
+    mod quad_reuse;
     // Each fixture changes the same process-wide retained blob and byte counts.
     // Keep the store/shed/cleanup sequences from overlapping the counter assertions.
     static DXIL_FIXTURES: Mutex<()> = Mutex::new(());

@@ -846,6 +846,26 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// A generated quad-mask pixel stage just read its first stage's DXIL. Reuse
+/// it only for that very stage and attempt. Never carry the replacement's
+/// bytes into a fallback or the translated bytes into the original attempt.
+#[inline]
+pub(super) fn stage_dxils(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    fallback: bool,
+    quad_source: Option<super::QuadSource<'_>>,
+    load: impl Fn(&Shader, bool, bool) -> Option<Arc<[u8]>>,
+) -> Vec<Option<Arc<[u8]>>> {
+    if let Some(source) = quad_source
+        && source.fallback == fallback
+        && let [(first, _, false), (pixel, _, false)] = stages
+        && Arc::ptr_eq(first, source.first)
+    {
+        return vec![Some(source.bytes), load(pixel, false, fallback)];
+    }
+    stages.iter().map(|&(s, _, quad)| load(s, quad, fallback)).collect()
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -884,9 +904,12 @@ impl HostPipeline {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
         // The variant's pixel stage where the pipeline has none.
-        let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
-            _ => None,
+        let (quad_stage, quad_source) = match (quad, find("pixel"), mesh.or(find("vertex"))) {
+            (true, None, Some(first)) => {
+                let (pixel, source) = super::quad_mask_stage(first, fallback, Shader::dxil_bytes)?;
+                (Some(pixel), Some(source))
+            }
+            _ => (None, None),
         };
         // Each stage, and whether it runs its program's quad mask variant.
         let stages = if let Some(cs) = compute {
@@ -923,7 +946,7 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback)?;
         }
-        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        let dxils = stage_dxils(&stages, fallback, quad_source, Shader::dxil_bytes);
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
