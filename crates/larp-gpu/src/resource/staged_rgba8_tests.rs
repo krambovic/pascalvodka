@@ -1,6 +1,6 @@
 use super::PlacedFootprint;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
 const PITCH: usize = 272;
 const REGION: [u32; 6] = [3, 1, 0, 6, 3, 1];
@@ -120,18 +120,30 @@ fn staged_bgra8_unorm_partial_copy_preserves_earlier_rows_on_hardware() {
     check_staged_byte_color_copy(DXGI_FORMAT_B8G8R8A8_UNORM);
 }
 
-fn check_staged_byte_color_copy(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+#[test]
+#[ignore = "requires an isolated hardware D3D12 process with enhanced barriers"]
+fn staged_bgra8_typeless_to_srgb_partial_copy_preserves_earlier_rows_on_hardware() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB};
+    check_staged_byte_color_pair(DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+}
+
+fn check_staged_byte_color_copy(format: DXGI_FORMAT) {
+    check_staged_byte_color_pair(format, format);
+}
+
+fn check_staged_byte_color_pair(source: DXGI_FORMAT, destination: DXGI_FORMAT) {
     use crate::host::wait_test_support::adapter_name;
     use crate::hostmem::Pool;
     use std::mem::ManuallyDrop;
     use std::time::{Duration, Instant};
     use windows::core::Interface;
 
+    assert!(matches!((source.0, destination.0), (28, 28) | (87, 87) | (90, 91)));
     let host = crate::host::host().expect("D3D12 host");
     eprintln!("D3D12 adapter: {}", adapter_name(host));
     let (mut dst, mut src) = shape();
-    src.Format = format;
-    dst.format = format.0 as u32;
+    src.Format = source;
+    dst.format = destination.0 as u32;
     assert!(dst.rgba8_2d());
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut texture: Option<ID3D12Resource> = None;
@@ -174,7 +186,8 @@ fn check_staged_byte_color_copy(format: windows::Win32::Graphics::Dxgi::Common::
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: src.Format, Width: fp.width, Height: fp.height, Depth: fp.depth, RowPitch: fp.row_pitch,
+                    Format: DXGI_FORMAT(fp.format as i32), Width: fp.width, Height: fp.height,
+                    Depth: fp.depth, RowPitch: fp.row_pitch,
                 },
             },
         },
@@ -199,7 +212,10 @@ fn check_staged_byte_color_copy(format: windows::Win32::Graphics::Dxgi::Common::
         // the texture left in COPY_SOURCE by the first, on the same queue.
         unsafe {
             if region.is_none() {
-                list.list.CopyTextureRegion(&tex, 0, 0, 0, &placed(&upload, fp), None);
+                // Upload in the texture's own format. The readback below
+                // uses the destination footprint, including 91 for 90 -> 91.
+                let upload_fp = PlacedFootprint { format: src.Format.0 as u32, ..fp };
+                list.list.CopyTextureRegion(&tex, 0, 0, 0, &placed(&upload, upload_fp), None);
                 list.list.ResourceBarrier(&[crate::host::transition(
                     &texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
@@ -240,5 +256,8 @@ fn check_staged_byte_color_copy(format: windows::Win32::Graphics::Dxgi::Common::
         lists[i].land_readbacks_for_test();
         assert_eq!(guest, expected, "all rows, padding and both guards after list {i}");
     }
-    eprintln!("DXGI {}: 65x3 then 3x2 at (3,1), repeated; pitch 512/256 -> 272; all 848 bytes matched", format.0);
+    eprintln!(
+        "DXGI {} -> {}: 65x3 then 3x2 at (3,1), repeated; pitch 512/256 -> 272; all 848 bytes matched",
+        source.0, destination.0,
+    );
 }
