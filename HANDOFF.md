@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, report dropped mip texture counts and bytes together)
+## Latest checkpoint (2026-12-14, skip irrelevant memory probes during offline preparation)
+
+- Offline shader preparation skips a system memory probe when admitting the first active job, and when calculating the queue budget for pools of at most two workers. Their decisions cannot change with the probe result. Keep the pressure query for every other affected decision, without caching or changing memory limits, mutex order, or accounting.
+- The fresh native CPU test verified budgets, changing pressure, FIFO, EOF and counted probes with 64 synthetic jobs at one, two, and eight workers. This counts queries, not elapsed shader preparation, frame times, or FPS. 716 plain GPU-library tests passed (65 ignored) along with the offline release diagnostics check.
+- No game/launcher was opened. Existing installation, package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, report dropped mip texture counts and bytes together)
 
 - Diagnostics sample dropped mip texture counts and bytes together with the existing mip store lock. This prevents a final drop from being reported without its bytes when another sample cuts between the increments. Other counters, budgets, cadence and allocation behavior are unchanged; no new lock was added.
 - The fresh diagnostic harness passed four CPU cases, including the split sample regression without GPU work. 716 plain GPU-library tests passed (65 ignored), and the offline release diagnostics check passed.
