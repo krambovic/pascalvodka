@@ -667,27 +667,40 @@ fn grouped_writes_take_precedence_over_verification_on_hardware() {
 #[test]
 #[ignore = "requires an isolated hardware D3D12 process with enhanced barriers"]
 fn delayed_cpu_landings_keep_two_device_snapshots_on_hardware() {
+    delayed_snapshots(&[0x00, 0xff]);
+}
+
+#[test]
+#[ignore = "requires an isolated hardware D3D12 process with enhanced barriers"]
+fn delayed_cpu_landings_keep_the_uncached_fifth_snapshot_on_hardware() {
+    // Four busy cached resources, then one transient held by its Back.
+    delayed_snapshots(&[0x00, 0xff, 0x5a, 0xa5, 0x33]);
+}
+
+fn delayed_snapshots(masks: &[u8]) {
     use std::mem::ManuallyDrop;
     use std::time::{Duration, Instant};
 
+    assert!(matches!(masks.len(), 2 | 5));
     let host = crate::host::host().expect("LARP D3D12 host");
     let queue = adapter_and_queue(host);
     // SAFETY: this fixture is the only user of the queue and fence.
     let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     assert!(objects().is_empty(), "run this fixture in a separate process");
     let mut guest = Guest::new();
-    let seed = vec![0x5a; SIZE];
-    guest.fill(0..SIZE, seed[0]);
+    let mut payload = vec![0x5a; SIZE];
+    guest.fill(0..SIZE, payload[0]);
     let ptr = guest.pointer().cast_const();
     let shadow = guest.create();
     let rb = shadow.readback().unwrap();
     let seq = rb.seq.load(Relaxed);
     let before = counts();
     // Private queue completion must not advance the host's retirement
-    // watermark: both CPU landings will still be pending after the waits.
+    // watermark: all CPU landings will still be pending after the waits.
     let finished = crate::host::finished();
-    let tickets = [finished.checked_add(1).unwrap(), finished.checked_add(2).unwrap()];
-    assert_ne!(tickets[1], u64::MAX);
+    let count = masks.len() as u64;
+    assert_ne!(finished.checked_add(count).unwrap(), u64::MAX);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let send = |ticket: u64, bytes: &[u8]| {
         assert_eq!(bytes.len(), SIZE);
         let source = upload(host, bytes);
@@ -704,6 +717,9 @@ fn delayed_cpu_landings_keep_two_device_snapshots_on_hardware() {
         assert_eq!(copies.len(), 1);
         assert!(Arc::ptr_eq(&copies[0].rb, rb) && Arc::ptr_eq(&copies[0].shadow, &shadow));
         assert_eq!(copies[0].ranges.as_slice(), [(0, SIZE)]);
+        // Record identity only: an extra COM reference could hide a
+        // premature release of the uncached resource.
+        let id = copies[0].buffer.as_raw() as usize;
         let tail = list.open_behind().expect("fixture copy-back list");
         super::record(tail.list(), &copies);
         super::recorded(&list, copies, crate::frame::current());
@@ -712,6 +728,7 @@ fn delayed_cpu_landings_keep_two_device_snapshots_on_hardware() {
 
         // No helper thread or event. On a signal error or timeout, retain
         // all possibly in-flight references until this failed process exits.
+        assert!(Instant::now() < deadline, "fixture deadline before ticket {ticket}");
         let flight = ManuallyDrop::new((queue.clone(), fence.clone(), commands, source, list));
         let (direct, mark, commands, _, _) = &*flight;
         // SAFETY: the lists are closed; flight owns their allocator leases,
@@ -720,7 +737,6 @@ fn delayed_cpu_landings_keep_two_device_snapshots_on_hardware() {
             direct.ExecuteCommandLists(commands);
             direct.Signal(mark, ticket).unwrap();
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             // SAFETY: a plain query of this fixture's live fence.
             let done = unsafe { mark.GetCompletedValue() };
@@ -733,34 +749,54 @@ fn delayed_cpu_landings_keep_two_device_snapshots_on_hardware() {
         }
         // SAFETY: a plain query after the private fence reached its ticket.
         unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
-        ManuallyDrop::into_inner(flight).4
+        (ManuallyDrop::into_inner(flight).4, id)
     };
 
-    let first: Vec<_> = (0..SIZE).map(|i| (i ^ (i >> 8)) as u8).collect();
-    let second: Vec<_> = first.iter().map(|&byte| !byte).collect();
-    let a = send(tickets[0], &first);
-    let b = send(tickets[1], &second);
-    assert_eq!(crate::host::finished(), finished);
-    {
+    let check_cache = |ids: &[usize]| {
         let slots = rb.buffers.lock().unwrap();
-        assert_eq!(slots.len(), 2);
-        assert_eq!([slots[0].1, slots[1].1], tickets);
-        assert_ne!(slots[0].0.as_raw(), slots[1].0.as_raw());
+        assert_eq!(slots.len(), ids.len().min(4));
+        for (i, (buffer, ticket)) in slots.iter().enumerate() {
+            assert_eq!(buffer.as_raw() as usize, ids[i]);
+            assert_eq!(*ticket, finished + i as u64 + 1);
+        }
+    };
+    let fill = |bytes: &mut [u8], mask: u8| {
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (i ^ (i >> 8)) as u8 ^ mask;
+        }
+    };
+    let mut pending = Vec::with_capacity(masks.len());
+    let mut ids = Vec::with_capacity(masks.len());
+    for (i, &mask) in masks.iter().enumerate() {
+        fill(&mut payload, mask);
+        let (list, id) = send(finished + i as u64 + 1, &payload);
+        assert!(!ids.contains(&id), "busy snapshot reused at index {i}");
+        ids.push(id);
+        pending.push(list);
+        check_cache(&ids);
     }
-    let sent = 2 * SIZE as u64;
+    assert_eq!(crate::host::finished(), finished);
+    let sent = count * SIZE as u64;
     let mut errors = Vec::new();
-    check("both fenced", ptr, &seed, before, [sent, 0, 2, 2, 0, 0], &mut errors);
-    assert_eq!(rb.in_air.lock().unwrap().len(), 2);
+    payload.fill(0x5a);
+    let stage = if count == 2 { "both fenced" } else { "five fenced" };
+    check(stage, ptr, &payload, before, [sent, 0, count, count, 0, 0], &mut errors);
+    assert_eq!(rb.in_air.lock().unwrap().len(), masks.len());
     assert_eq!(rb.seq.load(Relaxed), seq);
-    for (i, (list, expected)) in [(&a, &first), (&b, &second)].into_iter().enumerate() {
+    let labels = ["first", "second", "third", "fourth", "uncached fifth"];
+    for (i, list) in pending.into_iter().enumerate() {
+        fill(&mut payload, masks[i]);
         list.land_readbacks_for_test();
         list.land_readbacks_for_test(); // Each submission is consumed once.
         let n = i as u64 + 1;
-        let delta = [sent, n * SIZE as u64, 2, 2, n, 0];
-        check(if i == 0 { "first" } else { "second" }, ptr, expected, before, delta, &mut errors);
-        assert_eq!(rb.in_air.lock().unwrap().len(), 1 - i);
+        let delta = [sent, n * SIZE as u64, count, count, n, 0];
+        check(labels[i], ptr, &payload, before, delta, &mut errors);
+        check_cache(&ids);
+        assert_eq!(rb.in_air.lock().unwrap().len(), masks.len() - i - 1);
         assert_eq!(rb.seq.load(Relaxed), seq + 2 * n);
-        assert_eq!(*rb.hash.lock().unwrap(), Some(*blake3::hash(expected).as_bytes()));
+        assert_eq!(*rb.hash.lock().unwrap(), Some(*blake3::hash(&payload).as_bytes()));
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let cached = rb.buffers.lock().unwrap().len();
+    eprintln!("readback snapshots: {} distinct, {cached} cached, {} transient", ids.len(), ids.len() - cached);
 }
