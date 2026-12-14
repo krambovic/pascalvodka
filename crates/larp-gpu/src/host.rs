@@ -1483,7 +1483,13 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, std::time::Instant::now()));
+    // The relay publishes FINISHED before taking this same lock. A flight
+    // already complete at registration has zero residual wait, not zero GPU time.
+    if finished() >= flown {
+        p.land.0 += 1;
+    } else {
+        p.flying.push_back((flown, std::time::Instant::now()));
+    }
 }
 
 /// Submissions up to `last` have landed: the presents among them.
