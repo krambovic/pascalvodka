@@ -121,6 +121,14 @@ or apply a standard package update in the NoMesh folder. Back up saves
 before comparing builds. To switch back, select `MeshEmu`; no file swap
 is needed.
 
+**Side-by-side updates.** Keep the old parent folder in place. Use a new
+`-Root` for the new version and let `-PrepareOnly` create its MeshEmu
+configuration. Don't copy the old `launcher-config.json`: its absolute
+paths still point to the rollback copy. The selector rejects mismatched
+paths, but if you open the new launcher directly and install an update,
+it can replace the old `vodka.exe`. To open the previous version, pass
+its original parent folder to `-Root` and specify `-Renderer MeshEmu`.
+
 The selector passes separate cache, data and shader paths to the process
 it starts. `-PrepareOnly` does not change your shell environment for later
 manual runs. Running `Run-Pascal.cmd` directly bypasses `launcher-config.json`
