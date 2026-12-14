@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, omit unrequested Pascal miss shader from ZIP)
+## Latest checkpoint (2026-12-14, avoid early notifications for a lone progress waiter)
+
+- Deferred command recording notifies a lone external progress waiter when its requested chunk arrives, or on close. Overlapping waits preserve the previous conservative notifications until the group drains. Worker handoff conditions, ownership and timeout checks stay as before.
+- The fresh isolated thin test harness passed 41 CPU cases (2 ignored), including deterministic notification decisions and concurrent progress/close. Four synthetic completions notify twice rather than four times for target three; that counts calls, not OS wakeups or measured title performance. The ordinary 715 GPU-library tests passed (64 ignored), and the offline release diagnostics check passed.
+- No game/launcher was opened. Existing installation, package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, omit unrequested Pascal miss shader from ZIP)
 
 - Packaging now leaves aside stale staging outputs when their source no longer requests a Pascal miss variant. Required variants still need a present, fresh file and intact direct includes. No staging files or existing distribution files are deleted.
 - A temporary ZIP fixture reproduced the extra entry in both PowerShell 5.1 and 7. Both then passed with the six exact intended entries, keeping the inert orphan input unchanged. The ordinary 713 library tests passed (64 ignored), and the offline release diagnostics check passed.
