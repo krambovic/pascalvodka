@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, replace only an unsent mip readback list after Close fails)
+## Latest checkpoint (2026-12-14, stream small shader source candidates during offline preparation)
+
+- Small files up to one MiB no longer build a temporary list of shader sources. Keep the same file reads, packed-first then raw byte order, recognized formats and downstream de-duplication, while respecting the consumer's first refusal before parsing additional entries. The existing windowed scan shares the visitor without changing its ranges.
+- Two exact Windows CPU-only test cases exercised every short-output prefix, both packed and raw sources, damaged packed data, and the previous queue probe controls. 720 plain GPU-library tests passed (65 ignored) along with the offline release diagnostics check. This removes temporary storage, not a measured game or preparation time gain.
+- No existing game files, installed cache, launcher, or graphics defaults were used or changed.
+
+## Previous checkpoint (2026-12-14, replace only an unsent mip readback list after Close fails)
 
 - The private DIRECT list used for texture reads is not reusable after a failed Close. Before any submission, release that list and then its allocator. The next request can lazily build a replacement with the same retained fence/event. Keep the original error, do not immediately retry, and do not change Reset, Cast, submission or post-submit safety behavior.
 - CPU-only tests reproduced retained unusable pair state under the old policy, now validate list-before-allocator release and subsequent recovery with fake objects. The two exact targeted cases passed, as did 720 ordinary GPU-library tests (65 ignored) and the offline release diagnostics check. No real D3D12 failures or driver resets were induced.
