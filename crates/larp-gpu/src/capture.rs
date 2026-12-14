@@ -745,12 +745,20 @@ struct ByteRead {
     len: u64,
     note: String,
     title: Option<Vec<u8>>,
-    host: Result<(u64, u64, String), String>,
+    host: Result<(u64, u64, String), ByteMiss>,
 }
 
 /// Frame, operation, stage, notes, and views of a captured draw.
 #[cfg(feature = "diagnostics")]
 type ByteDraw = (u64, u64, String, Vec<String>, Vec<ByteRead>);
+
+/// A view can be recorded a present early. Keep the reason with the
+/// view so a dump cannot consume a later frame's overflow count.
+#[cfg(feature = "diagnostics")]
+enum ByteMiss {
+    NoRoom(String),
+    Other(String),
+}
 
 #[cfg(feature = "diagnostics")]
 #[derive(Default)]
@@ -761,8 +769,15 @@ struct ByteMisses {
 
 #[cfg(feature = "diagnostics")]
 impl ByteMisses {
-    fn describe(&mut self, why: &str) -> String {
+    fn describe(&mut self, miss: &ByteMiss) -> String {
         self.unread += 1;
+        let why = match miss {
+            ByteMiss::NoRoom(why) => {
+                self.full += 1;
+                why
+            }
+            ByteMiss::Other(why) => why,
+        };
         format!("host not read: {why}")
     }
 }
@@ -774,26 +789,25 @@ struct Bytes<B = ID3D12Resource> {
     /// Slots handed out.
     next: u64,
     draws: Vec<ByteDraw>,
-    /// Views whose host bytes were not read for want of slots.
-    full: u64,
 }
 
 #[cfg(feature = "diagnostics")]
 impl<B> Bytes<B> {
     fn new(buffer: B) -> Self {
-        Self { buffer, next: 0, draws: Vec::new(), full: 0 }
+        Self { buffer, next: 0, draws: Vec::new() }
     }
 
-    fn reserve(&mut self, what: &str, len: u64, offset: u64, width: u64, held: u64) -> Result<(u64, u64), String> {
+    fn reserve(&mut self, what: &str, len: u64, offset: u64, width: u64, held: u64) -> Result<(u64, u64), ByteMiss> {
         // No further than the buffer, nor than what it holds of the
         // view's memory (past that are another copy's bytes).
         let n = len.min(width.saturating_sub(offset)).min(held);
         if n == 0 {
-            return Err(format!("{what}: offset {offset:#x} past its end ({width:#x}), or nothing held there"));
+            return Err(ByteMiss::Other(format!(
+                "{what}: offset {offset:#x} past its end ({width:#x}), or nothing held there"
+            )));
         }
         if self.next >= BYTES_SLOTS {
-            self.full += 1;
-            return Err(format!("{what}: no room left in the readback buffer"));
+            return Err(ByteMiss::NoRoom(format!("{what}: no room left in the readback buffer")));
         }
         let slot = self.next;
         self.next += 1;
@@ -803,12 +817,11 @@ impl<B> Bytes<B> {
     fn take_draws(&mut self, frame: u64) -> (Vec<ByteDraw>, u64, ByteMisses) {
         let (mine, later): (Vec<_>, Vec<_>) = self.draws.drain(..).partition(|d| d.0 <= frame);
         self.draws = later;
-        let full = std::mem::take(&mut self.full);
         let used = self.next;
         if self.draws.is_empty() {
             self.next = 0;
         }
-        (mine, used, ByteMisses { unread: 0, full })
+        (mine, used, ByteMisses::default())
     }
 }
 
@@ -873,7 +886,7 @@ pub(crate) fn draw_bytes(
         let len = v.len.min(BYTES_SLOT);
         let mut title = vec![0u8; len as usize];
         let title = (v.address != 0 && crate::host::read_title(v.address as *const u8, &mut title)).then_some(title);
-        let host = v.host.and_then(|(buffer, offset, what, held)| {
+        let host = v.host.map_err(ByteMiss::Other).and_then(|(buffer, offset, what, held)| {
             // SAFETY: a live resource.
             let width = unsafe { buffer.GetDesc() }.Width;
             let (slot, n) = bytes.reserve(&what, len, offset, width, held)?;
