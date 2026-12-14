@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, restored bindings readiness and smaller diagnostic PNG input)
+## Latest checkpoint (2026-12-14, avoid copying old DXIL for view-free validation)
+
+- Miss forms and full forms without extra structure views can validate a borrowed host shader; no need to clone the old DXIL just before replacing it. The original cloned private candidate and binding checks remain when views need editing. Refusals still leave the original shader untouched; selection, replacement bytes and cache-key logic did not change.
+- A separate Windows native CPU matrix reproduced all 26 equivalent outcomes, including refusals; old nonempty DXIL copies were 14 versus 6 across that fixture. That is a count of copies on the modeled code path, not loading time, driver activity, or game FPS. The temporary matrix is not part of this source commit.
+- 753 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only, no title, app, driver, runtime downloads, existing installation or distribution touched.
+
+## Previous checkpoint (2026-12-14, restored bindings readiness and smaller diagnostic PNG input)
 
 - Saving or resetting Keybinds now rechecks readiness when it creates an initial bindings file or restores the missing configured file. Older async path results cannot overwrite the latest result. Ordinary key edits and shader preparation completion do not trigger extra scans. Windows inert Node: 27/41 old, 127/127 combined after; TypeScript noEmit passed. No runtime, process, preset or FSR behavior changed.
 - Diagnostic target PNG dumping can borrow mapped RGBA8 and BGRA8/BGRX8 rows for the already-supported tested formats. The unchanged writer extracts the same RGB scanlines from the existing stride and drops alpha/X before unmap; other formats keep the existing converter. The full normalized RGBA intermediate would be 8,294,400 bytes at 1080p. A 720-case CPU model and two Windows Rust tests confirmed scanline equivalence including odd dimensions and varying alpha/X. No screenshots, title frames or FPS were recorded.
