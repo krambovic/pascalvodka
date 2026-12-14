@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, keep short sparse tile runs in the scratch buffer)
+## Latest checkpoint (2026-12-14, verify diagnostics and portable MeshEmu packaging)
+
+- Frame CSV uses Rust-compatible half-up rounding when P95/P99 lands exactly between two sample indices. Two prior expected failures; six Python tests passed on Windows. The CSV schema and FPS calculation are unchanged.
+- Launcher diagnostics preserve the complete direct DXGI exit status for device removed/hung. One exact CPU harness checks both status codes. The GUI was not opened.
+- The portable-only MeshEmu ZIP preflight rejects a missing, empty or nested-only shader replacement set; the official MeshEmu portable artifact requires a nonempty root DXIL. Full installation checks and NoMesh are unchanged. Fifteen checks passed in each of Windows PowerShell 5.1 and PowerShell 7.
+- Selected source: 721 library tests passed, zero failed, 66 ignored; offline release diagnostics check passed. The game and launcher were not started; this does not establish in-game performance or visual parity. Existing installation/configuration unchanged.
+
+## Previous checkpoint (2026-12-14, keep short sparse tile runs in the scratch buffer)
 
 - The temporary sparse tile coalescer keeps up to four output runs inline and grows normally when necessary. Sorting, exact runs, mapping order, D3D12 argument arrays, resource ownership, and budgets do not change.
 - Two integrated CPU cases passed. The standalone optimized CPU excerpt matched all 14 cases with 12 -> 4 heap-backed finished scratch lists and repeated seven-block ABBA timings over 12 input patterns three times. For one mapped run the isolated timing was about 47–48 -> 6 ns per group; spill cases also improved in this fixture. These are isolated vector operations, not D3D12, frame time, or FPS.
