@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, staged RGBA8 copy and portable profile)
+## Latest checkpoint (2026-12-14, CPU and Pascal archive verification)
+
+- Test-only selection b3a7881249b6b28ebaecb82a86a4674ef07a9cfd. Windows GPU library 699 passed, 56 ignored, zero failures; offline release diagnostics check passed.
+- CPU preflight parser tests passed. On i5-9400F, read the marker in the existing v3 runtime as PE data, and verified the independent tiny baseline fixture as data had no marker. No inspected PE was executed; no legacy full-runtime claim.
+- The Rust launcher test harness (not the launcher itself) passed 3 CPU-policy cases and the standard-updater NoMesh guard. A placeholder frontend asset in the isolated test tree allowed Rust compilation; this was not a GUI build or install.
+- Official Windows SDK DXC and its sibling validator independently rebuilt and validated all 11 archived Pascal miss shaders, all byte-identical to the existing isolated copies. No replacement artifacts, renderer defaults, desktop installs or game launch.
+
+## Previous checkpoint (2026-12-14, staged RGBA8 copy and portable profile)
 
 - Validated source: 891684bb3da522441e3246175d4f5b3857247638. Windows larp-gpu library: 699 passed, 56 ignored, zero failures. Offline release diagnostics check passed.
 - Staged non-owned single-sample 2D RGBA8 readbacks now use the effective copy rectangle for GPU rows, while keeping the guest row pitch. GTX 1070 synthetic 65x3 full then 3x2 partial from source (3,1), repeated: all destination bytes matched, including untouched bytes and row padding. This checks correctness, not a game or FPS change.
