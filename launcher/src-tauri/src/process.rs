@@ -984,7 +984,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
+            format!("GPU Driver Reset / Device Removed (0x{hex:08X}): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.")
         }
         0xC000_0409 => {
             "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set vodka.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
@@ -1073,6 +1073,14 @@ mod tests {
         let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
         assert!(message.contains("Prepare Shaders again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
+    }
+
+    #[test]
+    fn shader_diagnostics_preserve_direct_dxgi_exit_codes() {
+        for (code, expected) in [(0x887A_0005_u32, "(0x887A0005)"), (0x887A_0006, "(0x887A0006)")] {
+            let message = diagnose_exit_code(Kind::Shaders, Some(code as i32), "");
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]
