@@ -312,6 +312,19 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
+// Presence controls Install vs Repair. Only exact verification can back a success message.
+function dlssRuntimeWarning(onlyId?: string): string {
+  const issues: string[] = []
+  for (const [id, label] of [['dlss', 'DLSS'], ['streamline', 'Streamline'], ['mfg', 'MFG-Unlocker']] as const) {
+    if (onlyId && onlyId !== 'all' && onlyId !== id) continue
+    const status = packages.find(pkg => pkg.id === id)?.status
+    if (status === 'Verified') continue
+    const reason = status === 'Installed' ? 'hash mismatch' : status === 'Missing' ? 'missing' : 'not checked'
+    issues.push(`${label}: ${reason}`)
+  }
+  return issues.length ? `${issues.join('; ')}. See Runtimes.` : ''
+}
+
 function dlssFgStackState(): {
   checked: boolean
   dlssReady: boolean
@@ -1115,19 +1128,17 @@ function renderMfgBannerOnPlay(): string {
 
   if (stack.streamlineReady && stack.mfgReady) {
     const enabled = config.launch.useMfgUnlocker
+    const warning = dlssRuntimeWarning()
+    const detail = manualOnly
+      ? ['This GTX does not support DLSS.', warning].filter(Boolean).join(' ')
+      : warning || (enabled ? 'MFG-Unlocker is turned on.' : 'Installed but turned off')
     return `
       <div class="mfg-inline-bar">
         <div class="mfg-inline-info">
           <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
           <span>
-            <strong>MFG-Unlocker v1.7.3</strong>
-            <span class="mfg-inline-sub">${
-              manualOnly ? 'This GTX does not support DLSS.' : enabled
-                ? usingDlssFg
-                  ? 'Active · DLSS Frame Gen unlocked for RTX 20/30/40'
-                  : 'Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'
-                : 'Installed but turned off'
-            }</span>
+            <strong>${warning ? 'MFG-Unlocker' : 'MFG-Unlocker v1.7.3'}</strong>
+            <span class="mfg-inline-sub">${esc(detail)}</span>
           </span>
         </div>
         <div class="mfg-inline-actions">
@@ -1256,13 +1267,15 @@ function renderFactsBarInner(): string {
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : 'Not set'
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 9
-  const rtOk = runtimesChecked && verifiedCount === totalCount
+  const totalCount = packages.length
+  const rtOk = runtimesChecked && verifiedCount === totalCount && !dlssRuntimeWarning()
+  const pending = totalCount - verifiedCount
+  const issue = packages.some(p => p.status === 'Installed') ? 'to check' : 'missing'
   const rtLabel = !runtimesChecked
     ? 'Checking runtimes…'
     : rtOk
       ? `${verifiedCount}/${totalCount} runtimes verified`
-      : `${totalCount - verifiedCount} runtime${totalCount - verifiedCount === 1 ? '' : 's'} missing`
+      : pending ? `${pending} runtime${pending === 1 ? '' : 's'} ${issue}` : 'Runtime check incomplete'
 
   return `
     <span class="fact-item" title="${esc(hardware?.gpu ?? '')}">
@@ -1437,7 +1450,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     const stack = dlssFgStackState()
     if (stack.checked) {
       if (stack.streamlineReady && stack.mfgReady) {
-        desc = 'MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
+        desc = dlssRuntimeWarning() || 'DLSS, Streamline and MFG-Unlocker runtime files verified.'
       } else {
         desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
         extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
@@ -3121,7 +3134,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
-    setNotice('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.')
+    setNotice(dlssRuntimeWarning() || 'DLSS, Streamline and MFG-Unlocker runtime files verified.')
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -3174,7 +3187,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
         ? await invoke<Package[]>('import_runtime', { larpExe, id, files })
         : await invoke<Package[]>('install_runtimes', { larpExe, id: act === 'all' ? null : act })
     runtimesChecked = true
-    setNotice(act === 'import' ? 'Verified and imported runtime files.' : 'Runtime installation complete.')
+    setNotice(act === 'import' ? 'Verified and imported runtime files.' : dlssRuntimeWarning(act) || 'Runtime installation complete.')
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
