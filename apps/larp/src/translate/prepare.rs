@@ -97,6 +97,39 @@ impl Queue {
         Some(bytes)
     }
 
+    // Keep the full input capacity charged until the optional pipeline check ends.
+    #[inline]
+    fn finish_job<B, S, E, D>(
+        &self,
+        size: usize,
+        bytes: B,
+        shader: Result<S, E>,
+        device: Option<&D>,
+        wanted: impl FnOnce(&S, &B) -> bool,
+        check: impl FnOnce(&D, &S) -> bool,
+    ) -> (bool, Option<bool>, Duration) {
+        let target = if let (Ok(s), Some(d)) = (&shader, device) && wanted(s, &bytes) {
+            Some((d, s))
+        } else {
+            None
+        };
+        // Only the selection policy needs the original container. The PSO
+        // check borrows the translated shader and finishes synchronously.
+        drop(bytes);
+        let mut pipeline_time = Duration::ZERO;
+        let mut made = None;
+        if let Some((device, shader)) = target {
+            let before = Instant::now();
+            made = Some(check(device, shader));
+            pipeline_time = before.elapsed();
+        }
+        let skipped = shader.is_err();
+        // Another worker can start as soon as the slot is returned.
+        drop(shader);
+        self.finish(size);
+        (skipped, made, pipeline_time)
+    }
+
     fn finish(&self, size: usize) {
         let mut q = lock(&self.state);
         q.bytes -= size;
@@ -256,24 +289,23 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 let before = Instant::now();
                 let shader = d3d12x::warm_container(&bytes);
                 let shader_time = before.elapsed();
-                let mut pipeline_time = Duration::ZERO;
-                let mut made = None;
-                if let (Ok(shader), Some(device)) = (&shader, &device)
-                    && mode.wants_pipeline(shader.stage, used)
-                    && (!amd
-                        || !larp_gpu::pipeline::left_out_on_amd(
-                            &blake3::hash(&bytes).to_hex()[..16],
-                        ))
-                {
-                    let before = Instant::now();
-                    made = Some(check_pipeline(device, shader, &mut stubs).is_ok());
-                    pipeline_time = before.elapsed();
-                }
-                drop(bytes);
-                queue.finish(size);
+                let (skipped, made, pipeline_time) = queue.finish_job(
+                    size,
+                    bytes,
+                    shader,
+                    device.as_ref(),
+                    |shader, bytes| {
+                        mode.wants_pipeline(shader.stage, used)
+                            && (!amd
+                                || !larp_gpu::pipeline::left_out_on_amd(
+                                    &blake3::hash(bytes).to_hex()[..16],
+                                ))
+                    },
+                    |device, shader| check_pipeline(device, shader, &mut stubs).is_ok(),
+                );
                 let mut s = lock(&stats);
                 s.done += 1;
-                s.skipped += usize::from(shader.is_err());
+                s.skipped += usize::from(skipped);
                 s.record_pipeline(made);
                 s.shader_time += shader_time;
                 s.pipeline_time += pipeline_time;
@@ -514,6 +546,79 @@ mod tests {
     fn empty_scan_ends_immediately() {
         let (count, _) = scan(&[], |_, _| unreachable!(), |_, _| unreachable!()).unwrap();
         assert_eq!(count, 0);
+    }
+
+    // Record the actual slot and byte charge at destruction, without relying
+    // on scheduling, allocator statistics or a real pipeline device.
+    fn check_job_lifetimes(translated: bool, device: Option<bool>, wanted: bool) {
+        use std::cell::Cell;
+
+        struct Tracked<'a> {
+            bytes: Vec<u8>,
+            queue: &'a Queue,
+            dropped: &'a Cell<Option<(usize, usize)>>,
+        }
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) {
+                let state = lock(&self.queue.state);
+                self.dropped.set(Some((state.active, state.bytes)));
+            }
+        }
+
+        let q = Queue::default();
+        q.push(vec![0x31; 32768], false, 4096).unwrap(); // Oversized, admitted alone.
+        drop(Close(&q));
+        let (bytes, _) = q.take(&|| 1).unwrap();
+        let size = bytes.capacity();
+        let charged = Some((1, size));
+        let input_drop = Cell::new(None);
+        let shader_drop = Cell::new(None);
+        let source = Tracked { bytes, queue: &q, dropped: &input_drop };
+        let result = Tracked { bytes: vec![0x42; 65536], queue: &q, dropped: &shader_drop };
+        let mut selected = false;
+        let mut input_at_check = None;
+        let (skipped, made, elapsed) = q.finish_job(
+            size,
+            source,
+            if translated { Ok(result) } else { Err(result) },
+            device.as_ref(),
+            |shader, source| {
+                selected = true;
+                assert_eq!((shader.bytes[0], source.bytes[0]), (0x42, 0x31));
+                wanted
+            },
+            |success, shader| {
+                input_at_check = Some(input_drop.get());
+                assert_eq!(shader_drop.get(), None);
+                assert_eq!(shader.bytes[0], 0x42);
+                *success
+            },
+        );
+        assert_eq!(selected, translated && device.is_some());
+        assert_eq!(skipped, !translated);
+        assert_eq!(made, device.filter(|_| translated && wanted));
+        if made.is_none() {
+            assert_eq!(elapsed, Duration::ZERO);
+        }
+        assert_eq!(input_at_check, made.map(|_| charged));
+        assert_eq!(input_drop.get(), charged);
+        assert_eq!(shader_drop.get(), charged);
+        assert!(q.take(&|| 1).is_none());
+        let state = lock(&q.state);
+        assert_eq!((state.active, state.bytes), (0, 0));
+    }
+
+    #[test]
+    fn job_releases_input_before_pipeline_and_result_before_slot() {
+        check_job_lifetimes(true, Some(true), true);
+        check_job_lifetimes(true, Some(false), true);
+    }
+
+    #[test]
+    fn job_without_pipeline_releases_result_before_slot() {
+        check_job_lifetimes(false, Some(true), true);
+        check_job_lifetimes(true, None, true);
+        check_job_lifetimes(true, Some(true), false);
     }
 
     #[test]
