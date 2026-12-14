@@ -1371,6 +1371,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_active_queue_waits_remember_a_rewound_signal() {
+        let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let queues: [This; 7] = std::array::from_fn(|_| make_queue());
+        let [low, high, early, behind, up, down, fresh] = queues;
+        let gates: [This; 4] = std::array::from_fn(|_| make_fence(0));
+        let [f, open_early, open_late, trigger] = gates;
+        let markers: [This; 5] = std::array::from_fn(|_| make_fence(0));
+        let [low_done, high_done, early_done, late_done, fresh_done] = markers;
+        let snapshot = || {
+            [f, low_done, high_done, early_done, late_done, fresh_done].map(crate::fence::value)
+        };
+
+        // Put all consumers first in WAITING. Only one of the two queues
+        // with a predecessor reaches its wait on f before the pulse.
+        let mut ok = true;
+        for (q, gate, target, done) in [
+            (low, None, 8, low_done),
+            (high, None, 10, high_done),
+            (early, Some(open_early), 8, early_done),
+            (behind, Some(open_late), 8, late_done),
+        ] {
+            if let Some(gate) = gate {
+                ok &= wait(q, gate, 1) == S_OK;
+            }
+            ok &= wait(q, f, target) == S_OK;
+            ok &= signal(q, done, 1) == S_OK;
+        }
+        // No lists or GPU work. One pass over the queues sets f to 9
+        // and then to 3 before it looks at any of the consumers again.
+        for (q, value) in [(up, 9), (down, 3)] {
+            ok &= wait(q, trigger, 1) == S_OK;
+            ok &= signal(q, f, value) == S_OK;
+        }
+        ok &= crate::fence::signal(open_early, 1) == S_OK;
+        let before = snapshot();
+        ok &= crate::fence::signal(trigger, 1) == S_OK;
+        let rewound = snapshot();
+
+        // Neither a new request nor a newly exposed head gets the old 9.
+        ok &= wait(fresh, f, 8) == S_OK;
+        ok &= signal(fresh, fresh_done, 1) == S_OK;
+        ok &= crate::fence::signal(open_late, 1) == S_OK;
+        let reopened = snapshot();
+        ok &= crate::fence::signal(f, 8) == S_OK;
+        let eight = snapshot();
+        ok &= crate::fence::signal(f, 10) == S_OK;
+        let ten = snapshot();
+
+        // Even a failing observation must leave no queue or fence behind.
+        let queue_refs = queues.map(release_com);
+        let gate_refs = gates.map(release_com);
+        let marker_refs = markers.map(release_com);
+        assert!(ok);
+        assert_eq!(queue_refs, [0; 7]);
+        assert_eq!(gate_refs, [0; 4]);
+        assert_eq!(marker_refs, [0; 5]);
+        assert_eq!(before, [0; 6]);
+        assert_eq!(rewound, [3, 1, 0, 1, 0, 0]);
+        assert_eq!(reopened, [3, 1, 0, 1, 0, 0]);
+        assert_eq!(eight, [8, 1, 0, 1, 1, 1]);
+        assert_eq!(ten, [10, 1, 1, 1, 1, 1]);
+    }
+
     /// A held wait and a held signal keep a reference of their own to their
     /// fence (#3033): the title may release its last one first. Draining
     /// drops it; so does releasing the queue that still holds them.
