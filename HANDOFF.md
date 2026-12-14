@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, fewer retries and safer GPU bookkeeping)
+## Latest checkpoint (2026-12-14, staged RGBA8 copy and portable profile)
+
+- Validated source: 891684bb3da522441e3246175d4f5b3857247638. Windows larp-gpu library: 699 passed, 56 ignored, zero failures. Offline release diagnostics check passed.
+- Staged non-owned single-sample 2D RGBA8 readbacks now use the effective copy rectangle for GPU rows, while keeping the guest row pitch. GTX 1070 synthetic 65x3 full then 3x2 partial from source (3,1), repeated: all destination bytes matched, including untouched bytes and row padding. This checks correctness, not a game or FPS change.
+- Reject a sparse pager window smaller than one page before reserve; exact CLI test passed without reaching the application entrypoint. First portable profile uses same-directory temporary output and a no-overwrite move. Both PowerShell editions passed 56 offline cases; no backup/recovery guarantee after an abrupt power loss.
+- Launch default and renderer choices unchanged. No title, GUI launcher, install, saves, driver, Gemini, or binary release touched.
+
+## Previous checkpoint (2026-12-14, fewer retries and safer GPU bookkeeping)
 
 Validated source revision 2e6a7ead7752e762548d1381d7c96517c7d109a7:
 698 Windows GPU library tests passed (55 ignored), and the offline release
