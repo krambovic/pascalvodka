@@ -302,9 +302,7 @@ impl Front {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            append_refs(&mut inner.refs, refs);
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = &mut inner.trace {
                 t.queued = Some(std::time::Instant::now());
@@ -334,6 +332,20 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+    }
+}
+
+/// Transfer the first nonempty chunk's pins without a second allocation under
+/// the recording lock. Keep an existing buffer and don't adopt oversized ones.
+#[inline]
+fn append_refs(pinned: &mut Vec<usize>, refs: Vec<usize>) {
+    if refs.is_empty() {
+        return;
+    }
+    if pinned.capacity() == 0 && refs.capacity() <= 128 {
+        *pinned = refs;
+    } else {
+        pinned.extend(refs);
     }
 }
 
@@ -2114,6 +2126,108 @@ const MINE: [(usize, *const ()); 56] = [
 
 #[cfg(test)]
 mod mesh_replay_tests;
+
+#[cfg(test)]
+mod pin_handoff_tests {
+    use super::append_refs;
+    use std::hint::black_box;
+
+    #[test]
+    fn only_the_first_bounded_nonempty_buffer_moves() {
+        let mut pins = Vec::new();
+        append_refs(&mut pins, Vec::with_capacity(64));
+        assert_eq!(pins.capacity(), 0);
+        let mut first = Vec::with_capacity(128);
+        first.extend([11, 22, 11]);
+        let ptr = first.as_ptr();
+        append_refs(&mut pins, first);
+        assert_eq!(pins.as_ptr(), ptr);
+        append_refs(&mut pins, vec![22, 33]);
+        assert_eq!(pins.as_ptr(), ptr);
+        assert_eq!(std::mem::take(&mut pins), [11, 22, 11, 22, 33]);
+
+        let mut large = Vec::with_capacity(129);
+        large.push(44);
+        append_refs(&mut pins, large);
+        assert_eq!(pins, [44]);
+        assert!(pins.capacity() <= 128, "must not retain oversized spare capacity");
+        pins.clear();
+        let reserved = pins.as_ptr();
+        append_refs(&mut pins, vec![55]);
+        assert_eq!(pins.as_ptr(), reserved, "do not replace an existing allocation");
+        assert_eq!(pins, [55]);
+    }
+
+    // Scalar ExecuteIndirect: 55 seven-word calls fill a 384-word chunk.
+    // Use integer tokens only; no COM work or translation in this comparison.
+    fn recording<const MOVE: bool>(draws: usize) -> Vec<usize> {
+        let mut pins = Vec::new();
+        for start in (0..draws).step_by(55) {
+            let mut refs = Vec::new();
+            for i in start..draws.min(start + 55) {
+                refs.push(1);
+                refs.push(i + 2);
+            }
+            let refs = black_box(refs);
+            if MOVE {
+                append_refs(&mut pins, refs);
+            } else if !refs.is_empty() {
+                pins.extend(refs);
+            }
+        }
+        pins
+    }
+
+    #[test]
+    fn pin_order_matches_extend_across_handoffs() {
+        for n in [0, 1, 8, 54, 55, 56, 110, 111, 256] {
+            let got = recording::<true>(n);
+            assert_eq!(got, recording::<false>(n));
+            assert_eq!(got.len(), 2 * n);
+            for (i, pair) in got.chunks_exact(2).enumerate() {
+                assert_eq!(pair, [1, i + 2]);
+            }
+        }
+    }
+
+    const RECORDINGS: usize = 1024;
+
+    fn sample<const MOVE: bool>(draws: usize) -> u128 {
+        let start = std::time::Instant::now();
+        for _ in 0..RECORDINGS {
+            drop(black_box(recording::<MOVE>(draws)));
+        }
+        start.elapsed().as_nanos()
+    }
+
+    #[test]
+    #[ignore = "paired CPU pin-vector timings; run optimized, one test thread"]
+    fn pin_handoff_cpu_pairs() {
+        for draws in [1, 8, 55, 56, 110] {
+            let mut pairs = [[0u128; 2]; 24];
+            for round in 0usize..28 {
+                let mut ns = [0u128; 2];
+                for arm in [0, 1, 1, 0] {
+                    let arm = arm ^ (round % 2);
+                    ns[arm] += if arm == 0 { sample::<false>(draws) } else { sample::<true>(draws) };
+                }
+                if round >= 4 {
+                    pairs[round - 4] = ns;
+                }
+            }
+            let wins = pairs.iter().filter(|[a, b]| b < a).count();
+            let median = |arm: usize| {
+                let mut times = pairs.map(|p| p[arm]);
+                times.sort_unstable();
+                (times[11] + times[12]) as f64 / (4 * RECORDINGS) as f64
+            };
+            eprintln!(
+                "CPU pin vectors ns/recording ABBA/BAAB draws={draws} old={:.2} new={:.2} wins={wins}/24 debug_assertions={}",
+                median(0), median(1), cfg!(debug_assertions)
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod scheduler_tests {
