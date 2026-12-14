@@ -241,17 +241,47 @@ enum Compared {
     },
 }
 
-/// By start; they do not overlap.
-static OBJECTS: RwLock<BTreeMap<usize, Arc<Readback>>> = RwLock::new(BTreeMap::new());
+/// A retired name no longer answers lookups, but still reserves its whole
+/// address range until its last landing has stopped writing. Otherwise a
+/// concurrent creation could reuse part of that range while we wait.
+struct Entry {
+    object: Arc<Readback>,
+    retiring: bool,
+}
+
+impl Entry {
+    fn visible(&self) -> Option<&Arc<Readback>> {
+        (!self.retiring).then_some(&self.object)
+    }
+
+    fn detach(&mut self) -> (Arc<Readback>, bool) {
+        let first = !std::mem::replace(&mut self.retiring, true);
+        (self.object.clone(), first)
+    }
+}
+
+/// By start; even entries being retired do not overlap.
+static OBJECTS: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new());
 /// Whether any was made (one relaxed load at every lock otherwise).
 static ANY: AtomicBool = AtomicBool::new(false);
 
-fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Readback>>> {
+fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Entry>> {
     OBJECTS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Readback>>> {
+fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Entry>> {
     OBJECTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wait for a landing without holding up unrelated lookups or mutations.
+/// A concurrent replacement may have finished the same retirement first;
+/// never remove a newer object that happens to have the same address.
+fn retire(rb: &Arc<Readback>) {
+    *rb.lock_alive() = false;
+    let mut map = objects_mut();
+    if map.get(&rb.start).is_some_and(|e| Arc::ptr_eq(&e.object, rb)) {
+        map.remove(&rb.start);
+    }
 }
 
 // ----- Counts (since the start) -----
@@ -358,22 +388,36 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         #[cfg(feature = "diagnostics")]
         said: AtomicBool::new(false),
     });
-    // What the layer leaves there to begin with is what the creation left:
-    // a lock closed before the card copy is made (the title's forced reads)
-    // is then judged against it, not taken for a CPU write.
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    // Both locks are private until insertion. Block landings and hash
+    // comparisons on this object alone until its initial sample is ready.
+    let alive = rb.lock_alive();
+    let mut hash = rb.hash.lock().unwrap_or_else(|e| e.into_inner());
     let end = start + len;
     let mut map = objects_mut();
-    let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
-    for s in over {
-        if let Some(old) = map.remove(&s) {
-            *old.lock_alive() = false;
+    // The highest start below end is the only overlap we need to check
+    // at a time. Recheck after each wait, including concurrent insertions.
+    loop {
+        let Some((_, entry)) = map.range_mut(..end).next_back() else { break };
+        if entry.object.start + entry.object.len <= start {
+            break;
+        }
+        let (old, first) = entry.detach();
+        drop(map);
+        retire(&old);
+        drop(old);
+        if first {
             add(OVER, 1);
         }
+        map = objects_mut();
     }
-    map.insert(start, rb);
+    map.insert(start, Entry { object: rb.clone(), retiring: false });
     ANY.store(true, Ordering::Release);
     drop(map);
+    // Sample only after all older writers are gone. A forced read closed
+    // before the card copy is made must not be mistaken for a CPU write.
+    *hash = title_hash(&rb);
+    drop(hash);
+    drop(alive);
     add(MADE + usize::from(coherent), 1);
     add(MADE_BYTES + usize::from(coherent), len as u64);
     tracing::debug!(
@@ -389,7 +433,7 @@ pub(crate) fn at(start: usize) -> Option<Arc<Readback>> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
-    objects().get(&start).cloned()
+    objects().get(&start).and_then(Entry::visible).cloned()
 }
 
 /// The readback object over exactly `[start, start + len)`.
@@ -405,10 +449,14 @@ pub(crate) fn released(start: usize) -> bool {
         return false;
     }
     let mut map = objects_mut();
-    let Some(rb) = map.remove(&start) else { return false };
-    *rb.lock_alive() = false;
-    add(RELEASED, 1);
-    true
+    let Some(entry) = map.get_mut(&start) else { return false };
+    let (rb, first) = entry.detach();
+    drop(map);
+    retire(&rb);
+    if first {
+        add(RELEASED, 1);
+    }
+    first
 }
 
 // ----- The copies -----
@@ -511,7 +559,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     }
     #[cfg(feature = "diagnostics")]
     if VERIFY_WAITING.swap(false, Relaxed) {
-        let all: Vec<Arc<Readback>> = objects().values().cloned().collect();
+        let all: Vec<Arc<Readback>> = objects().values().filter_map(Entry::visible).cloned().collect();
         for rb in all {
             let Some(v) = rb.verify.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
             let copy = rb.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
@@ -872,7 +920,7 @@ pub(super) fn report(frames: f64) {
     }
     let mut groups: BTreeMap<(bool, usize), Group> = BTreeMap::new();
     let mut now = [(0u64, 0u64); 2];
-    for rb in objects().values() {
+    for rb in objects().values().filter_map(Entry::visible) {
         let g = groups.entry((rb.coherent, rb.len)).or_default();
         g.n += 1;
         g.sent += rb.sent.load(Relaxed);

@@ -99,6 +99,80 @@ fn incomplete_landings_publish_actual_bytes_and_allow_a_later_full_copy() {
     assert!(released(start));
 }
 
+/// The test holds the old landing open. Do not block on a regression
+/// that waits for that landing while holding the global map's write lock.
+fn wait_for_detach(old: &Arc<Readback>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Ok(map) = OBJECTS.try_read()
+            && let Some(entry) = map.get(&old.start)
+            && Arc::ptr_eq(&entry.object, old)
+            && entry.retiring
+        {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "readback map stayed locked or lost its reservation");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn release_waits_for_a_landing_without_holding_the_map() {
+    let bytes = [0x55u8; 64];
+    let start = bytes.as_ptr() as usize;
+    let other = start + 32;
+    created(start, 32, true);
+    created(other, 32, true);
+    let old = at(start).unwrap();
+    std::thread::scope(|scope| {
+        let landing = old.lock_alive();
+        let releasing = scope.spawn(move || released(start));
+        wait_for_detach(&old);
+        assert!(at(start).is_none());
+        assert!(at(other).is_some());
+        assert!(released(other), "unrelated writers must also make progress");
+        assert!(*landing);
+        drop(landing);
+        assert!(releasing.join().unwrap());
+    });
+    assert!(!*old.lock_alive());
+    assert!(!released(start));
+}
+
+#[test]
+fn replacement_waits_for_overlapping_writers_before_hashing_and_preserves_a_new_generation() {
+    let mut bytes = [0x55u8; 64];
+    let start = bytes.as_mut_ptr() as usize;
+    created(start, 16, true);
+    created(start + 16, 32, true);
+    created(start + 48, 16, true);
+    let first = at(start).unwrap();
+    let second = at(start + 16).unwrap();
+    let adjacent = at(start + 48).unwrap();
+    std::thread::scope(|scope| {
+        let landing = second.lock_alive();
+        let replacing = scope.spawn(move || created(start, 48, true));
+        wait_for_detach(&second);
+        assert!(at(start + 16).is_none());
+        assert!(of(start, 48).is_none(), "must not expose the new generation yet");
+        // The outstanding landing's final bytes must be in the new baseline.
+        bytes[16..48].fill(0x66);
+        drop(landing);
+        replacing.join().unwrap();
+    });
+    assert!(!*first.lock_alive());
+    assert!(!*second.lock_alive());
+    let new = of(start, 48).unwrap();
+    let baseline = *blake3::hash(&bytes[..48]).as_bytes();
+    assert_eq!(new.compare_seqlocked(|| Some(baseline)), Compared::Equal(baseline, 0));
+    // A tardy participant finishing an old retirement cannot erase the new name.
+    retire(&first);
+    assert!(Arc::ptr_eq(&at(start).unwrap(), &new));
+    assert!(Arc::ptr_eq(&at(start + 48).unwrap(), &adjacent));
+    assert!(released(start));
+    assert!(released(start + 48));
+}
+
 struct Guest(*mut [u8]);
 
 impl Guest {
