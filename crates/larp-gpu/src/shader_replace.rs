@@ -308,7 +308,7 @@ impl Replacements {
                         od.views.clone_from(&base.views);
                         od.interface.clone_from(&base.interface);
                         od.heap = base.heap;
-                        tracing::info!(file = %path.display(), "Blackwell 616-620: using -Od shadow replacement");
+                        tracing::info!(file = %path.display(), "Blackwell 616-620: loaded shadow candidate from nvidia-od");
                         Some(od)
                     }
                     result => {
@@ -819,10 +819,10 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-/// Whether the `191ecaed66eea3b1` replacement is skipped: NVIDIA's shader
-/// compiler on native Windows drivers 616.00 to 620.99 runs out of memory on
-/// it (sousatrashbin/larp #249), so the translated shader is used instead.
-/// `LARP_NVIDIA_SHADOW_REPLACE=1` forces the replacement, `0` always skips it.
+/// Whether to skip the `191ecaed66eea3b1` replacement to avoid a possible
+/// compiler OOM on native Windows NVIDIA drivers 616.00 to 620.99
+/// (sousatrashbin/larp #249). `LARP_NVIDIA_SHADOW_REPLACE=1` bypasses
+/// only this guard; `0` always skips this replacement.
 fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
     if stage != "compute" || hash != "191ecaed66eea3b1" {
         return false;
@@ -839,7 +839,7 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
         tracing::warn!(
             hash,
             driver = format_args!("{}.{:02}", version / 100, version % 100),
-            "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+            "NVIDIA: skipping shadow replacement to avoid compiler OOM (#249); LARP_NVIDIA_SHADOW_REPLACE=1 bypasses this check only"
         );
         return true;
     }
