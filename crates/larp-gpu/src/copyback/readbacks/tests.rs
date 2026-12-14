@@ -663,3 +663,104 @@ fn grouped_writes_take_precedence_over_verification_on_hardware() {
     assert_eq!(rb.landings.load(Relaxed), 1);
     assert_eq!(rb.seq.load(Relaxed), seq + 2);
 }
+
+#[test]
+#[ignore = "requires an isolated hardware D3D12 process with enhanced barriers"]
+fn delayed_cpu_landings_keep_two_device_snapshots_on_hardware() {
+    use std::mem::ManuallyDrop;
+    use std::time::{Duration, Instant};
+
+    let host = crate::host::host().expect("LARP D3D12 host");
+    let queue = adapter_and_queue(host);
+    // SAFETY: this fixture is the only user of the queue and fence.
+    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    assert!(objects().is_empty(), "run this fixture in a separate process");
+    let mut guest = Guest::new();
+    let seed = vec![0x5a; SIZE];
+    guest.fill(0..SIZE, seed[0]);
+    let ptr = guest.pointer().cast_const();
+    let shadow = guest.create();
+    let rb = shadow.readback().unwrap();
+    let seq = rb.seq.load(Relaxed);
+    let before = counts();
+    // Private queue completion must not advance the host's retirement
+    // watermark: both CPU landings will still be pending after the waits.
+    let finished = crate::host::finished();
+    let tickets = [finished.checked_add(1).unwrap(), finished.checked_add(2).unwrap()];
+    assert_ne!(tickets[1], u64::MAX);
+    let send = |ticket: u64, bytes: &[u8]| {
+        assert_eq!(bytes.len(), SIZE);
+        let source = upload(host, bytes);
+        let list = host.new_list().unwrap();
+        // SAFETY: both buffers belong to this fixture and hold SIZE bytes.
+        unsafe { list.list.CopyBufferRegion(&shadow.buffer, 0, &source, 0, SIZE as u64) };
+        shadow.gpu_writes(&list, shadow.span().0, SIZE as u64);
+        barriers::wait(&list, barriers::Wait::CopyAfter);
+        list.close();
+
+        // Use the ordinary object path, without draining the independent
+        // texture queue. Check ownership before recording any readback.
+        let copies = super::copies(host, &[&list], ticket);
+        assert_eq!(copies.len(), 1);
+        assert!(Arc::ptr_eq(&copies[0].rb, rb) && Arc::ptr_eq(&copies[0].shadow, &shadow));
+        assert_eq!(copies[0].ranges.as_slice(), [(0, SIZE)]);
+        let tail = list.open_behind().expect("fixture copy-back list");
+        super::record(tail.list(), &copies);
+        super::recorded(&list, copies, crate::frame::current());
+        let mut commands = vec![Some(list.list.cast().unwrap())];
+        tail.close(ticket, &mut commands);
+
+        // No helper thread or event. On a signal error or timeout, retain
+        // all possibly in-flight references until this failed process exits.
+        let flight = ManuallyDrop::new((queue.clone(), fence.clone(), commands, source, list));
+        let (direct, mark, commands, _, _) = &*flight;
+        // SAFETY: the lists are closed; flight owns their allocator leases,
+        // source and deferred copy (including its shadow and readback).
+        unsafe {
+            direct.ExecuteCommandLists(commands);
+            direct.Signal(mark, ticket).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: a plain query of this fixture's live fence.
+            let done = unsafe { mark.GetCompletedValue() };
+            assert_ne!(done, u64::MAX, "device removed");
+            assert!(done <= ticket && Instant::now() < deadline, "fence {ticket} at {done}");
+            if done == ticket {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: a plain query after the private fence reached its ticket.
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+        ManuallyDrop::into_inner(flight).4
+    };
+
+    let first: Vec<_> = (0..SIZE).map(|i| (i ^ (i >> 8)) as u8).collect();
+    let second: Vec<_> = first.iter().map(|&byte| !byte).collect();
+    let a = send(tickets[0], &first);
+    let b = send(tickets[1], &second);
+    assert_eq!(crate::host::finished(), finished);
+    {
+        let slots = rb.buffers.lock().unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!([slots[0].1, slots[1].1], tickets);
+        assert_ne!(slots[0].0.as_raw(), slots[1].0.as_raw());
+    }
+    let sent = 2 * SIZE as u64;
+    let mut errors = Vec::new();
+    check("both fenced", ptr, &seed, before, [sent, 0, 2, 2, 0, 0], &mut errors);
+    assert_eq!(rb.in_air.lock().unwrap().len(), 2);
+    assert_eq!(rb.seq.load(Relaxed), seq);
+    for (i, (list, expected)) in [(&a, &first), (&b, &second)].into_iter().enumerate() {
+        list.land_readbacks_for_test();
+        list.land_readbacks_for_test(); // Each submission is consumed once.
+        let n = i as u64 + 1;
+        let delta = [sent, n * SIZE as u64, 2, 2, n, 0];
+        check(if i == 0 { "first" } else { "second" }, ptr, expected, before, delta, &mut errors);
+        assert_eq!(rb.in_air.lock().unwrap().len(), 1 - i);
+        assert_eq!(rb.seq.load(Relaxed), seq + 2 * n);
+        assert_eq!(*rb.hash.lock().unwrap(), Some(*blake3::hash(expected).as_bytes()));
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
