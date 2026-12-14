@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, report runtime and shader verification accurately)
+## Latest checkpoint (2026-12-14, reuse one upload read range and verify neighboring shader metadata)
+
+- The texture object CPU upload path reuses its owned read-range vector only when there is exactly one job and one range. The full union remains for multiple ranges or jobs. Exact Windows CPU models kept the read plan and failure outcomes unchanged. A one-range case removed two allocator requests totaling 80 bytes; the 11-mip metadata fixture improved roughly 32.6–33.6% and the mixed fixture 17.5–18.4% over three paired batches. No I/O, pixel detiling, GPU time or game FPS was measured; shared and distinct-slice controls were comparable.
+- A Rust-only test reads two valid synthetic pixel containers and confirms that a rejected text interface is local to its key, preserving the neighboring replacement and its valid metadata. No replacement selection logic, DXC, real shader assets or driver changes.
+- README clarifies that the selector passes separate roots to the process it starts. PrepareOnly does not alter a later shell. Running the wrapper directly inherits any explicit overrides. No caches, settings or packages were changed.
+- 750 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only, no title, app, real deployment or release archive touched.
+
+## Previous checkpoint (2026-12-14, report runtime and shader verification accurately)
 
 - The launcher now distinguishes a missing, unchecked or mismatched runtime from a verified file in the DLSS installation/repair notice and Play hints. A synthetic GTX 1060 example can install Streamline while correctly reporting that MFG-Unlocker still needs checking. Manual Install, Repair, Import, FSR settings and the GTX 1070 profile are unchanged. Windows inert Node: 75/86 before, 86/86 after; TypeScript noEmit passed.
 - A shader diagnostic now says when an nvidia-od candidate was loaded without claiming it was selected. The warning also explains that an override bypasses only one check. Numeric driver ranges and fields, fallback logic, tests and shader bytes were unchanged. In-tree parsing and message consumers were checked separately.
