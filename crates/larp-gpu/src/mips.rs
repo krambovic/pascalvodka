@@ -3846,6 +3846,40 @@ mod kept_limit_tests {
     use super::{compaction_pressure, kept_limit};
 
     #[test]
+    fn a_returning_budget_counts_pending_drops_once_at_the_reserve_boundary() {
+        use super::Store;
+        use crate::cardmem::Figures;
+
+        // No real allocator or driver. Assume no free heap space: the
+        // pending releases alone must cover use + reserve - target.
+        let shortfall = |store: &Store, sample: Option<Figures>| {
+            let over = compaction_pressure(sample.map(|f| (f.used, f.target())), false)?;
+            let f = sample?;
+            let pending: u128 = store.going.iter().map(|g| u128::from(g.2)).sum();
+            let need = u128::from(f.used) + u128::from(f.reserve());
+            Some((over, need.saturating_sub(u128::from(f.target()) + pending)))
+        };
+        let sample = |budget, used| Some(Figures { budget, system: budget, used });
+        let eight = sample(8 << 30, 7936 << 20);
+        let mut store = Store::default();
+        store.record_drop(7, 100, 128 << 20);
+        store.record_drop(7, 100, 128 << 20);
+        store.record_drop(8, 101, 256 << 20);
+        // A backwards frame sample cannot age out an already-finished drop.
+        store.expire_drops(7, 99);
+        assert_eq!(shortfall(&store, None), None);
+        assert_eq!(shortfall(&store, sample(0, 1)), Some((true, 0)));
+        assert_eq!(shortfall(&store, eight), Some((false, 0)));
+        assert_eq!(shortfall(&store, sample(8 << 30, (7936 << 20) + 1)), Some((true, 1)));
+        assert_eq!(shortfall(&store, sample(16 << 30, 15872 << 20)), Some((false, 512 << 20)));
+        // Both ages have elapsed, but the second submission is still live.
+        store.expire_drops(7, 104);
+        assert_eq!(shortfall(&store, eight), Some((false, 256 << 20)));
+        store.expire_drops(8, 104);
+        assert_eq!(shortfall(&store, eight), Some((false, 512 << 20)));
+    }
+
+    #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
         let target = 7000 << 20;
         assert_eq!(compaction_pressure(None, false), None);
