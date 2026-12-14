@@ -3,6 +3,8 @@
 Run from a trusted checkout against a stationary, trusted local directory:
   python -I -B scripts/portable-report.py --root ABSOLUTE_FOLDER --expected-commit FULL_SHA
 Optionally add --expected-sha256 CORE_SHA256 LAUNCHER_SHA256 from a trusted build.
+Each file is read twice (128 MiB per file per pass). This tests consistency,
+not an atomic snapshot of the pair or protection against concurrent writers.
 Exit 0: stamps agree with the commit prefix and any supplied hashes match;
 1: mismatch; 2: unknown/unavailable. A prefix alone cannot establish provenance.
 """
@@ -13,6 +15,7 @@ import json
 import os
 import re
 import stat
+from datetime import datetime
 from pathlib import Path
 
 
@@ -64,22 +67,28 @@ def snapshot(root):
     return tuple(checked_stat(root / name) for name in ("vodka.exe", "vodka-launcher.exe"))
 
 
+def blocks(stream, remaining):
+    while remaining:
+        chunk = stream.read(min(BLOCK, remaining))
+        if not chunk:
+            raise Unknown("changed")
+        remaining -= len(chunk)
+        yield chunk
+    if stream.read(1):
+        raise Unknown("changed")
+
+
 def inspect_exe(path, before):
     digest = hashlib.sha256()
     stamp = None
     carry = b""
-    remaining = before.st_size
     with path.open("rb", buffering=0) as stream:
         opened = os.fstat(stream.fileno())
-        if not os.path.samestat(before, opened) or opened.st_size != remaining:
+        if not os.path.samestat(before, opened) or opened.st_size != before.st_size:
             raise Unknown("changed")
-        while remaining:
-            chunk = stream.read(min(BLOCK, remaining))
-            if not chunk:
-                raise Unknown("changed")
-            if remaining == before.st_size and not chunk.startswith(b"MZ"):
+        for chunk in blocks(stream, before.st_size):
+            if not carry and not chunk.startswith(b"MZ"):
                 raise Unknown("missing-mz")
-            remaining -= len(chunk)
             digest.update(chunk)
             window = carry + chunk
             for match in STAMP.finditer(window):
@@ -88,10 +97,21 @@ def inspect_exe(path, before):
                     raise Unknown("conflicting-stamps")
                 stamp = found
             carry = window[-OVERLAP:]
-        if stream.read(1):
+        if stamp is None:
+            raise Unknown("missing-stamp")
+        try:
+            datetime.strptime(stamp[13:], "%Y%m%d%H%M%S")
+        except ValueError:
+            raise Unknown("invalid-stamp") from None
+
+        # Re-read the same handle: an in-place edit can retain size and mtime.
+        # Detect inconsistent reads, not a change after the observation ends.
+        stream.seek(0)
+        repeat = hashlib.sha256()
+        for chunk in blocks(stream, before.st_size):
+            repeat.update(chunk)
+        if repeat.digest() != digest.digest():
             raise Unknown("changed")
-    if stamp is None:
-        raise Unknown("missing-stamp")
     return {"buildId": stamp, "sha256": digest.hexdigest()}
 
 
