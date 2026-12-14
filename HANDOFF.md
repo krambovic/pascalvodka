@@ -1,6 +1,31 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, GPU readback and presentation)
+## Latest checkpoint (2026-12-14, binding and frame-generation overhead)
+
+Validated source revision 9c732bca565f54583bdfacd38135ae89f6d7df37:
+679 Windows GPU library tests passed (51 ignored), and the offline release
+check with diagnostics passed. The separate exploratory GTX 1070 tree
+a4fdf0a passed 14 targeted checks before integration.
+
+- Bind an upload-backed root SRV with one block scan, preserving the
+  null result when a matching upload exists but cannot allocate its view.
+  The GPU fixture verified delayed bytes through graphics and compute
+  root arguments across a list cut.
+- Retain the small frame-generation FIFO allocation without changing
+  frame order or deadlines. Report active MVFG using the correct label.
+- Suppress only repeated, confirmed readback device-removal warnings.
+  Do not retry a missing write allocation for verification in the same
+  submission; later submissions and other objects remain eligible.
+
+Keep MeshEmu, Balanced, and the isolated NoMesh option unchanged. The
+test-only AMER count shader matched its oracle; it is not a production
+replacement. Eight AO samples saved about 21% in one synthetic dispatch
+but exceeded the edge error budget; retain twelve. The 8x32 SOURCE trial
+changed synthetic total GPU time by less than 0.7% in no-zone controls,
+so keep 4x64. No in-title FPS or scanout claim. Do not start the title or
+GUI launcher. Existing desktop binaries and user settings were not changed.
+
+## Previous checkpoint (2026-12-14, GPU readback and presentation)
 
 Validated source revision 2bec902bcb348aca417e814f77f34f36eef7d6c7:
 Windows passed 675 GPU library tests (50 ignored) and the offline release
