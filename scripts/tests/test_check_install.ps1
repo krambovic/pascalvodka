@@ -12,7 +12,7 @@ function Add-File([string]$name) {
     [IO.File]::WriteAllText($path, 'fixture')
 }
 
-function Assert-Check([int]$code, [string]$summary, [switch]$PortableOnly, [string]$GameExe) {
+function Assert-Check([int]$code, [string]$summary, [switch]$PortableOnly, [string]$GameExe, [switch]$Imported) {
     $options = @{}
     if ($PortableOnly) { $options.PortableOnly = $true }
     if ($GameExe) { $options.GameExe = $GameExe }
@@ -21,7 +21,9 @@ function Assert-Check([int]$code, [string]$summary, [switch]$PortableOnly, [stri
     $message = $output -join [Environment]::NewLine
     if ($actual -ne $code -or -not $message.Contains($summary) -or
         ($code -eq 0 -and $message.Contains('[MISS]')) -or
-        (($PortableOnly -or $code) -and $message.Contains('Start it with:'))) {
+        $message.Contains('Start it with:') -ne $Imported.IsPresent -or
+        $message.Contains('.\Run-Pascal.cmd') -ne $Imported.IsPresent -or
+        $message.Contains('.\Install.cmd') -ne $Imported.IsPresent) {
         throw "Expected code $code and '$summary', got $actual : $message"
     }
 }
@@ -83,8 +85,27 @@ try {
     Add-File 'fsr\amd_fidelityfx_upscaler_dx12.dll'
     # Full mode still checks the installation, not the stock ZIP layout.
     Remove-Item -LiteralPath (Join-Path $root $shader)
-    Assert-Check 0 'All checks passed'
+    Assert-Check 0 'Installation file checks passed. Game path was not checked.'
     Add-File $shader
+
+    # Only a matching saved folder supports the no-argument launch hint.
+    Add-File 'placeholder\game_scarlett_master.exe'
+    $game = Join-Path $root 'placeholder\game_scarlett_master.exe'
+    $remember = Join-Path $root 'game-path.txt'
+    $checked = 'Installation file checks passed. Game file found at the checked path.'
+    $saved = @{ folder = $root; exe = $game }
+    $saved | ConvertTo-Json | Set-Content -LiteralPath $remember -Encoding UTF8
+    Assert-Check 0 $checked
+    $saved.folder = Join-Path $root 'placeholder'
+    $saved | ConvertTo-Json | Set-Content -LiteralPath $remember -Encoding UTF8
+    Assert-Check 0 'All checks passed. Start it with:' -Imported
+    $env:PASCALVODKA_GAME = $game
+    Assert-Check 0 $checked
+    $env:PASCALVODKA_GAME = Join-Path $root 'missing-override.exe'
+    Assert-Check 0 $checked -GameExe $game
+    $env:PASCALVODKA_GAME = $null
+    Remove-Item -LiteralPath $remember
+
     # A truncated proxy is not merely a different pack version.
     [IO.File]::WriteAllText((Join-Path $root 'd3d12.dll'), '')
     Assert-Check 1 '[MISS] d3d12.dll (empty or unavailable mesh proxy)' -PortableOnly
@@ -95,7 +116,7 @@ try {
     Remove-Item -LiteralPath (Join-Path $root 'tools\meshemu-conv.exe')
     Assert-Check 1 '[MISS] tools\meshemu-conv.exe' -PortableOnly
     Assert-Check 1 '[MISS] tools\meshemu-conv.exe'
-    Write-Host 'Install checker: 16 cases passed.'
+    Write-Host 'Install checker: 20 cases passed.'
 } finally {
     $env:PASCALVODKA_GAME = $previousGame
     $env:LARP_AGILITY = $previousAgility

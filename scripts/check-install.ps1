@@ -100,10 +100,20 @@ if ((Test-Path -LiteralPath $agility -PathType Leaf) -and -not $agilityOff) {
 }
 
 # 8. the game
+$useImportedFolder = $false
 if (-not $GameExe) { $GameExe = $env:PASCALVODKA_GAME }
 if (-not $GameExe) {
     $remember = Join-Path $root 'game-path.txt'
-    if (Test-Path -LiteralPath $remember -PathType Leaf) { $GameExe = (Get-Content -LiteralPath $remember -Raw | ConvertFrom-Json).exe }
+    if (Test-Path -LiteralPath $remember -PathType Leaf) {
+        $saved = Get-Content -LiteralPath $remember -Raw | ConvertFrom-Json
+        $GameExe = $saved.exe
+        # With no arguments Run-Pascal.cmd uses the saved folder, not the
+        # checked exe field or this script's argument/environment overrides.
+        if ($saved.folder -is [string] -and $saved.folder -and $saved.exe -is [string]) {
+            $fromFolder = $saved.folder.Replace('/', '\').TrimEnd('\') + '\game_scarlett_master.exe'
+            $useImportedFolder = $GameExe.Replace('/', '\').Equals($fromFolder, [StringComparison]::OrdinalIgnoreCase)
+        }
+    }
 }
 if ($GameExe) {
     if (Test-Path -LiteralPath $GameExe -PathType Leaf) { Pass ("game: " + $GameExe) }
@@ -115,9 +125,15 @@ if ($GameExe) {
 # 9. how to launch
 Write-Host ""
 if ($bad -eq 0) {
-    Write-Host "All checks passed. Start it with:" -ForegroundColor White
-    Write-Host "  .\Run-Pascal.cmd          (uses the imported folder)"
-    Write-Host "  .\Install.cmd             (does everything, then starts it)"
+    if ($useImportedFolder) {
+        Write-Host "All checks passed. Start it with:" -ForegroundColor White
+        Write-Host "  .\Run-Pascal.cmd          (uses the imported folder)"
+        Write-Host "  .\Install.cmd             (does everything, then starts it)"
+    } elseif ($GameExe) {
+        Write-Host 'Installation file checks passed. Game file found at the checked path.' -ForegroundColor White
+    } else {
+        Write-Host 'Installation file checks passed. Game path was not checked.' -ForegroundColor White
+    }
 } else {
     Write-Host ("$bad thing(s) missing. Fix those above, then run this again.") -ForegroundColor Yellow
     exit 1
