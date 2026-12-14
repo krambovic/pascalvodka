@@ -1,6 +1,14 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, fewer launcher reads and accurate readiness reports)
+## Latest checkpoint (2026-12-14, exact capture bounds and launcher status)
+
+- Capture now limits mapped rows to the final active byte rather than assuming trailing row padding fits inside the readback buffer. The buffer allocation and copy protocol stay the same. In a separate synthetic GTX 1070 harness, RGBA and BGRA at 65x3 and 1x1 matched every active byte and decoded pixel plus CPU guards; Windows CPU replay was 2/5 before and 5/5 after, and three integrated tests passed. No title capture or driver fault was reproduced. The separate physical harness was not merged.
+- The launcher blocks a manual Recheck while another scan or installation is busy, preserving request tokens and the final post-install verification. It no longer labels an empty or mismatched runtime report as all verified. Windows exact-source Node fixtures passed all 14 cases; TypeScript noEmit passed. No UI was launched.
+- The GPU report includes bare mesh and compute shader hashes under their intended categories even when no shader-name dictionary is loaded. The exact-source Rust and Python fixture passed 25/25, versus 14/25 previously; 14 controls were byte-identical. This fixes labels, not frame performance.
+- README clarifies that PrepareOnly does not apply settings; GPU timing in the GUI uses 65 ms and Run-Pascal uses 70 ms. No quality, environment or launch defaults were changed.
+- 740 GPU library tests passed, 68 were ignored; offline release diagnostics checked. Source-only update, no title, real launcher, game data, installation or binary release touched.
+
+## Previous checkpoint (2026-12-14, fewer launcher reads and accurate readiness reports)
 
 - Install All Missing no longer hashes an already complete package during the missing-only prepass. Incomplete packages, manual Repair or import, staging, and the final full SHA verification keep their previous behavior. Native in-memory Rust model: 5/8 before, 8/8 after; a synthetic partial FSR example did 57 to 31 total hash checks including the final scan. Two native launcher unit cases passed, no actual install or timing measurement.
 - Diagnostic readback probes are discarded only for the queue whose timestamp clock cannot be used for that report. They do not carry into the next window. Native exact-source replay: 7/18 before, 18/18 after; seven unchanged controls were byte-identical. No scheduling or timing behavior was changed.
