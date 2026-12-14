@@ -866,6 +866,30 @@ pub(super) fn stage_dxils(
     stages.iter().map(|&(s, _, quad)| load(s, quad, fallback)).collect()
 }
 
+/// A lost device cannot compile a different shader either. Memory pressure
+/// is not device loss: a different pipeline may still fit.
+fn retry_allowed(alternative: bool, error: &windows::core::Error) -> bool {
+    alternative && !super::blobs::device_lost(error.code())
+}
+
+/// A warm hit on either description is not a driver refusal. Stop before
+/// rebuilding with different shaders and overwriting the manifest name.
+fn graphics_attempts<T>(
+    first: windows::core::Result<T>,
+    has_rect_gs: bool,
+    without_gs: impl FnOnce() -> windows::core::Result<T>,
+) -> Option<windows::core::Result<T>> {
+    let second = match first {
+        Err(_) if super::blobs::passed_over() => return None,
+        Err(e) if retry_allowed(has_rect_gs, &e) => without_gs(),
+        result => return Some(result),
+    };
+    match second {
+        Err(_) if super::blobs::passed_over() => None,
+        result => Some(result),
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -1181,7 +1205,7 @@ impl HostPipeline {
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
-            Err(e) if can_fallback => {
+            Err(e) if retry_allowed(can_fallback, &e) => {
                 tracing::warn!(
                     error = %e,
                     ?shaders,
@@ -1237,7 +1261,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
-                Err(e) if can_fallback => {
+                Err(e) if retry_allowed(can_fallback, &e) => {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -1328,7 +1352,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
-                Err(e) if can_fallback => {
+                Err(e) if retry_allowed(can_fallback, &e) => {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -1465,23 +1489,18 @@ impl HostPipeline {
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
         let mut blob = name(rect_gs.as_ref());
-        let mut made = make(&desc, &blob);
-        if made.is_err() && super::blobs::passed_over() {
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            return None;
-        }
-        if made.is_err() && rect_gs.is_some() {
+        let made = graphics_attempts(make(&desc, &blob), rect_gs.is_some(), || {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
             blob = name(None);
-            made = make(&desc, &blob);
-        }
+            make(&desc, &blob)
+        })?;
         let pso = match made {
             Ok(pso) => pso,
-            Err(e) if can_fallback => {
+            Err(e) if retry_allowed(can_fallback, &e) => {
                 tracing::warn!(
                     error = %e,
                     ?shaders,
@@ -1982,6 +2001,54 @@ fn root_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Use real warm/manifest TLS and retry decisions, but no cache files,
+    // device removal, allocation failure or D3D12 calls.
+    fn retry_trace(
+        gs: windows::core::HRESULT,
+        plain: windows::core::HRESULT,
+        hit: Option<&str>,
+    ) -> (u32, bool, String) {
+        use crate::pipeline::blobs;
+        use windows::Win32::Foundation::{E_ABORT, S_OK};
+        let calls = std::cell::Cell::new(0);
+        let attempt = |name: &str, hr: windows::core::HRESULT| {
+            if blobs::pass_over_if_on_disk("graphics", name, |n| Some(n) == hit) {
+                return Err(windows::core::Error::from(E_ABORT));
+            }
+            calls.set(calls.get() + 1);
+            hr.ok()
+        };
+        let (_, passed) = blobs::unless_on_disk(true, || {
+            match graphics_attempts(attempt("gs", gs), true, || attempt("plain", plain))? {
+                Err(e) if retry_allowed(true, &e) => attempt("unreplaced", S_OK).ok(),
+                result => result.ok(),
+            }
+        });
+        (calls.get(), passed, blobs::take_last_name().unwrap())
+    }
+
+    #[test]
+    fn retry_stops_on_device_loss_but_allows_memory_and_shader_refusals() {
+        use windows::Win32::Foundation::{E_ABORT, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, S_OK};
+        for code in [0x887A_0005u32, 0x887A_0006, 0x887A_0007, 0x887A_0020] {
+            let lost = windows::core::HRESULT(code as i32);
+            assert_eq!(retry_trace(lost, S_OK, None), (1, false, "gs".to_owned()));
+            assert_eq!(retry_trace(E_INVALIDARG, lost, None), (2, false, "plain".to_owned()));
+        }
+        for hr in [E_OUTOFMEMORY, E_INVALIDARG, E_FAIL, E_ABORT] {
+            assert_eq!(retry_trace(hr, hr, None), (3, false, "unreplaced".to_owned()));
+        }
+        assert_eq!(retry_trace(S_OK, E_FAIL, None), (1, false, "gs".to_owned()));
+        assert_eq!(retry_trace(E_INVALIDARG, S_OK, None), (2, false, "plain".to_owned()));
+    }
+
+    #[test]
+    fn retry_stops_on_either_warm_hit_and_preserves_its_manifest_name() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        assert_eq!(retry_trace(E_INVALIDARG, E_INVALIDARG, Some("gs")), (0, true, "gs".to_owned()));
+        assert_eq!(retry_trace(E_INVALIDARG, E_INVALIDARG, Some("plain")), (1, true, "plain".to_owned()));
+    }
 
     #[test]
     fn pso_bind_trace_requires_a_positive_microsecond_threshold() {

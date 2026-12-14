@@ -478,7 +478,7 @@ pub(crate) fn passed_over() -> bool {
 
 /// Record the name once for the manifest and check the cache when warming.
 /// A compute pipeline always needs its host object and never uses the manifest.
-fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
+pub(super) fn pass_over_if_on_disk(kind: &str, name: &str, on_disk: impl FnOnce(&str) -> bool) -> bool {
     if kind == "compute" {
         return false;
     }
@@ -634,7 +634,7 @@ static COUNTS: Counts = Counts {
 
 /// Whether a creation's result says the device is lost: removed, hung,
 /// reset or failed inside its driver (`DXGI_ERROR_*`).
-fn device_lost(code: windows::core::HRESULT) -> bool {
+pub(super) fn device_lost(code: windows::core::HRESULT) -> bool {
     matches!(code.0 as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
 }
 
@@ -678,7 +678,7 @@ pub(super) fn pipeline(
     kind: &str,
     create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if pass_over_if_on_disk(kind, name) {
+    if pass_over_if_on_disk(kind, name, on_disk) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -1234,7 +1234,7 @@ mod tests {
     fn only_graphics_and_mesh_record_warm_manifest_names() {
         let _ = take_last_name();
         for kind in ["graphics", "mesh", "compute"] {
-            let (skipped, passed) = unless_on_disk(false, || pass_over_if_on_disk(kind, "name"));
+            let (skipped, passed) = unless_on_disk(false, || pass_over_if_on_disk(kind, "name", on_disk));
             assert!(!skipped && !passed);
             assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
         }
