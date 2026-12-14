@@ -327,6 +327,9 @@ impl crate::host::Reuse for Views {
 mod corner_test;
 
 #[cfg(test)]
+mod shadow_replay_tests;
+
+#[cfg(test)]
 #[test]
 #[ignore = "requires D3D12 for indirect mesh conversion and readback"]
 fn corner_batch_uses_fresh_records_after_list_reset() {
@@ -426,6 +429,17 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// Mesh skips are tested before lazy graphics replay. A new target can
+/// invalidate the previous cascade decision in either direction.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MeshShadow {
+    #[default]
+    Draw,
+    Skip,
+    /// Number of near cascades to keep, pending the first mesh or graphics draw.
+    Pending(u32),
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -483,7 +497,7 @@ pub(crate) struct State {
     depth_only_size: (u32, u32),
     // The target or viewport changes once per cascade, often followed by
     // thousands of direct and indirect draws with the same decision.
-    skip_shadow_mesh: bool,
+    mesh_shadow: MeshShadow,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -3241,7 +3255,7 @@ impl State {
             target_views,
             depth_view,
             depth_only_size,
-            skip_shadow_mesh,
+            mesh_shadow,
             viewports,
             scissors,
             blend,
@@ -3318,7 +3332,7 @@ impl State {
         target_views.reuse();
         *depth_view = None;
         *depth_only_size = (0, 0);
-        *skip_shadow_mesh = false;
+        *mesh_shadow = MeshShadow::Draw;
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -3780,10 +3794,21 @@ impl State {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
         if self.pending_replay {
-            self.targets_noted = None;
+            self.defer_shadow_targets(far_shadow_keep());
             return;
         }
         self.targets_viewed(list);
+    }
+
+    /// The host views still describe the previous binding. Do not materialize
+    /// textures here: an empty or compute-only list might never use them.
+    fn defer_shadow_targets(&mut self, keep: Option<u32>) {
+        self.targets_noted = None;
+        self.depth_only_size = (0, 0);
+        self.mesh_shadow = match keep {
+            Some(n) if self.depth_view.is_some() => MeshShadow::Pending(n),
+            _ => MeshShadow::Draw,
+        };
     }
 
     /// The targets the title set last, set on `list`: host views of the
@@ -3840,15 +3865,13 @@ impl State {
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
             if self.targets.is_empty() && far_shadow_keep().is_some() {
-                // SAFETY: a live host texture.
-                let desc = unsafe { texture.GetDesc() };
-                self.depth_only_size = (desc.Width as u32, desc.Height);
+                self.depth_only_size = depth_extent(texture);
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
-        self.skip_shadow_mesh = self.skip_cascade(far_shadow_keep());
+        self.cache_mesh_shadow(far_shadow_keep());
         if collect_rr {
             // Missing records and unrepresentable null views shift the host slots.
             // Still show the binding to a probe, but never use it as a mapped pass.
@@ -3893,11 +3916,17 @@ impl State {
         if !self.pending_replay && viewports_eq(&self.viewports, viewports) {
             return;
         }
-        self.viewports.clear();
-        self.viewports.extend_from_slice(viewports);
-        self.skip_shadow_mesh = self.skip_cascade(far_shadow_keep());
+        self.note_viewports(viewports, far_shadow_keep());
         if !self.pending_replay {
             crate::draw::viewports(list, viewports);
+        }
+    }
+
+    fn note_viewports(&mut self, viewports: &[D3D12_VIEWPORT], keep: Option<u32>) {
+        self.viewports.clear();
+        self.viewports.extend_from_slice(viewports);
+        if !matches!(self.mesh_shadow, MeshShadow::Pending(_)) {
+            self.cache_mesh_shadow(keep);
         }
     }
 
@@ -6603,8 +6632,37 @@ impl State {
         cell >= keep
     }
 
-    fn far_shadow_mesh(&self) -> bool {
-        if !self.skip_shadow_mesh {
+    fn cache_mesh_shadow(&mut self, keep: Option<u32>) {
+        self.mesh_shadow = if self.skip_cascade(keep) { MeshShadow::Skip } else { MeshShadow::Draw };
+    }
+
+    /// A compact run is only a probe: the scalar fallbacks count any
+    /// skipped records. All three paths must consult the same decision.
+    #[inline]
+    fn skip_shadow_mesh(&mut self) -> bool {
+        self.shadow_skip_with(crate::resource::host_resource, depth_extent)
+    }
+
+    #[inline]
+    fn shadow_skip_with<T>(
+        &mut self,
+        mut host: impl FnMut(This) -> Option<T>,
+        extent: impl FnOnce(T) -> (u32, u32),
+    ) -> bool {
+        if let MeshShadow::Pending(keep) = self.mesh_shadow {
+            // Match targets_viewed: only a live colour resource disqualifies
+            // the atlas. Use the captured records, not the current handles.
+            let colour = self.target_views.iter().any(|r| host(r.resource).is_some());
+            if !colour {
+                self.depth_only_size = self.depth_view.and_then(|r| host(r.resource)).map(extent).unwrap_or_default();
+            }
+            self.cache_mesh_shadow(Some(keep));
+        }
+        self.mesh_shadow == MeshShadow::Skip
+    }
+
+    fn far_shadow_mesh(&mut self) -> bool {
+        if !self.skip_shadow_mesh() {
             return false;
         }
         my_counter_shard().shadows_left_out.fetch_add(1, Ordering::Relaxed);
@@ -8626,14 +8684,14 @@ impl State {
     /// target, query, barrier or predicate command may intervene. The caller
     /// replays each original call if this path declines the entire run.
     pub(crate) fn mesh_run(&mut self, list: &HostList, address: u64, count: usize) -> bool {
-        if self.skip_shadow_mesh || self.quad_mask.is_some() || list.queries().open()
+        if self.quad_mask.is_some() || list.queries().open()
             || crate::pipeline::is_skipped(self.pipeline as This)
             || crate::pipeline::is_builder(self.pipeline as This)
         {
             return false;
         }
         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else { return false };
-        if !p.mesh || p.compute || p.stores || p.stores_by_address || p.slots != 0 {
+        if !p.mesh || p.compute || p.stores || p.stores_by_address || p.slots != 0 || self.skip_shadow_mesh() {
             return false;
         }
         let vertices = crate::meshemu::corner(&p.pso);
@@ -9334,6 +9392,12 @@ impl Built {
 /// at every read.
 fn lasts_of(steady: Option<Steady>) -> Lasts {
     steady.map_or(Lasts::Buffers, Steady::lasts)
+}
+
+fn depth_extent(texture: &ID3D12Resource) -> (u32, u32) {
+    // SAFETY: a live host texture.
+    let desc = unsafe { texture.GetDesc() };
+    (desc.Width as u32, desc.Height)
 }
 
 /// What a depth view does with its texture: `DEPTH_READ` if the view
