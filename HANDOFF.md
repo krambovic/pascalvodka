@@ -1,6 +1,14 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, CPU and Pascal archive verification)
+## Latest checkpoint (2026-12-14, texture diagnostics and archive feature checks)
+
+- Validated source caf1e8ab1559042fa4ce34ced5dff365973fa6d3. Windows GPU library 700 passed, 57 ignored, zero failures; offline release diagnostics check passed.
+- Preserve nine texture activity counters in the memory report when DXGI has no budget snapshot. The isolated diagnostic fixture covered missing data and recovery; allocation policy and thresholds unchanged.
+- Query-only BC1 fixture on GTX 1070: two slices, bases 0 and 512 match guest/native. With base 64 host returned offsets [64,576] and total 800; guest returned [512,1024] and 1248. No commands were submitted and no production footprint behavior was changed.
+- Archives: 11 full shader files declare inline ray tracing support, their 11 miss partners do not. This checks only feature declarations, not commands or pixels. The exploratory CS 6.6 selector test from an unselected module layout was not ported as-is.
+- No game launch, GUI, binaries, desktop installation, settings, driver or Gemini changes.
+
+## Previous checkpoint (2026-12-14, CPU and Pascal archive verification)
 
 - Test-only selection b3a7881249b6b28ebaecb82a86a4674ef07a9cfd. Windows GPU library 699 passed, 56 ignored, zero failures; offline release diagnostics check passed.
 - CPU preflight parser tests passed. On i5-9400F, read the marker in the existing v3 runtime as PE data, and verified the independent tiny baseline fixture as data had no marker. No inspected PE was executed; no legacy full-runtime claim.
