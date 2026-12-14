@@ -678,7 +678,7 @@ impl PlacedFootprint {
         let (element, block) = element(self.format)?;
         let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
         let last = u64::from(self.width).div_ceil(block) * element;
-        Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
+        u64::from(self.row_pitch).checked_mul(lines.saturating_sub(1))?.checked_add(last)
     }
 
     /// For a read back through a host buffer: this footprint at offset 0
@@ -689,16 +689,42 @@ impl PlacedFootprint {
         let (element, block) = element(self.format)?;
         let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
         let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
+        if row == 0 || (lines > 1 && u64::from(self.row_pitch) < row) {
+            return None;
+        }
+        let pitch = row.next_multiple_of(256);
         let host = PlacedFootprint {
             offset: 0,
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        Some((host, [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)]))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
+
+#[test]
+fn readback_footprint_spans_are_checked_before_recording() {
+    // Two slices of BC1: three blocks per row, two rows per slice.
+    let bc = PlacedFootprint { offset: 512, format: 71, width: 9, height: 7, depth: 2, row_pitch: 32 };
+    let (host, rows) = bc.host_rows().unwrap();
+    assert_eq!(rows, [1024, 24, 4, 32]);
+    assert_eq!((host.offset, host.row_pitch), (0, 256));
+    assert_eq!(bc.bytes(), Some(120)); // No padding after the last row.
+    assert!(PlacedFootprint { row_pitch: 23, ..bc }.host_rows().is_none());
+    assert!(PlacedFootprint { width: 0, ..bc }.host_rows().is_none());
+    let one = PlacedFootprint { height: 1, depth: 1, row_pitch: 0, ..bc };
+    assert_eq!(one.bytes(), Some(24));
+    assert_eq!(one.host_rows().unwrap().1, [256, 24, 1, 0]);
+
+    // Arithmetic only: the two pitches can overflow independently.
+    let tall = PlacedFootprint { format: 61, width: 1, height: u32::MAX, depth: u32::MAX, row_pitch: 1, ..one };
+    assert!(tall.bytes().is_some());
+    assert!(tall.host_rows().is_none());
+    let wide_pitch = PlacedFootprint { depth: 2, row_pitch: u32::MAX, ..tall };
+    assert!(wide_pitch.bytes().is_none());
+    assert!(wide_pitch.host_rows().is_some());
+}
 
 const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     offset: u64::MAX,

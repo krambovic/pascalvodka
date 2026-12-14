@@ -1546,9 +1546,9 @@ fn read_back(
         return Err("a destination corner other than the footprint's");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
+    // Check both pitches before allocating or recording a GPU copy.
+    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an invalid read-back footprint")?;
+    let bytes = dst.footprint.bytes().ok_or("the read-back destination span overflows")?;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     // A buffer object of `crate::bufobj`'s class there leaves it: the texels
     // go to title memory.
