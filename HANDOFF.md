@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, targeted renderer coverage and bounded F9 graph scratch)
+## Latest checkpoint (2026-12-14, avoid automatic RTX presets on known Pascal GTX boards)
+
+- A short verified PCI-ID list covers eleven variants of GTX 1050/Ti, GTX 1060, GTX 1070 Ti and GTX 1080/Ti. The launcher no longer recommends or applies the RTX preset for those IDs, including the continuation after a manually initiated runtime installation. Manual Install, Repair, Import and the MFG switch remain available. No game defaults or FSR configuration were changed. The exact existing GTX 1070 PCI profile (10DE:1B81) is unchanged.
+- Windows inert Node replay: 21/58 before, 72/72 with the adjacent UI regression checks after; TypeScript noEmit passed without a real UI. The positive RTX, AMD, unknown and 1070 controls were preserved. This does not claim support for every old GPU or any measured game behavior.
+- 748 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only, no title, app, installation, driver or binary release touched.
+
+## Previous checkpoint (2026-12-14, targeted renderer coverage and bounded F9 graph scratch)
 
 - The expanded F9 frame-time graph now selects the same upper median using bounded stack scratch rather than a temporary heap Vec. In 73,205 Windows CPU cases (35,700 wrapped rings), median bits, bars and styles matched exactly. For a full graph the isolated median operation made one 480-byte allocation before and none after. The recording path, minute history, refresh rate and whole-game FPS were not changed or measured.
 - Added a test showing that a byte-identical warm NoMesh cache cannot replace a manifest-listed runtime shader. 95 inert cases passed under Windows PowerShell 5.1 and PowerShell 7. Runtime selection, manifest trust policy, packages and files were not changed.
