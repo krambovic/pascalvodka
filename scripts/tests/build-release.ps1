@@ -73,6 +73,10 @@ try {
     foreach ($miss in $sharedMiss, $directMiss) { Set-FixtureFile "target/$miss" ('3' * 32) }
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
+    # A previous build left a fresh miss beside a source that no longer
+    # requests one. The ZIP allowlist below must exclude it, not delete it.
+    $unusedMiss = "shader-replace/$shadow.miss.dxil"
+    Set-FixtureFile "target/$unusedMiss" ('4' * 32)
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
@@ -182,6 +186,9 @@ try {
         } finally { $reader.Dispose() }
     } finally { $archive.Dispose() }
 
+    if ([IO.File]::ReadAllText((Join-Path $target $unusedMiss)) -ne ('4' * 32)) {
+        throw 'Packaging changed an unrequested local miss.'
+    }
     $odPath = Join-Path $fixture "target/$odName"
     Remove-Item -LiteralPath $odPath
     Assert-PackageFailure 'Missing shader output .*nvidia-od'
