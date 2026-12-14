@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, reuse one upload read range and verify neighboring shader metadata)
+## Latest checkpoint (2026-12-14, separate Play readiness from shader preparation)
+
+- The launcher now distinguishes missing optional settings from invalid configured paths. The Play page gives the existing Browse/Clear actions when a configured bindings file or shader path is invalid. Picking a restored path again runs the existing check without writing settings.
+- Prepare Shaders requires the game, core and cache paths and a valid shader override only if configured. Invalid bindings or data paths do not disable preparation; progress and Cancel stay available. The previously existing startup scan is reused. FSR, presets, backend validation and game configuration were not changed.
+- Windows inert Node: 5/23 old, 109/109 combined after; TypeScript noEmit passed. Source audit covered 144 synthetic path combinations including the unchanged startup check count and no writes. This is a source/fixture result; no app or game was launched.
+- 750 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only, no existing installation, driver, runtime downloads or distribution touched.
+
+## Previous checkpoint (2026-12-14, reuse one upload read range and verify neighboring shader metadata)
 
 - The texture object CPU upload path reuses its owned read-range vector only when there is exactly one job and one range. The full union remains for multiple ranges or jobs. Exact Windows CPU models kept the read plan and failure outcomes unchanged. A one-range case removed two allocator requests totaling 80 bytes; the 11-mip metadata fixture improved roughly 32.6–33.6% and the mixed fixture 17.5–18.4% over three paired batches. No I/O, pixel detiling, GPU time or game FPS was measured; shared and distinct-slice controls were comparable.
 - A Rust-only test reads two valid synthetic pixel containers and confirms that a rejected text interface is local to its key, preserving the neighboring replacement and its valid metadata. No replacement selection logic, DXC, real shader assets or driver changes.
