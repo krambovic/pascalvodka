@@ -2428,6 +2428,11 @@ function renderRuntimes(): string {
   const missingCount = packages.filter(p => p.status === 'Missing').length
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
   const canInstallAll = missingCount > 0 && !!config.paths.larpExe
+  const installAllLabel = missingCount > 0
+    ? `Install All Missing (${missingCount})`
+    : runtimesChecked && packages.length > 0 && verifiedCount === packages.length
+      ? 'All Runtimes Verified'
+      : 'Install All Missing'
 
   const listHtml = packages.length
     ? packages
@@ -2513,7 +2518,7 @@ function renderRuntimes(): string {
             ${icons.folder}<span>Open Folder</span>
           </button>
           <button type="button" class="btn primary" data-runtime="all" data-unavailable="${!canInstallAll}">
-            ${icons.download}<span>${missingCount > 0 ? `Install All Missing (${missingCount})` : 'All Runtimes Verified'}</span>
+            ${icons.download}<span>${installAllLabel}</span>
           </button>
         </div>
       </section>
