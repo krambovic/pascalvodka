@@ -1,6 +1,31 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, binding and frame-generation overhead)
+## Latest checkpoint (2026-12-14, queue and upload edge cases)
+
+Validated source revision eeb5adc194f8632acdd9f207e8fef20991e631d4:
+686 Windows GPU library tests passed (52 ignored); the offline release
+check with diagnostics passed. Temporary checkouts and tests did not start
+the title or its GUI launcher.
+
+- A private frame-generation pacer that cannot start leaves normal Present
+  enabled. If a native relay fence reports device removal, the relay cannot
+  publish guest operations as completed. A separate GTX 1070 test covered
+  the normal fence, prefix publication, and eventual drain; it did not
+  simulate physical device loss.
+- Preserve zero-area MeshEmu dispatches, refresh sparse snapshots after an
+  abandoned bind, and reject overflowing texture copy spans before
+  recording a command.
+- Combine identical consecutive mip drop estimates without changing the
+  eviction budget. Do not allocate copy scratch when a mip batch only
+  publishes already-uploaded levels. The GTX 1070 Show-only oracle matched
+  the expected levels; this is not an FPS result.
+
+Keep the MeshEmu and Balanced defaults and the isolated NoMesh option.
+Experimentation with shader stage publication, global DXIL sharing, and
+draw aggregation was not included in this set. Installation, data, and
+current desktop executables were not changed.
+
+## Previous checkpoint (2026-12-14, binding and frame-generation overhead)
 
 Validated source revision 9c732bca565f54583bdfacd38135ae89f6d7df37:
 679 Windows GPU library tests passed (51 ignored), and the offline release
