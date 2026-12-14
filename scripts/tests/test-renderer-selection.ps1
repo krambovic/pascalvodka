@@ -351,6 +351,23 @@ try {
     Invoke-Selection $chooseNoMesh $reason -Prepare
     [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh -Configured)
     Remove-Item -LiteralPath (Join-Path $nomesh $orphan)
+
+    # Even a byte-identical warm cache entry cannot replace a listed runtime shader.
+    $cached = Join-Path $nomesh "cache/shaders/$variant"
+    $runtimeShader = [IO.Path]::GetFullPath((Join-Path $nomesh $orphan))
+    [IO.File]::Copy($cached, $runtimeShader)
+    $digest = (Get-FileHash -LiteralPath $cached -Algorithm SHA256).Hash
+    $listed = $identity | ConvertFrom-Json
+    $listed.files | Add-Member -NotePropertyName $orphan -NotePropertyValue $digest
+    Set-FixtureFile $nomesh 'nomesh-manifest.json' ($listed | ConvertTo-Json -Depth 4)
+    [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh)
+    Remove-Item -LiteralPath $runtimeShader
+    Invoke-Selection $chooseNoMesh ([regex]::Escape("NoMesh missing: $runtimeShader"))
+    if ((Get-FileHash -LiteralPath $cached -Algorithm SHA256).Hash -cne $digest) {
+        throw 'NoMesh changed the cached shader.'
+    }
+    Set-FixtureFile $nomesh 'nomesh-manifest.json' $identity
+
     foreach ($prepare in $false, $true) {
         [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh -Configured -Prepare:$prepare)
         [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh -Prepare:$prepare)
