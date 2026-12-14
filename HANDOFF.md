@@ -1,6 +1,14 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, refuse incomplete Pascal shader packages)
+## Latest checkpoint (2026-12-14, fewer CPU locks in MeshEmu scratch)
+
+- Validated source dad1f59786c697821bca6029a869792f00b08f8c. Windows GPU library 702 passed, 62 ignored, zero failures; offline release diagnostics check passed.
+- The indirect scratch cursor lives with the per-list resource under one lock instead of three lock acquisitions. A new recording ID starts at zero; a failed reservation does not consume space; the displaced resource stays alive through list completion. No submission order, fence or quality change.
+- Real GTX 1070 isolated DIRECT and COMPUTE tests each submitted on their own matching queue, removed external references, and checked both sides of 64 to 128 KiB growth and reset against the private completion marker. These are separate valid queues, not cross-queue simultaneous use. Also passed pure failure/retry, actual list retention, and existing corner reset fixtures.
+- Optimized component CPU ABBA/BAAB on i5-9400F, same prepared D3D12 buffers, no work submission: 63.28 to 35.94, 64.06 to 40.62, 63.28 to 37.50 ns/reservation, with 24/24 lower pairs in each of three test processes. This is not a frame-time or whole-game FPS result.
+- No installed binary, application/launcher execution, profile, driver, quality default, Gemini or binary release touched.
+
+## Previous checkpoint (2026-12-14, refuse incomplete Pascal shader packages)
 
 - Validated source e1311c1f45c65bab25939bc42fc9fa251068bd8a. Windows GPU library 701 passed, 58 ignored, zero failures; offline release diagnostics check passed.
 - The packager now detects missing required miss DXIL using source and direct local quoted includes, even when building is skipped. It also reports a missing include even if both cached outputs still exist. The fixture verifies existing DXIL and the previous ZIP/folder stay intact on rejection.
