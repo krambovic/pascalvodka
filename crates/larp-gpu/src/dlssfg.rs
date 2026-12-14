@@ -75,7 +75,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -1425,6 +1425,20 @@ fn drop_finished(presenting: &mut Option<Presenting>) {
     }
 }
 
+/// FSR and MVFG share one pacer for the run. Remember the outcome of
+/// the single spawn attempt, not just that it was made. The presenter
+/// lock keeps the worker from inspecting the slot before publication.
+fn install_paced<'a, T>(
+    started: &'a OnceLock<std::io::Result<()>>,
+    slot: &mut Option<T>,
+    made: T,
+    spawn: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), &'a std::io::Error> {
+    started.get_or_init(spawn).as_ref()?;
+    *slot = Some(made);
+    Ok(())
+}
+
 /// Takes up `wanted`, the generator and count asked for, at this present
 /// of the title's where they are not the ones in use (the module's comment
 /// says what each change does); the count in use after.
@@ -1464,11 +1478,13 @@ fn switch(
                 give_up(generator, format_args!("no fence"));
                 return 0;
             };
-            *presenting = Some(made);
-            static PACER: Once = Once::new();
-            PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
-            });
+            static PACER: OnceLock<std::io::Result<()>> = OnceLock::new();
+            if let Err(error) = install_paced(&PACER, presenting, made, || {
+                std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer).map(drop)
+            }) {
+                give_up(generator, format_args!("could not start the frame pacer: {error}"));
+                return 0;
+            }
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
@@ -2561,6 +2577,36 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
+    }
+
+    #[test]
+    fn pacer_spawn_failure_never_publishes_the_presenter() {
+        use super::{OnceLock, install_paced};
+        use std::io::{Error, ErrorKind};
+
+        let started = OnceLock::new();
+        let mut slot = None;
+        let candidate = Arc::new(());
+        let failed = || Err(Error::from(ErrorKind::WouldBlock));
+        let error = install_paced(&started, &mut slot, candidate.clone(), failed).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(slot.is_none());
+        assert_eq!(Arc::strong_count(&candidate), 1);
+        // A later backend selection cannot inherit a false success.
+        assert!(install_paced(&started, &mut slot, candidate, || panic!("duplicate spawn")).is_err());
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn pacer_spawn_success_is_reused_after_switching_off() {
+        use super::{OnceLock, install_paced};
+
+        let started = OnceLock::new();
+        let mut slot = None;
+        install_paced(&started, &mut slot, 1, || Ok(())).unwrap();
+        assert_eq!(slot.take(), Some(1));
+        install_paced(&started, &mut slot, 2, || panic!("duplicate spawn")).unwrap();
+        assert_eq!(slot, Some(2));
     }
 
     #[test]
