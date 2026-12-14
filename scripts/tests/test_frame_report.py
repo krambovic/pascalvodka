@@ -14,6 +14,18 @@ def summaries(*lines):
 
 
 class ReportTest(unittest.TestCase):
+    def test_p95_half_index_matches_host(self):
+        intervals = [40000] * 105 + [200000] * 6
+        row, = summaries(f"frame sample shown=111 intervals_us={intervals}", FRAME)
+        self.assertEqual(row["p95_ms"], 200)  # 110 * .95 = 104.5 -> index 105
+        self.assertEqual(row["over_100ms"], 6)
+
+    def test_p99_half_index_matches_host(self):
+        intervals = [32000] * 149 + [200000] * 2
+        row, = summaries(f"frame sample shown=151 intervals_us={intervals}", FRAME)
+        self.assertEqual(row["p99_ms"], 200)  # 150 * .99 = 148.5 -> index 149
+        self.assertEqual(row["p95_ms"], 32)
+
     def test_weights_jobs_by_batches_and_waits_by_intervals(self):
         row, = summaries(
             "frame sample shown=2 pso_wait_us=Some(3000) intervals_us=[100000, 90000]", FRAME, SAMPLE,

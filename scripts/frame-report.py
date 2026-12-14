@@ -11,7 +11,8 @@ from pathlib import Path
 
 def percentile(sorted_values, fraction):
     if sorted_values:
-        return sorted_values[round((len(sorted_values) - 1) * fraction)]
+        # Match Meter::intervals_line: Rust rounds half indices up, Python to even.
+        return sorted_values[math.floor((len(sorted_values) - 1) * fraction + 0.5)]
 
 
 def report(rows):
