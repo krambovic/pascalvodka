@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, verify rejected command-list resets stay local)
+## Latest checkpoint (2026-12-14, report dropped mip texture counts and bytes together)
+
+- Diagnostics sample dropped mip texture counts and bytes together with the existing mip store lock. This prevents a final drop from being reported without its bytes when another sample cuts between the increments. Other counters, budgets, cadence and allocation behavior are unchanged; no new lock was added.
+- The fresh diagnostic harness passed four CPU cases, including the split sample regression without GPU work. 716 plain GPU-library tests passed (65 ignored), and the offline release diagnostics check passed.
+- No game/launcher was opened. Existing installation, package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, verify rejected command-list resets stay local)
 
 - Added a CPU-only regression for the existing behavior: Reset and ResetX with no allocator do not abandon either queued command recording. A later valid cancellation affects only the intended recording. The same outcomes hold for either decode order, with no GPU waits, timers, or fake COM objects.
 - The isolated exact new fixture passed. 716 ordinary GPU-library tests passed (65 ignored) and the offline release diagnostics check passed. Only test source and this handoff changed; it is not a new runtime fix.
