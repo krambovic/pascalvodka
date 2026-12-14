@@ -38,6 +38,15 @@ impl PrepareMode {
 
 const MAX_BYTES: usize = 256 << 20;
 
+fn queue_budget(threads: usize, slots: &impl Fn() -> usize) -> usize {
+    // compile_slots never exceeds the pool size. Poll only if it can change the budget.
+    if threads <= 2 || slots() <= 2 {
+        MAX_BYTES / 8
+    } else {
+        MAX_BYTES
+    }
+}
+
 #[derive(Default)]
 struct State {
     waiting: VecDeque<(Vec<u8>, bool)>,
@@ -78,7 +87,8 @@ impl Queue {
                 if q.waiting.is_empty() {
                     !q.closed
                 } else {
-                    q.active >= slots().max(1)
+                    // Even under critical pressure the first worker can start.
+                    q.active != 0 && q.active >= slots().max(1)
                 }
             })
             .unwrap_or_else(|e| e.into_inner());
@@ -278,12 +288,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 let used = !drawn.is_empty() && drawn.contains(&hash.to_hex()[..16]);
                 let before = Instant::now();
                 // Keep the queue small when pressure has throttled workers.
-                let budget = if slots() <= 2 {
-                    MAX_BYTES / 8
-                } else {
-                    MAX_BYTES
-                };
-                queue.push(bytes, used, budget)?;
+                queue.push(bytes, used, queue_budget(threads, &slots))?;
                 blocked += before.elapsed();
                 Ok(())
             },
@@ -509,6 +514,55 @@ mod tests {
     fn empty_scan_ends_immediately() {
         let (count, _) = scan(&[], |_, _| unreachable!(), |_, _| unreachable!()).unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn skip_only_irrelevant_memory_probes() {
+        use std::cell::Cell;
+
+        for threads in [1, 2, 8] {
+            let calls = Cell::new(0usize);
+            let slots = || {
+                calls.set(calls.get() + 1);
+                threads
+            };
+            let q = Queue::default();
+            for id in 0..64u8 {
+                let budget = queue_budget(threads, &slots);
+                assert_eq!(budget, if threads <= 2 { MAX_BYTES / 8 } else { MAX_BYTES });
+                q.push(vec![id; 32], false, budget).unwrap();
+            }
+            assert_eq!(calls.get(), if threads <= 2 { 0 } else { 64 });
+            calls.set(0);
+            drop(Close(&q));
+
+            // Keep every slot occupied between admissions, without racing real workers.
+            let mut active = VecDeque::new();
+            for id in 0..64u8 {
+                if active.len() == threads {
+                    q.finish(active.pop_front().unwrap());
+                }
+                let (bytes, _) = q.take(&slots).unwrap();
+                assert_eq!(bytes[0], id);
+                active.push_back(bytes.capacity());
+            }
+            for size in active {
+                q.finish(size);
+            }
+            assert!(q.take(&slots).is_none());
+            assert_eq!(calls.get(), if threads == 1 { 0 } else { 63 });
+            let state = lock(&q.state);
+            assert_eq!((state.active, state.bytes), (0, 0));
+        }
+
+        // A larger pool must still resample pressure on every submission.
+        let available = Cell::new(8usize);
+        let slots = || available.get();
+        for n in [8, 2, 1, 3, 1] {
+            available.set(n);
+            let old = if n <= 2 { MAX_BYTES / 8 } else { MAX_BYTES };
+            assert_eq!(queue_budget(8, &slots), old);
+        }
     }
 
     #[test]
