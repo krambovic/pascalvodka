@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, staged alias, Present statistics, cache paths, NoMesh stamp parity)
+## Latest checkpoint (2026-12-14, fewer launcher reads and accurate readiness reports)
+
+- Install All Missing no longer hashes an already complete package during the missing-only prepass. Incomplete packages, manual Repair or import, staging, and the final full SHA verification keep their previous behavior. Native in-memory Rust model: 5/8 before, 8/8 after; a synthetic partial FSR example did 57 to 31 total hash checks including the final scan. Two native launcher unit cases passed, no actual install or timing measurement.
+- Diagnostic readback probes are discarded only for the queue whose timestamp clock cannot be used for that report. They do not carry into the next window. Native exact-source replay: 7/18 before, 18/18 after; seven unchanged controls were byte-identical. No scheduling or timing behavior was changed.
+- The offline installation checker suggests launch commands only for the checked imported folder, not when no game path or only a one-off path was checked. Readiness codes and PortableOnly are unchanged. PowerShell 5.1 and 7 each passed 20 inert cases; the old misleading hint was reproduced.
+- 737 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only changes. No app, real installer, title, existing installation or distribution touched.
+
+## Previous checkpoint (2026-12-14, staged alias, Present statistics, cache paths, NoMesh stamp parity)
 
 - Canonical source-only Windows review group from a343cdc: NoMesh's pre-stage stamp check now agrees with the selector, including distinct conflicting stamps and exact case; only inert fixtures were checked. The prepare workflow was not executed.
 - Present diagnostics record zero remaining wait when completion was already published at registration. This is not zero GPU time. Native Windows exact-source CPU replay: 4/11 old, 11/11 new; no actual swap chain or pacing changes.
