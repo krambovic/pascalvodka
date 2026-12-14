@@ -30,6 +30,32 @@ fn trusted_path(name: &str) -> PathBuf {
     path
 }
 
+// A heap-indexed ray query need not leave a fixed structure binding in PSV0.
+// Check the feature declaration independently, using each full shader as
+// the positive control. This test only reads files: no DXC, DLL or device.
+#[test]
+#[ignore = "requires the paired full and miss shader-replace folder"]
+fn archived_miss_drops_inline_raytracing_requirement() {
+    // SFI0 feature bit, not the DXIL metadata ShaderFlags bit (25).
+    const RAYTRACING_TIER_1_1: u64 = 1 << 20;
+    let archive = trusted_path("LARP_SHADER_REPLACE");
+    for id in MISSES {
+        for (suffix, requires_rt) in [(".dxil", true), (".miss.dxil", false)] {
+            let name = format!("{id}.compute{suffix}");
+            let bytes = fs::read(archive.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let c = Container::parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(c.size, bytes.len(), "{name}: trailing data");
+            let mut parts = c.parts.iter().filter(|p| p.fourcc == FourCC::SFI0);
+            let sfi = parts.next().unwrap_or_else(|| panic!("{name}: missing SFI0"));
+            assert!(parts.next().is_none(), "{name}: duplicate SFI0");
+            let flags = u64::from_le_bytes(
+                sfi.data.try_into().unwrap_or_else(|_| panic!("{name}: invalid SFI0 size")),
+            );
+            assert_eq!(flags & RAYTRACING_TIER_1_1 != 0, requires_rt, "{name}: SFI0={flags:#x}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires a trusted local DXC SDK and a previously compared replacement folder"]
 fn archived_miss_matches_sdk() {
