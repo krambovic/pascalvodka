@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, VRAM warning continuity and stale NoMesh files)
+## Latest checkpoint (2026-12-14, verify the production Pascal shader selector)
+
+- Test-only selection d89f1edc68b773d6ac331424296abaea32a8c856. Windows GPU library 701 passed, 58 ignored, zero failures; offline release diagnostics check passed.
+- Read the existing compiled shader-replace archive. The inline production selector (the one present in main, not the experimental module split) chose the exact full and miss file names for eleven compute shaders, including the five interface-backed ones, all 22 DXIL program headers reporting CS 6.6. Does not initialize the host, execute shader bytecode or establish GPU capability or performance.
+- Production selection and settings unchanged. No title, GUI, binary release, desktop installation, driver or Gemini touched.
+
+## Previous checkpoint (2026-12-14, VRAM warning continuity and stale NoMesh files)
 
 - Validated source e44cb572625f6760b85f8df2c1c8aac4cf965007. Windows GPU library 701 passed, 57 ignored, zero failures; offline release diagnostics check passed.
 - A missing DXGI sample no longer re-arms the one-time warning when the next valid sample remains above budget. A valid below-budget observation still re-arms it. No change to memory limits, allocations or periodic logging policy. Isolated diagnostic test passed.
