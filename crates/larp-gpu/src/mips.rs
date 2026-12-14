@@ -1585,6 +1585,25 @@ fn retain_cpu_parts(
 #[cfg(test)]
 mod detile_parts_tests;
 
+/// Only a partial image needs private mip offsets relative to the read.
+#[inline]
+fn detile_layout<'a>(
+    layout: &'a larp_formats::texture::Layout,
+    whole: bool,
+    slice: u32,
+    offset: u64,
+    len: u64,
+    pieces: &[(u32, u32)],
+    shift: u32,
+) -> (std::borrow::Cow<'a, larp_formats::texture::Layout>, u32) {
+    use std::borrow::Cow;
+    if whole {
+        (Cow::Borrowed(layout), slice)
+    } else {
+        (Cow::Owned(relocated(layout, slice, offset, len, pieces, shift)), 0)
+    }
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1713,7 +1732,7 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let (r, in_layout) = detile_layout(layout, whole, slice, offset, len, &pieces, shift);
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
@@ -3809,6 +3828,9 @@ pub(crate) fn line(frames: f64) {
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
     }
 }
+
+#[cfg(test)]
+mod layout_tests;
 
 #[cfg(test)]
 mod wc_tests;
