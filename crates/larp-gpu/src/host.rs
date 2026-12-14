@@ -14777,6 +14777,13 @@ fn record_mip_pair<A, L, E>(
         return Some(Err(error));
     }
     if let Err(error) = close(list) {
+        // D3D12 never permits Reset after a failed Close. The previous
+        // use completed under OWN and this recording was never submitted.
+        // Let the next read make a new pair, releasing the list first.
+        if let Some((allocator, list)) = pair.take() {
+            drop(list);
+            drop(allocator);
+        }
         return Some(Err(error));
     }
     Some(Ok(&pair.as_ref()?.1))
