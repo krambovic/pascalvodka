@@ -682,6 +682,58 @@ mod tests {
     }
 
     #[test]
+    fn idle_tail_paced_reuse_keeps_the_last_release_deadline() {
+        // Model send's clock and stale-ticket check for one mapped chunk.
+        // No real sleeps, GPU allocations, global registry or diagnostic counters.
+        fn unmaps(idle: &mut VecDeque<(u64, u64, u32)>, now: u64, latest: u64) -> usize {
+            let mut count = 0;
+            while idle.front().is_some_and(|&(at, _, _)| at + IDLE_US <= now) {
+                if idle.pop_front().unwrap().0 == latest {
+                    count += 1;
+                }
+            }
+            count
+        }
+
+        for period in [4_167u64, 16_667, 50_000] {
+            let (mut all, mut idle) = (VecDeque::new(), VecDeque::new());
+            let mut peak = 0;
+            let mut visits = [0; 2];
+            // Hold the chunk hot across three grace periods. Unrelated urgent
+            // work bypasses the deadline check on every seventeenth submission.
+            for start in (0..3 * IDLE_US).step_by(period as usize) {
+                let mut next = 0;
+                for at in start..start + 64 {
+                    all.push_back((at, 4, 17));
+                    next = queue_idle(&mut idle, at, 4, 17);
+                }
+                peak = peak.max(all.len());
+                let latest = start + 63;
+                let now = start + period;
+                let urgent = (start / period) % 17 == 0;
+                let first = all.front().unwrap().0 + IDLE_US;
+                assert_eq!(next, latest + IDLE_US);
+                assert!(now < next);
+                for (i, (queue, due)) in [(&mut all, first), (&mut idle, next)].into_iter().enumerate() {
+                    if urgent || now >= due {
+                        visits[i] += 1;
+                        assert_eq!(unmaps(queue, now, latest), 0);
+                    }
+                }
+                assert_eq!(idle.len(), 1);
+            }
+            assert!(visits[0] > visits[1]);
+            let last = idle.front().unwrap().0;
+            for queue in [&mut all, &mut idle] {
+                assert_eq!(unmaps(queue, last + IDLE_US - 1, last), 0);
+                assert_eq!(unmaps(queue, last + IDLE_US, last), 1);
+                assert!(queue.is_empty());
+            }
+            println!("{period} us cadence: peak notices {peak} vs 1, modeled registry visits {visits:?}");
+        }
+    }
+
+    #[test]
     fn idle_tail_matches_append_only_unmaps_across_buffers_and_time_ties() {
         let mut all = VecDeque::new();
         let mut idle = VecDeque::new();
