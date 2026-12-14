@@ -1504,10 +1504,11 @@ fn presents_landed(last: u64) {
 fn presents_ahead_line() {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
-    if p.presents == 0 {
+    // An earlier present can land in a window with no new calls.
+    if p.presents == 0 && p.land.0 == 0 {
         return;
     }
-    let n = p.presents as f64;
+    let n = p.presents.max(1) as f64;
     tracing::debug!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
          average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
