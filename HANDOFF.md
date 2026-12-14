@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, report window-copy generations)
+## Latest checkpoint (2026-12-14, reuse first bounded pin buffer)
+
+- The thin command-recording front adopts its first nonempty pin vector only when the destination owns no allocation and the incoming capacity is at most 128 entries. Other buffers are appended as before. Pin ordering, duplicates, publication, and reference lifetime are unchanged.
+- Windows: 711 GPU-library unit tests passed (64 ignored), the offline diagnostics release check passed, and both pin cases plus six scheduling tests passed in the isolated candidate. Three paired standalone CPU-vector runs showed less CPU work (e.g. roughly 245–247 to 190–195 ns for eight draws worth of synthetic integer pins); no rendering, COM workload, or whole-game FPS was measured.
+- No game/launcher was opened. Existing installation, package, profiles, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, report window-copy generations)
 
 - Validated source ed6a161d012b4c68abe3b662f150e3d7cb5c904a. Windows GPU library 709 passed, 63 ignored, zero failures; offline release diagnostics check passed.
 - In an existing opt-in diagnostic report, count newer copy IDs at exactly matching window spans against up to four previous reports. History is capped at 2048 spans per report; oversized intervals are skipped with an explicit label. No per-draw operations, raw addresses in the new output, or runtime changes with diagnostics disabled.
