@@ -3960,7 +3960,12 @@ fn feed_made(
         return 0;
     }
     let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
-    let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    // One run is already its own union. Each job's runs are unused below.
+    let runs = if let [(.., one)] = jobs.as_mut_slice() && one.len() == 1 {
+        std::mem::take(one)
+    } else {
+        union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect())
+    };
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
@@ -5754,6 +5759,16 @@ mod slots_showing_batch_tests {
 mod filled_tests {
     use super::shown_from_levels;
     use super::{NEVER_READ, NONE_THERE};
+
+    #[test]
+    fn one_object_run_is_its_own_union_but_adjacent_slices_must_merge() {
+        for run in [(0, 0), (0, 4096), (512, 96), (u64::MAX, 1)] {
+            assert_eq!(super::union(vec![run]), [run]);
+        }
+        assert!(super::union(Vec::new()).is_empty());
+        assert_eq!(super::union(vec![(64, 64), (0, 64)]), [(0, 128)]);
+        assert_eq!(super::union(vec![(64, 8), (0, 16)]), [(0, 16), (64, 8)]);
+    }
 
     #[test]
     fn views_start_at_the_first_level_with_bytes() {
