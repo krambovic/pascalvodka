@@ -1,6 +1,30 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, queue and upload edge cases)
+## Latest checkpoint (2026-12-14, staged shaders and renderer selection)
+
+Validated source revision 027a4bf81deacf72ac6ef10820b2eb57de42c1b6:
+689 Windows GPU library tests passed (52 ignored) and the offline release
+check with diagnostics passed. All eleven active miss shaders in the
+custom release output matched fresh canonical files and their ownership
+snapshots by SHA-256. No unfinished snapshot was present.
+
+- Stage required miss shaders next to Cargo binaries. Preserve unknown
+  files and edited copies, and recover an interrupted publication only
+  when a stored snapshot proves ownership. Missing includes must not prune
+  the last good copies. Five isolated staging tests passed.
+- The source selector rejects a source-tree marker in writable cache or
+  data roots before creating a configuration. All 46 offline cases passed
+  in each of Windows PowerShell 5.1 and PowerShell 7 using a no-launch
+  fixture. No desktop launcher or existing config was changed.
+- Coalesce consecutive idle records for exactly the same sparse chunk
+  without changing its grace period. Readback regression tests cover a new
+  writer arriving during a drain and comparison after grouped GPU writes.
+
+Keep the MeshEmu and Balanced defaults and the isolated NoMesh option.
+No installer/package was released, and the title and UI launcher were not
+started. The offline checks do not establish title FPS or visual parity.
+
+## Previous checkpoint (2026-12-14, queue and upload edge cases)
 
 Validated source revision eeb5adc194f8632acdd9f207e8fef20991e631d4:
 686 Windows GPU library tests passed (52 ignored); the offline release
