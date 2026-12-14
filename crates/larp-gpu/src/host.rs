@@ -9136,14 +9136,7 @@ impl Host {
         // The GPU detiles' scratch outputs, each arena once: the hold beside
         // each buffer keeps its arena alive until this
         // submission has finished, as the upload buffers above.
-        let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
-            gpu_holds,
-            |(buffer, _)| buffer.as_raw() as usize,
-            |(buffer, _)| {
-                // SAFETY: live D3D12 buffer resource.
-                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-            },
-        );
+        let gpu_holds = dedup_buffers_by_key(gpu_holds, |(buffer, _)| buffer.as_raw() as usize);
         for hold in gpu_holds {
             retire(hold);
         }
@@ -19388,40 +19381,26 @@ mod borderless_tests {
     }
 }
 
-/// Deduplicates upload buffers by key and sums each unique buffer's width
-/// once (larpcity/larp#5399).
+/// Keep the first buffer or scratch hold for each key, in input order
+/// (larpcity/larp#5399). Size is not part of retirement selection.
 fn dedup_buffers_by_key<T>(
     buffers: impl IntoIterator<Item = T>,
     mut key_of: impl FnMut(&T) -> usize,
-    mut bytes_of: impl FnMut(&T) -> usize,
-) -> (Vec<T>, usize) {
+) -> Vec<T> {
     let mut seen = FastSet::default();
     let mut unique = Vec::new();
-    let mut total_bytes = 0usize;
     for buffer in buffers {
         if seen.insert(key_of(&buffer)) {
-            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
             unique.push(buffer);
         }
     }
-    (unique, total_bytes)
+    unique
 }
 
-/// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
-/// uploads share arena buffers, and retiring the same buffer twice would
-/// count its `GetDesc().Width` twice for the reaper budget and drop it
-/// twice. The reaper (`renderopt::reap`) measures every resource it takes, so
-/// one retirement each counts each unique buffer's width once. `retire`
-/// itself is unchanged (larpcity/larp#5399).
+/// Retire each shared upload arena once, by raw COM pointer. The reaper
+/// checks the last reference and measures its own backlog at release time.
 fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
-    let (unique, _bytes) = dedup_buffers_by_key(
-        buffers,
-        |b| b.as_raw() as usize,
-        |b| {
-            // SAFETY: live D3D12 buffer resource.
-            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
-        },
-    );
+    let unique = dedup_buffers_by_key(buffers, |b| b.as_raw() as usize);
     for buffer in unique {
         retire(buffer);
     }
@@ -19444,14 +19423,35 @@ mod mips_retire_batch_tests {
         let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
 
         let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
-        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+        let unique = dedup_buffers_by_key(input, |b| b.ptr);
+        let total_bytes = |items: &[Buf]| items.iter().fold(0usize, |n, b| n.saturating_add(b.bytes));
 
         assert_eq!(unique, vec![arena_a, own_b, arena_c]);
-        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
+        assert_eq!(total_bytes(&unique), (32 + 12 + 32) << 20);
 
-        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
+        let empty = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr);
         assert!(empty.is_empty());
-        assert_eq!(empty_bytes, 0);
+        assert_eq!(total_bytes(&empty), 0);
+    }
+
+    #[test]
+    fn scratch_keeps_the_first_hold_per_resource_until_retirement() {
+        use std::sync::Arc;
+
+        let input = [(9, 0), (3, 1), (9, 2), (7, 3), (3, 4)]
+            .map(|(key, id)| (key, Arc::new(id)));
+        let pins = input.each_ref().map(|(_, hold)| Arc::downgrade(hold));
+        let mut keys = 0;
+        let unique = dedup_buffers_by_key(input, |(key, _)| {
+            keys += 1;
+            *key
+        });
+        assert_eq!(keys, 5);
+        let held: Vec<_> = unique.iter().map(|(key, id)| (*key, **id)).collect();
+        assert_eq!(held, [(9, 0), (3, 1), (7, 3)]);
+        assert_eq!(pins.each_ref().map(|p| p.strong_count()), [1, 1, 0, 1, 0]);
+        drop(unique);
+        assert_eq!(pins.each_ref().map(|p| p.strong_count()), [0; 5]);
     }
 }
 
