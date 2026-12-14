@@ -565,9 +565,12 @@ struct TileRun {
     heap_tile: Option<u32>,
 }
 
+// Only the coalesced scratch list is inline. Fragmented groups can still grow.
+type TileRuns = smallvec::SmallVec<[TileRun; 4]>;
+
 /// Coalesces adjacent contiguous tile runs sorted by `tile` within one `(resource, heap)` group.
-fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
-    let mut out: Vec<TileRun> = Vec::new();
+fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> TileRuns {
+    let mut out = TileRuns::new();
     for run in sorted {
         if let Some(prev) = out.last_mut()
             && prev.tile.checked_add(prev.tiles) == Some(run.tile)
@@ -777,8 +780,8 @@ mod tests {
             TileRun { tile: 64, tiles: 16, heap_tile: None },
         ]);
         assert_eq!(
-            null_runs,
-            vec![
+            null_runs.as_slice(),
+            &[
                 TileRun { tile: 0, tiles: 32, heap_tile: None },
                 TileRun { tile: 48, tiles: 32, heap_tile: None },
             ]
@@ -792,11 +795,128 @@ mod tests {
             TileRun { tile: 48, tiles: 16, heap_tile: Some(216) },
         ]);
         assert_eq!(
-            mapped_runs,
-            vec![
+            mapped_runs.as_slice(),
+            &[
                 TileRun { tile: 0, tiles: 32, heap_tile: Some(100) },
                 TileRun { tile: 32, tiles: 32, heap_tile: Some(200) },
             ]
         );
+    }
+
+    // The Vec implementation from e7bdf85, for typed equivalence and timing.
+    fn vec_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
+        let mut out: Vec<TileRun> = Vec::new();
+        for run in sorted {
+            if let Some(prev) = out.last_mut()
+                && prev.tile.checked_add(prev.tiles) == Some(run.tile)
+                && let Some(merged_tiles) = prev.tiles.checked_add(run.tiles)
+            {
+                let heap_contiguous = match (prev.heap_tile, run.heap_tile) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.checked_add(prev.tiles) == Some(b),
+                    _ => false,
+                };
+                if heap_contiguous {
+                    prev.tiles = merged_tiles;
+                    continue;
+                }
+            }
+            out.push(run);
+        }
+        out
+    }
+
+    // A 4 MiB geometry chunk is 64 tiles. One group, either backed by
+    // consecutive heap chunks or mapped to NULL; stride 2 leaves gaps.
+    fn tile_group(mapped: bool, chunks: u32, stride: u32) -> Vec<TileRun> {
+        (0..chunks)
+            .map(|i| TileRun {
+                tile: i * stride * 64,
+                tiles: 64,
+                heap_tile: mapped.then_some(i * 64),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn coalesce_runs_match_vec_inline_and_after_spilling() {
+        use std::mem::size_of;
+        const _: () = assert!(size_of::<[TileRun; 4]>() <= 64);
+        const _: () = assert!(size_of::<super::TileRuns>() <= 96);
+        // Count final heap-backed lists, not allocator calls or reallocations.
+        let mut backed = [0usize; 2];
+        for mapped in [false, true] {
+            for (chunks, stride, expected) in [
+                (0, 1, 0), (1, 1, 1), (4, 1, 1), (32, 1, 1), (4, 2, 4), (5, 2, 5), (16, 2, 16),
+            ] {
+                let input = tile_group(mapped, chunks, stride);
+                let old = vec_runs(input.iter().copied());
+                let runs = coalesce_runs(input.iter().copied());
+                assert_eq!(runs.as_slice(), old.as_slice());
+                assert_eq!(runs.len(), expected);
+                assert_eq!(old.capacity() != 0, expected != 0);
+                assert_eq!(runs.spilled(), expected > 4);
+                backed[0] += (old.capacity() != 0) as usize;
+                backed[1] += runs.spilled() as usize;
+            }
+        }
+        assert_eq!(backed, [12, 4]);
+        eprintln!(
+            "TileRun={} B, TileRuns={} B; heap-backed scratch lists [Vec, SmallVec]: {backed:?}",
+            size_of::<TileRun>(),
+            size_of::<super::TileRuns>(),
+        );
+    }
+
+    #[test]
+    #[ignore = "CPU-only coalescer timing; run alone with --release --ignored --nocapture"]
+    fn coalesce_runs_cpu_abba() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const CALLS: usize = 20_000;
+        fn sample<const INLINE: bool>(input: &[TileRun]) -> f64 {
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                let sorted = black_box(input).iter().copied();
+                if INLINE {
+                    let runs = coalesce_runs(sorted);
+                    black_box(runs.as_slice());
+                } else {
+                    let runs = vec_runs(sorted);
+                    black_box(runs.as_slice());
+                }
+            }
+            start.elapsed().as_nanos() as f64 / CALLS as f64
+        }
+
+        assert!(!cfg!(debug_assertions), "use an optimized test build");
+        for mapped in [false, true] {
+            for (chunks, stride) in [(1, 1), (4, 1), (32, 1), (4, 2), (5, 2), (16, 2)] {
+                let input = tile_group(mapped, chunks, stride);
+                let runs = coalesce_runs(input.iter().copied());
+                assert_eq!(runs.as_slice(), vec_runs(input.iter().copied()).as_slice());
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                // One warmup, then seven paired block means per implementation.
+                for block in 0..8 {
+                    let a = sample::<false>(&input);
+                    let b = sample::<true>(&input);
+                    let c = sample::<true>(&input);
+                    let d = sample::<false>(&input);
+                    if block != 0 {
+                        old.push((a + d) / 2.0);
+                        new.push((b + c) / 2.0);
+                    }
+                }
+                old.sort_by(f64::total_cmp);
+                new.sort_by(f64::total_cmp);
+                eprintln!(
+                    "CPU median ns/group, 7 ABBA x {CALLS}: mapped={mapped} chunks={chunks} \
+                     runs={} spilled={} Vec={:.2} SmallVec={:.2}",
+                    runs.len(), runs.spilled(), old[3], new[3],
+                );
+            }
+        }
     }
 }
