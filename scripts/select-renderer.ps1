@@ -230,8 +230,21 @@ if ($experimental) {
     } elseif (-not $DryRun) {
         $json = @{ paths = $paths } | ConvertTo-Json -Depth 3
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
-        $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        # Stage beside the profile in the trusted local runtime. Only a
+        # successful CreateNew gives us a file to clean up on failure.
+        $part = Join-Path $runtime ([IO.Path]::GetRandomFileName() + '.part')
+        $stream = [IO.File]::Open($part, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            try {
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush($true)
+            } finally { $stream.Dispose() }
+            # The two-argument Move never replaces a concurrent winner.
+            [IO.File]::Move($part, $config)
+        } catch {
+            [IO.File]::Delete($part)
+            throw
+        }
         $configExists = $true
     }
 }
