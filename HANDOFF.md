@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, avoid copying old DXIL for view-free validation)
+## Latest checkpoint (2026-12-14, reduce temporary flight range collections)
+
+- When releasing a flight without any closed groups, borrow the existing list of back ranges. Closed groups still take the original owned merge path, in the same order. No fence, queue, snapshot lifetime or diagnostic policy change. Based on the narrower borrowing idea from vanya890, LarpCity #778 (GPL-3.0-or-later; commit 4775a5770cec7ecbe9b40d388eacbb33d730a1d7).
+- Shadow retirement skips the pending scan if no exact range was freed, and skips the temporary hash set for one free range. Two or more retain the original set path; the snapshot/card tests still run. Inspiration: talfour, MatiasAlfaroDev/larp-nvidia 7d96eac33d2390e20879d9e961f6e989e25ab0ab (GPL-3.0-or-later).
+- Exact CPU envelope: 672 cases each with and without diagnostics for borrowing, and 199108 model filter comparisons for shadow retirement. Win11 offline plain larp-gpu library 754 passed, 68 ignored; exact shared-flight regression and release diagnostics check passed. No title, launcher or donor executable used. No gameplay, frame-time or whole-game FPS claims.
+
+## Previous checkpoint (2026-12-14, avoid copying old DXIL for view-free validation)
 
 - Miss forms and full forms without extra structure views can validate a borrowed host shader; no need to clone the old DXIL just before replacing it. The original cloned private candidate and binding checks remain when views need editing. Refusals still leave the original shader untouched; selection, replacement bytes and cache-key logic did not change.
 - A separate Windows native CPU matrix reproduced all 26 equivalent outcomes, including refusals; old nonempty DXIL copies were 14 versus 6 across that fixture. That is a count of copies on the modeled code path, not loading time, driver activity, or game FPS. The temporary matrix is not part of this source commit.
