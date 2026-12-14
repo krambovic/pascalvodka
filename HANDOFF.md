@@ -1,6 +1,15 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, bound staged BGRA8 readback to its copied region)
+## Latest checkpoint (2026-12-14, correct telemetry and skip redundant preparation work)
+
+- Capture diagnostics keep slot-exhaustion misses with the draw they belong to. Two Windows CPU tests reproduced cross-frame miscounting and all four diagnostics-only tests passed after correction. The capture limit, GPU work, and text format are unchanged.
+- The launcher accepts FPS and frame time as a finite pair from the same real host sample. A pacing limit no longer overwrites the readout. Verified with four inert Node tests and the local TypeScript no-output check. No whole-window aggregation or FPS multiplier added.
+- Portable re-packaging with -SkipBuild reads the core executable's build stamp once instead of twice before archiving; launcher and final ZIP validation remain. The inert old/new fixture confirmed one fewer core read in PowerShell 5.1 and 7. A normal build is unchanged.
+- The launcher skips the final-key index when rewriting with no edits. Three in-memory Windows tests kept the same cleanup, comments, duplicates and UTF-8 BOM/newline handling. No timing or actual settings modification.
+- 723 library tests passed, zero failed, 68 ignored; offline release diagnostics check passed. The game, GUI and installer were not run; installed package and data remain unchanged.
+- Offline reproduction: pass a full 40-hex commit to portable-report --expected-commit (only the first 12 hex digits are embedded/compared). For inert packaging, use scripts/tests/build-release.ps1, scripts/tests/test_check_install.ps1 and scripts/tests/test-renderer-selection.ps1, not the historical release build command. Exclude draw::corner_test::mesh_proxy_counted_draw_preserves_counts from ordinary test loops: it needs the separate reviewed MeshEmu fixture and helper.
+
+## Previous checkpoint (2026-12-14, bound staged BGRA8 readback to its copied region)
 
 - Staged 2D copies now use their actual mip/box dimensions for compatible BGRA8 UNORM, typeless and sRGB (DXGI 87/90/91). RGBA8 behavior is retained; BGRX8 and other families stay on the original path. This changes neither format nor state, and keeps the guest's row pitch.
 - The original CPU regression planned 780 bytes for a six-pixel copy that should land 24. Four exact CPU controls passed with the fix, including all relevant family combinations and fallback checks. Three separate opt-in hardware harnesses on GTX 1070 (28 to 28, 87 to 87, and 90 to 91) matched all 848 bytes of their private landing buffer, including padding and both guards, through repeated full/subregion delivery.
