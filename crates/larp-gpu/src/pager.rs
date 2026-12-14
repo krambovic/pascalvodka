@@ -1600,6 +1600,16 @@ fn elastic_next(
     budget
 }
 
+/// A hand-out can land between the frame's sample and the pager lock.
+/// Recompute the floor from live use; do not overwrite another budget change.
+fn elastic_recheck(t: &Locked<'_>, sampled_budget: u64, decide: impl FnOnce(u64) -> u64) -> Option<u64> {
+    if t.budget() != sampled_budget {
+        return None;
+    }
+    let next = decide(t.used());
+    (next != sampled_budget).then_some(next)
+}
+
 /// One frame's step of the elastic budget (comment above), with the card's
 /// use, the free space in the texture heaps and the target: the new budget
 /// if it moved.
@@ -1617,11 +1627,13 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, room, target);
-    if next == budget {
+    let most = ELASTIC_MOST.load(Relaxed);
+    let decide = |used| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    if decide(used) == budget {
         return None;
     }
     let l = Locked::take();
+    let next = elastic_recheck(&l, budget, decide)?;
     // SAFETY: the title's pool budget, eight bytes in its image, written
     // under its lock as its pager reads it.
     unsafe { (l.0.budget as *mut u64).write_volatile(next) };
@@ -1769,6 +1781,27 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
+    }
+
+    #[test]
+    fn elastic_shrink_rechecks_a_paired_handout_under_the_pager_lock() {
+        const MIB: u64 = 1 << 20;
+        let base = 2400 * MIB;
+        let raised = base + ELASTIC_STEP;
+        let target = 7936 * MIB; // 8 GiB budget, one thirty-second held back.
+        let decide = |used| elastic_next(raised, base, 3968 * MIB, used, 0, 1, target + 1, 0, target);
+        with_map_pool(raised, 2, |t, st| {
+            // Model the existing use in the counter only; commit just the new pair.
+            t.set_used(base);
+            assert_eq!(elastic_recheck(t, raised, decide), Some(base));
+            let mut map = resource_map(1, &[SLOT as u64, SLOT as u64]);
+            // SAFETY: a live map with two chunks and an isolated pool.
+            assert!(unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), base + 2 * PAGE as u64);
+            assert_eq!(elastic_recheck(t, raised, decide), None);
+            assert_eq!(elastic_recheck(t, base, |_| panic!("stale budget")), None);
+            t.set_used(t.used() - base);
+        });
     }
 
     #[test]
