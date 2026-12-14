@@ -100,7 +100,14 @@ function Assert-PortableConfig([hashtable]$Options, $Plan) {
 
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $selector))
-    [IO.File]::Copy((Join-Path $PSScriptRoot '..\select-renderer.ps1'), $selector)
+    # Start-Process cannot intercept the selector's direct .NET launch.
+    # Replace only that call in the temporary copy; fail closed if it changes.
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\select-renderer.ps1'))
+    $launch = '$process = [Diagnostics.Process]::Start($info)'
+    if (!$source.Contains($launch)) { throw 'Review the offline process guard before running these tests.' }
+    $offline = $source.Replace($launch, "throw 'Unexpected process launch in offline mode.'")
+    if ($offline -match '::\s*Start\s*\(') { throw 'Uncovered process start in selector fixture.' }
+    [IO.File]::WriteAllText($selector, $offline)
     foreach ($key in 'LARP_CACHE_DIR', 'LARP_DATA_DIR', 'LARP_SHADER_REPLACE') {
         $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key)
         [Environment]::SetEnvironmentVariable($key, (Join-Path $root "foreign\$key"))
@@ -166,6 +173,22 @@ try {
         Set-FixtureFile $nomesh $file ($contents[$file] + 'stale')
         Invoke-Selection $chooseNoMesh 'SHA-?256|hash'
         Set-FixtureFile $nomesh $file $contents[$file]
+    }
+
+    # Empty marker files only in this temporary tree. Check before any
+    # portable config exists: even -PrepareOnly must reject without writing.
+    foreach ($selection in $chooseMesh, $chooseNoMesh) {
+        $isMesh = $selection.Renderer -eq 'MeshEmu'
+        $dir = if ($isMesh) { $mesh } else { $nomesh }
+        foreach ($leaf in 'cache', 'data') {
+            $marker = "$leaf\.larp-root"
+            Set-FixtureFile $dir $marker ''
+            Invoke-Selection $selection 'source tree'
+            Invoke-Selection $selection 'source tree' -Prepare
+            if ($isMesh) { [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh) }
+            else { [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh) }
+            Remove-Item -LiteralPath (Join-Path $dir $marker) -Force
+        }
     }
 
     # Switching with warm caches must not merge, relocate or clear either backend.

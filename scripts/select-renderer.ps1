@@ -178,7 +178,13 @@ $null = Assert-Item $shader.FullName $false
 $cache = Join-Path $runtime 'cache'
 $data = Join-Path $runtime 'data'
 foreach ($path in $cache, $data) {
-    if (Test-Path -LiteralPath $path) { $null = Assert-Item $path $true }
+    if (Test-Path -LiteralPath $path) {
+        $null = Assert-Item $path $true
+        # A writable root can itself be a source tree below the checked runtime.
+        if ([IO.File]::Exists((Join-Path $path '.larp-root'))) {
+            throw "$Renderer cannot use a source tree for cache or data: $path"
+        }
+    }
 }
 
 $launcher = $null
