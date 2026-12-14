@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, GPU detection, shader metadata and upload retirement)
+## Latest checkpoint (2026-12-14, bound CPU texture upload cuts)
+
+- CPU detiling respects the exact mapped upload range and ends after the last active element. In the 960x960 two-layer/two-mip integer-only example, the old range would be 128 bytes longer than the logical upload buffer. No old out-of-range slice was constructed, and no physical overwrite, crash or live driver failure was observed.
+- All three callers provide the exact upload cut bound. If a placement cannot fit, that group is rejected before the first write. The row and depth stride, allocation size, copy plan, valid packing, and existing recoverable fallback are preserved. No new heap allocation.
+- Five native Rust cases cover array mips, depth stride, block-compressed rows, short logical cuts and invalid placements. The synthetic Win32 CPU gate is not an FPS result. 747 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only, no title, existing installation or distribution touched.
+
+## Previous checkpoint (2026-12-14, GPU detection, shader metadata and upload retirement)
 
 - The launcher does not offer or apply an automatic GPU preset while DXGI detection is unavailable. The exact Pascal PCI match and existing manual, known NVIDIA and known AMD settings stay unchanged. Windows Node: 5/18 old, 32/32 with the other launcher fixes; TypeScript noEmit passed. No GUI was launched.
 - Source-only and optional packaged validation now assert the dispatch-base user dword for the five Pascal shadow interfaces. An isolated Windows CPU fixture accepted the five original files and rejected all 20 parseable-but-wrong mutations. No production shader, package, compiler invocation or runtime selection changed.
