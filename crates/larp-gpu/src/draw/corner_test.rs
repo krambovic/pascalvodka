@@ -486,6 +486,7 @@ fn mesh_proxy_counted_draw_preserves_counts() {
             0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None::<&ID3D12PipelineState>,
         ).unwrap();
         // Merely loading the proxy does not prove that this list is hooked.
+        let hook = list.vtable().ExecuteIndirect as *const ();
         let mut owner = std::ptr::null_mut();
         assert_ne!(GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -510,24 +511,79 @@ fn mesh_proxy_counted_draw_preserves_counts() {
             }
             list.EndQuery(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
         }
-        list.ResolveQueryData(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 4, &back, 0);
-        list.Close().unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-        queue.Signal(&fence, 1).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while fence.GetCompletedValue() < 1 {
-            assert!(Instant::now() < deadline, "proxy queue did not complete");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        device.GetDeviceRemovedReason().unwrap();
-        let mut mapped = std::ptr::null_mut();
-        back.Map(0, None, Some(&mut mapped)).unwrap();
-        let read = mapped.cast::<[Stats; 4]>().read_unaligned();
-        back.Unmap(0, Some(&D3D12_RANGE::default()));
-        let actual = read.map(|stat| stat.IAVertices);
+        let finish_four = |value: u64| {
+            list.ResolveQueryData(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 4, &back, 0);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, value).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while fence.GetCompletedValue() < value {
+                assert!(Instant::now() < deadline, "proxy queue did not complete");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let read = mapped.cast::<[Stats; 4]>().read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            read.map(|stat| stat.IAVertices)
+        };
+        let actual = finish_four(1);
         let expected = [6u64, 6, 0, 36].map(|groups| groups * u64::from(vertices));
         eprintln!("MeshEmu hooked DRAW scalar/partial/empty/full: {actual:?}");
         assert_eq!(actual, expected);
+
+        // Model the tail of pass 25 after its 384-word stream handoff:
+        // records 34..63 land at slots 761..790 for unique SOURCE jobs.
+        // Both sides of the table boundary are live, with holes inside
+        // each span. This checks only consumption of the converted records.
+        const CUT: usize = 3 * 256;
+        const FIRST: usize = CUT - 7;
+        const END: usize = CUT + 22;
+        let mut slots = [[0u32; 4]; END + 1];
+        slots[0] = [vertices, 11, 0, 0]; // live prefix for the raw VS input
+        slots[FIRST - 1] = [vertices, 34, 0, 0];
+        slots[END] = [vertices, 67, 0, 0];
+        for (i, slot) in slots[FIRST..END].iter_mut().enumerate() {
+            let [x, y, z] = input(1, 34 + i);
+            if (1..=65535).contains(&x) && y != 0 && z != 0 {
+                *slot = [vertices, x, 0, 0];
+            }
+        }
+        let bytes = size_of_val(&slots);
+        let stride = u64::from(crate::meshemu::SLOT);
+        assert_eq!(stride, 16);
+        let fixed = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes as u64);
+        // SAFETY: all slots including the live guard records fit; the
+        // previous submission completed before reusing its list and queries.
+        let mut dst = std::ptr::null_mut();
+        fixed.Map(0, Some(&D3D12_RANGE::default()), Some(&mut dst)).unwrap();
+        std::ptr::copy_nonoverlapping(slots.as_ptr().cast::<u8>(), dst.cast::<u8>(), bytes);
+        fixed.Unmap(0, None);
+        list.Reset(&alloc, None).unwrap();
+        assert_eq!(list.vtable().ExecuteIndirect as *const (), hook);
+        list.SetGraphicsRootSignature(&root);
+        list.SetGraphicsRoot32BitConstant(0, 1, 0);
+        list.SetGraphicsRootShaderResourceView(1, fixed.GetGPUVirtualAddress());
+        list.SetPipelineState(&pso);
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        for i in 0..4 {
+            let (start, n) = if i % 2 == 0 { (FIRST, 7u32) } else { (CUT, 22) };
+            let at = start as u64 * stride;
+            list.BeginQuery(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
+            if i < 2 {
+                for j in 0..n {
+                    list.ExecuteIndirect(&sig, 1, &fixed, at + u64::from(j) * stride, None, 0);
+                }
+            } else {
+                list.ExecuteIndirect(&sig, n, &fixed, at, None, 0);
+            }
+            list.EndQuery(&stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
+        }
+        let actual = finish_four(2);
+        let expected = [116u64, 537, 116, 537].map(|groups| groups * u64::from(vertices));
+        assert_eq!(actual, expected);
+        println!("MeshEmu hooked DRAW 7+22 scalar/fixed: {actual:?}");
     }
 }
