@@ -121,6 +121,13 @@ or apply a standard package update in the NoMesh folder. Back up saves
 before comparing builds. To switch back, select `MeshEmu`; no file swap
 is needed.
 
+The selector passes separate cache, data and shader paths to the process
+it starts. `-PrepareOnly` does not change your shell environment for later
+manual runs. Running `Run-Pascal.cmd` directly bypasses `launcher-config.json`
+and inherits any `LARP_CACHE_DIR`, `LARP_DATA_DIR` and `LARP_SHADER_REPLACE`
+overrides from your shell. For example, an old `LARP_CACHE_DIR` setting
+can point MeshEmu at the NoMesh cache even if MeshEmu has its own cache folder.
+
 ## What has been tested
 
 On the GTX 1070, the **MeshEmu build** passed synthetic tests for mixed
