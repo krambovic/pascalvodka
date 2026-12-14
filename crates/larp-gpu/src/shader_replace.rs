@@ -39,6 +39,7 @@
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -788,7 +789,12 @@ fn fnv1(bytes: &[u8]) -> u64 {
 /// dword, at the first dword after the translation's last (so the root
 /// constants, `user_data_dwords`, cover it). A view the translation already
 /// declares must be declared at the same place; why not otherwise.
-fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
+fn with_views<'a>(host: &'a HostShader, views: &[View]) -> Result<Cow<'a, HostShader>, String> {
+    // All miss forms and full forms without views can validate in place.
+    // Avoid copying the translation's DXIL just to discard it after validation.
+    if views.is_empty() {
+        return Ok(Cow::Borrowed(host));
+    }
     let mut with = host.clone();
     for v in views {
         let root = RootType::Other(USER_RTAS + u32::from(v.k));
@@ -816,7 +822,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
             }
         }
     }
-    Ok(with)
+    Ok(Cow::Owned(with))
 }
 
 /// Whether to skip the `191ecaed66eea3b1` replacement to avoid a possible
@@ -934,7 +940,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
-    *host = with;
+    if let Cow::Owned(with) = with {
+        *host = with;
+    }
     if miss.is_some() && !needs_address_memory(bindings) {
         host.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_MEMORY);
         host.root_uavs.retain(|&s| s != larp_shader::emit::SLOT_FAULTS);
@@ -1198,6 +1206,25 @@ mod tests {
         let interface = next.interface.as_ref().unwrap();
         assert!(interface.strides && interface.group_base.is_none() && interface.samplers.is_empty());
         assert!(matches!(replacement_form(next, true), Form::Full));
+    }
+
+    #[test]
+    fn view_validation_borrows_only_the_unchanged_host() {
+        use super::{Cow, SLOT_RTAS, View, with_views};
+
+        let host = larp_shader::emit::host::stub_ps();
+        assert!(!host.dxil.is_empty());
+        let empty = with_views(&host, &[]).unwrap();
+        assert!(matches!(empty, Cow::Borrowed(h) if std::ptr::eq(h, &host)));
+
+        let view = View { k: 0, slot: 1, dword: 24, positions: false };
+        let Cow::Owned(with) = with_views(&host, &[view]).unwrap() else {
+            panic!("a declared view needs its own candidate");
+        };
+        assert_eq!(with.root_srvs, [SLOT_RTAS]);
+        assert_eq!(with.dxil, host.dxil);
+        assert!(host.root_srvs.is_empty());
+        assert!(with_views(&with, &[View { dword: 32, ..view }]).is_err());
     }
 
     #[test]
