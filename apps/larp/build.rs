@@ -147,8 +147,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, miss: b
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
-    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+fn stage_replacements(cargo_out: &Path, out: &Path, built: &[PathBuf]) {
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
         .filter(|p| p.ends_with("build")).and_then(Path::parent) else {
@@ -175,10 +174,12 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
     }
 }
 
+type Job<'a> = (&'a Path, PathBuf, &'static str, &'static str, bool);
+
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, bool)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<Job<'_>>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -210,6 +211,16 @@ fn replacements() {
     // Resolve the current package directory at execution, not compilation.
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR");
     let repo = Path::new(&manifest).ancestors().nth(2).unwrap();
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    build_replacements(repo, &cargo_out, compile_pending);
+}
+
+// Keep planning and publication together so the fixture can replace only DXC.
+pub(crate) fn build_replacements(
+    repo: &Path,
+    cargo_out: &Path,
+    compile_jobs: impl for<'a> FnOnce(Vec<Job<'a>>, &mut Vec<String>),
+) {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
@@ -274,12 +285,15 @@ fn replacements() {
         }
         if has_miss_form(path) {
             let to = out.join(format!("{name}.miss.dxil"));
+            // Cargo binaries prefer their local folder over the canonical
+            // output, including on warm builds with no pending DXC work.
+            built.push(to.clone());
             if !fresh(&to) {
                 jobs.push((path.as_path(), to, profile, "-O3", true));
             }
         }
     }
-    compile_pending(jobs, &mut failed);
+    compile_jobs(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    stage_replacements(cargo_out, &out, &built);
 }
