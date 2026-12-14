@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, verify the production Pascal shader selector)
+## Latest checkpoint (2026-12-14, refuse incomplete Pascal shader packages)
+
+- Validated source e1311c1f45c65bab25939bc42fc9fa251068bd8a. Windows GPU library 701 passed, 58 ignored, zero failures; offline release diagnostics check passed.
+- The packager now detects missing required miss DXIL using source and direct local quoted includes, even when building is skipped. It also reports a missing include even if both cached outputs still exist. The fixture verifies existing DXIL and the previous ZIP/folder stay intact on rejection.
+- Both PowerShell 5.1 and 7 reproduced each omission with the previous scripts and passed after the fixes using temporary dummy inputs. This was not a release build or installer launch. Runtime/default selection and user installation unchanged.
+
+## Previous checkpoint (2026-12-14, verify the production Pascal shader selector)
 
 - Test-only selection d89f1edc68b773d6ac331424296abaea32a8c856. Windows GPU library 701 passed, 58 ignored, zero failures; offline release diagnostics check passed.
 - Read the existing compiled shader-replace archive. The inline production selector (the one present in main, not the experimental module split) chose the exact full and miss file names for eleven compute shaders, including the five interface-backed ones, all 22 DXIL program headers reporting CS 6.6. Does not initialize the host, execute shader bytecode or establish GPU capability or performance.
