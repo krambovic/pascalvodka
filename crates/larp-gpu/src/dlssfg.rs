@@ -1032,6 +1032,20 @@ enum Shown {
     Kept,
 }
 
+/// Consume the previous batch up to and including the next title picture.
+/// Pop in place: even an empty queue can still own the next batch's storage.
+fn catch_up_to_kept(waiting: &mut VecDeque<(Instant, Shown)>, dropped: &AtomicU64) -> bool {
+    while let Some((_, shown)) = waiting.pop_front() {
+        match shown {
+            Shown::Kept => return true,
+            Shown::Generated(_) => {
+                dropped.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    false
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1251,17 +1265,9 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
-        let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
-            match shown {
-                Shown::Generated(_) => {
-                    DROPPED.fetch_add(1, Relaxed);
-                }
-                Shown::Kept => {
-                    LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
-                }
-            }
+        while catch_up_to_kept(&mut self.waiting, &DROPPED) {
+            LATE.fetch_add(1, Relaxed);
+            self.show(host, Shown::Kept);
         }
     }
 
@@ -2621,6 +2627,47 @@ mod tests {
         drop((reused, replacements));
         forget_inputs();
         assert!(held(&COPIES).is_empty());
+    }
+
+    #[test]
+    fn fifo_catch_up_reuses_storage_after_every_pacer_prefix() {
+        use super::{AtomicU64, Duration, Instant, Relaxed, Shown::*, VecDeque, catch_up_to_kept};
+
+        let t = Instant::now();
+        for each in 1usize..=3 {
+            let mut baseline = VecDeque::new();
+            let mut queue = VecDeque::new();
+            let mut cold = [0usize; 2];
+            let mut expected_drops = 0u64;
+            let dropped = AtomicU64::new(0);
+            // At 2x, 3x and 4x the first generated frame is shown inline.
+            // The pacer may have consumed any prefix of the remaining FIFO.
+            for prefix in (0..=each).cycle().take(240) {
+                for (i, q) in [&mut baseline, &mut queue].into_iter().enumerate() {
+                    cold[i] += usize::from(q.capacity() == 0);
+                    for k in 1..=each {
+                        let picture = if k == each { Kept } else { Generated(k) };
+                        q.push_back((t + Duration::from_millis(8 * k as u64), picture));
+                    }
+                }
+                let capacity = queue.capacity();
+                for _ in 0..prefix {
+                    assert!(queue.pop_front() == baseline.pop_front());
+                }
+                for (_, shown) in std::mem::take(&mut baseline) {
+                    match shown {
+                        Generated(_) => expected_drops += 1,
+                        Kept => assert!(catch_up_to_kept(&mut queue, &dropped)),
+                    }
+                }
+                assert!(!catch_up_to_kept(&mut queue, &dropped));
+                assert_eq!(dropped.load(Relaxed), expected_drops);
+                assert!(queue.is_empty());
+                assert_eq!(queue.capacity(), capacity);
+            }
+            // Refills starting with zero capacity, not allocator timings.
+            assert_eq!(cold, [240, 1]);
+        }
     }
 
     #[test]
