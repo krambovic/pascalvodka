@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, skip unnecessary shader parsing and preserve late present reports)
+## Latest checkpoint (2026-12-14, bound texture footprints and reuse pipeline holds)
+
+- Texture upload planning rejects the documented invalid byte-count reported by GetCopyableFootprints before consuming its result. Placement alignment and the range-end addition are checked, without saturating; valid ranges keep their prior offsets and zero is not confused with the invalid sentinel. Three integrated CPU tests passed. A standalone numeric model reproduced three expected old failures and passed five fixed cases including control inputs. No invalid descriptor was sent to a device; this is a defensive fix, not a reproduced driver crash.
+- Pipeline bookkeeping skips a duplicate hold lookup after the same PSO was already seen on this recording list. First reference retention, labels, list resets, replay and both sets' lifetime are retained. The analysis was informed by the public deVIant source audit, not by copying its settings, renderer or binaries. In three Windows CPU two-set fixtures, a batch of 128 transitions with four unique PSOs took 568–581 ns before and 369–378 ns after. Results with all-unique keys were comparable. That measures hash-set work, not draw or frame time.
+- The selected source passed 735 library tests, zero failed, 68 ignored; offline release diagnostics check passed. The game, GUI and installed package were untouched.
+
+## Previous checkpoint (2026-12-14, skip unnecessary shader parsing and preserve late present reports)
 
 - The offline shader build's miss-form scanner skips include parsing when already-read UTF-8 text has no hash character. Include traversal when one is present, error behavior, timestamps, DXC and artifact identity are unchanged. Four focused Windows tests passed. Three optimized synthetic CPU runs on 108 already-loaded texts took about 18.8–18.9 ms before and 9.2–9.4 ms after; the smaller subset containing a hash was slightly slower. This is not a reduction in disk reads, build time or FPS.
 - The NoMesh selector distinguishes missing, conflicting and single mismatched executable build IDs. Duplicate identical IDs and all accept/reject checks, including SHA verification, are unchanged. The old generic message was reproduced; both PowerShell versions passed 88 isolated offline checks with text stand-ins.
