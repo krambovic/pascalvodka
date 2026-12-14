@@ -127,6 +127,10 @@ pub(crate) struct Readback {
     verify: Mutex<Option<([u8; 32], u64, u64)>>,
     #[cfg(feature = "diagnostics")]
     verified: AtomicU64,
+    /// Independent of the lock's CPU-side check: a GPU verification
+    /// mismatch is reported once per object, not once per address.
+    #[cfg(feature = "diagnostics")]
+    verify_said: AtomicBool,
     /// The frame the check last judged a read in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
@@ -383,6 +387,8 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         verify: Mutex::new(None),
         #[cfg(feature = "diagnostics")]
         verified: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        verify_said: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -903,6 +909,34 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+fn first_verify_mismatch(rb: &Readback) -> bool {
+    // Keep no process-wide list of failed addresses. A new object at a
+    // recycled address gets its own warning, even if the old Arc survives.
+    !rb.verify_said.swap(true, Relaxed)
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn verify_warning_tracks_the_object_not_its_address() {
+    let bytes = [0x11u8; 16];
+    let start = bytes.as_ptr() as usize;
+    let make = || {
+        created(start, bytes.len(), true);
+        at(start).unwrap()
+    };
+    let old = make();
+    old.said.store(true, Relaxed);
+    assert!(first_verify_mismatch(&old), "the CPU check has a separate warning");
+    assert!(!first_verify_mismatch(&old.clone()));
+    assert!(released(start));
+    let new = make();
+    assert!(first_verify_mismatch(&new));
+    assert!(!first_verify_mismatch(&new));
+    assert!(!new.said.load(Relaxed));
+    assert!(released(start));
+}
+
 /// A copy that only compares: the card's bytes, unchanged by any landing,
 /// upload or copy sent since the read, against title memory's hash then.
 #[cfg(feature = "diagnostics")]
@@ -928,10 +962,7 @@ fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
         add(VERIFY_EQUAL, 1);
     } else {
         add(VERIFY_DIFFERENT, 1);
-        static SAID: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.contains(&rb.start) {
-            said.push(rb.start);
+        if first_verify_mismatch(rb) {
             tracing::warn!(
                 start = format_args!("{:#x}", rb.start),
                 len = rb.len,
