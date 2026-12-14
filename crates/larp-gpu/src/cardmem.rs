@@ -598,7 +598,7 @@ const SHARE_UNDER: u64 = 10 << 30;
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
-/// Kept textures dropped for the target, and their bytes.
+/// Kept textures dropped, including when no budget was reported, and their bytes.
 pub(crate) const KEPT_DROPPED: usize = 2;
 pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
 /// Textures placed in a heap made past the target (no room in the heaps
@@ -624,11 +624,38 @@ pub(crate) fn add(what: usize, n: u64) {
 /// `kept` bytes of kept textures and the account `a`; the counts are since
 /// the last call.
 pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
-    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+    interval_line(&COUNT, || figures().map(|f| budget_snapshot(a, kept, f)))
+}
+
+/// The counters cover the whole interval, even if its last DXGI query
+/// fails. Take them before that query, as before, and always report them.
+fn interval_line(counts: &[AtomicU64; COUNTS], snapshot: impl FnOnce() -> Option<String>) -> String {
+    use std::fmt::Write as _;
+
+    let c = counts.each_ref().map(|count| count.swap(0, Relaxed));
+    let mut line = snapshot().unwrap_or_else(|| "; the card's budget: the system reports no figures".to_owned());
     let mb = |b: u64| b >> 20;
-    let Some(f) = figures() else {
-        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
-    };
+    write!(
+        line,
+        "; since the last line: {} of {} looks over the target, {} kept textures dropped ({} MB), {} textures placed \
+         in a heap made past the target, {} given a heap of their own; of {} streamed textures placed {} on 4 KiB, \
+         {} MB less than at 64 KiB",
+        c[LOOKS_OVER],
+        c[LOOKS],
+        c[KEPT_DROPPED],
+        mb(c[KEPT_DROPPED_BYTES]),
+        c[PAST_TARGET],
+        c[OWN_HEAP],
+        c[PLACED],
+        c[PLACED_SMALL],
+        mb(c[PLACED_SMALL_SAVED]),
+    )
+    .expect("writing to a String");
+    line
+}
+
+fn budget_snapshot(a: &crate::hostmem::Account, kept: u64, f: Figures) -> String {
+    let mb = |b: u64| b >> 20;
     let mut by = [0u64; CLASSES.len()];
     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
         by[class(pool) as usize] += bytes;
@@ -656,23 +683,12 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         is with the required){heaps}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
-        c[LOOKS_OVER],
-        c[LOOKS],
-        c[KEPT_DROPPED],
-        mb(c[KEPT_DROPPED_BYTES]),
-        c[PAST_TARGET],
-        c[OWN_HEAP],
-        c[PLACED],
-        c[PLACED_SMALL],
-        mb(c[PLACED_SMALL_SAVED]),
     )
 }
 
@@ -683,6 +699,27 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn a_missing_budget_still_reports_each_interval_once() {
+        let counts = [11, 2, 3, 64 << 20, 4, 5, 200, 96, 3 << 20].map(AtomicU64::new);
+        let missing = interval_line(&counts, || {
+            // A look during the query belongs to the next line.
+            counts[LOOKS].fetch_add(1, Relaxed);
+            None
+        });
+        assert!(missing.contains("the system reports no figures; since the last line: 2 of 11 looks over the target"));
+        assert!(missing.contains("3 kept textures dropped (64 MB), 4 textures placed in a heap made past the target"));
+        assert!(missing.contains("5 given a heap of their own; of 200 streamed textures placed 96 on 4 KiB, 3 MB less"));
+        assert!(!missing.contains("nothing is bounded"));
+
+        counts[PLACED].fetch_add(7, Relaxed);
+        let recovered = interval_line(&counts, || Some("current budget".to_owned()));
+        assert!(recovered.starts_with("current budget; since the last line: 0 of 1 looks over the target"));
+        assert!(recovered.contains("0 kept textures dropped (0 MB)"));
+        assert!(recovered.contains("of 7 streamed textures placed 0 on 4 KiB, 0 MB less"));
+        assert!(counts.iter().all(|count| count.load(Relaxed) == 0));
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
