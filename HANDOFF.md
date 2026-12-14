@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, avoid early notifications for a lone progress waiter)
+## Latest checkpoint (2026-12-14, clarify offline device and package diagnostics)
+
+- Offline shader pipeline preparation and translation now fail if the device used by joined workers reports removal after actual pipeline checks. Skips and ordinary per-pipeline refusals on a live device are unchanged. The launcher can show exit 1; for the precise HRESULT find the D3D12 device removed line in Console > Shaders > ERR or logs/launcher.log [stderr]. Exit 1 alone does not establish device removal.
+- Optional portable-report checks plausible UTC stamps and re-reads both files for consistent hashes, bounded to 128 MiB per file per pass. It does not prove atomicity, provenance or authenticity. Missing DXGI texture-budget samples are now marked not reported, not falsely shown as genuine zero.
+- Windows independent checks: 2 inert device-health/exit tests, 12 portable-report unit tests including two baseline false accepts, and 3 CPU DXGI formatting tests. Exact changed blobs were matched against the tested revisions. 715 standard GPU-library tests passed (64 ignored), and the combined offline release diagnostics check passed.
+- No simulated or deliberate removal of a physical device, real package file inspection, game/GUI launch, refresh of installed binaries, or graphics defaults change.
+
+## Previous checkpoint (2026-12-14, avoid early notifications for a lone progress waiter)
 
 - Deferred command recording notifies a lone external progress waiter when its requested chunk arrives, or on close. Overlapping waits preserve the previous conservative notifications until the group drains. Worker handoff conditions, ownership and timeout checks stay as before.
 - The fresh isolated thin test harness passed 41 CPU cases (2 ignored), including deterministic notification decisions and concurrent progress/close. Four synthetic completions notify twice rather than four times for target three; that counts calls, not OS wakeups or measured title performance. The ordinary 715 GPU-library tests passed (64 ignored), and the offline release diagnostics check passed.
