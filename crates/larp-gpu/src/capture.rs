@@ -748,18 +748,72 @@ struct ByteRead {
     host: Result<(u64, u64, String), String>,
 }
 
+/// Frame, operation, stage, notes, and views of a captured draw.
+#[cfg(feature = "diagnostics")]
+type ByteDraw = (u64, u64, String, Vec<String>, Vec<ByteRead>);
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct ByteMisses {
+    unread: u64,
+    full: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl ByteMisses {
+    fn describe(&mut self, why: &str) -> String {
+        self.unread += 1;
+        format!("host not read: {why}")
+    }
+}
+
 /// The draws of the named programs in the dumped frames.
 #[cfg(feature = "diagnostics")]
-struct Bytes {
-    buffer: ID3D12Resource,
+struct Bytes<B = ID3D12Resource> {
+    buffer: B,
     /// Slots handed out.
     next: u64,
-    /// Per draw: frame, its line in the frame's operations, the stage,
-    /// lines that are not views, its views.
-    draws: Vec<(u64, u64, String, Vec<String>, Vec<ByteRead>)>,
+    draws: Vec<ByteDraw>,
     /// Views whose host bytes were not read for want of slots.
     full: u64,
 }
+
+#[cfg(feature = "diagnostics")]
+impl<B> Bytes<B> {
+    fn new(buffer: B) -> Self {
+        Self { buffer, next: 0, draws: Vec::new(), full: 0 }
+    }
+
+    fn reserve(&mut self, what: &str, len: u64, offset: u64, width: u64, held: u64) -> Result<(u64, u64), String> {
+        // No further than the buffer, nor than what it holds of the
+        // view's memory (past that are another copy's bytes).
+        let n = len.min(width.saturating_sub(offset)).min(held);
+        if n == 0 {
+            return Err(format!("{what}: offset {offset:#x} past its end ({width:#x}), or nothing held there"));
+        }
+        if self.next >= BYTES_SLOTS {
+            self.full += 1;
+            return Err(format!("{what}: no room left in the readback buffer"));
+        }
+        let slot = self.next;
+        self.next += 1;
+        Ok((slot, n))
+    }
+
+    fn take_draws(&mut self, frame: u64) -> (Vec<ByteDraw>, u64, ByteMisses) {
+        let (mine, later): (Vec<_>, Vec<_>) = self.draws.drain(..).partition(|d| d.0 <= frame);
+        self.draws = later;
+        let full = std::mem::take(&mut self.full);
+        let used = self.next;
+        if self.draws.is_empty() {
+            self.next = 0;
+        }
+        (mine, used, ByteMisses { unread: 0, full })
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod draw_byte_tests;
 
 #[cfg(feature = "diagnostics")]
 static BYTE_READS: std::sync::Mutex<Option<Bytes>> = std::sync::Mutex::new(None);
@@ -810,7 +864,7 @@ pub(crate) fn draw_bytes(
             return;
         };
         crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
-        *guard = Some(Bytes { buffer, next: 0, draws: Vec::new(), full: 0 });
+        *guard = Some(Bytes::new(buffer));
     }
     let Some(bytes) = guard.as_mut() else { return };
     let mut barrier = false;
@@ -822,18 +876,7 @@ pub(crate) fn draw_bytes(
         let host = v.host.and_then(|(buffer, offset, what, held)| {
             // SAFETY: a live resource.
             let width = unsafe { buffer.GetDesc() }.Width;
-            // No further than the buffer, nor than what it holds of the
-            // view's memory (past that are another copy's bytes).
-            let n = len.min(width.saturating_sub(offset)).min(held);
-            if n == 0 {
-                return Err(format!("{what}: offset {offset:#x} past its end ({width:#x}), or nothing held there"));
-            }
-            if bytes.next >= BYTES_SLOTS {
-                bytes.full += 1;
-                return Err(format!("{what}: no room left in the readback buffer"));
-            }
-            let slot = bytes.next;
-            bytes.next += 1;
+            let (slot, n) = bytes.reserve(&what, len, offset, width, held)?;
             // What shaders of the list wrote before, first.
             if !barrier {
                 crate::barriers::wait(list, crate::barriers::Wait::Dump);
@@ -859,13 +902,7 @@ fn dump_bytes(frame: u64) {
     use std::io::Write as _;
     let mut guard = BYTE_READS.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(bytes), Some(folder)) = (guard.as_mut(), folder()) else { return };
-    let (mut mine, later): (Vec<_>, Vec<_>) = bytes.draws.drain(..).partition(|d| d.0 <= frame);
-    bytes.draws = later;
-    let full = std::mem::take(&mut bytes.full);
-    let used = bytes.next;
-    if bytes.draws.is_empty() {
-        bytes.next = 0;
-    }
+    let (mut mine, used, mut misses) = bytes.take_draws(frame);
     if mine.is_empty() {
         return;
     }
@@ -896,7 +933,7 @@ fn dump_bytes(frame: u64) {
         }
         s
     };
-    let (mut views, mut unread, mut untitled, mut differ) = (0u64, 0u64, 0u64, 0u64);
+    let (mut views, mut untitled, mut differ) = (0u64, 0u64, 0u64);
     let mut text = String::new();
     for (_, op, stage, notes, reads) in &mine {
         let _ = writeln!(text, "op {op} stage {stage}");
@@ -933,10 +970,7 @@ fn dump_bytes(frame: u64) {
                 (title, ours, host) => {
                     let host_what = match host {
                         Ok((_, _, what)) => format!("host {what}"),
-                        Err(why) => {
-                            unread += 1;
-                            format!("host not read: {why}")
-                        }
+                        Err(why) => misses.describe(why),
                     };
                     if title.is_none() {
                         untitled += 1;
@@ -954,6 +988,7 @@ fn dump_bytes(frame: u64) {
     }
     // SAFETY: mapped above.
     unsafe { bytes.buffer.Unmap(0, None) };
+    let ByteMisses { unread, full } = misses;
     let draws = mine.len();
     tracing::debug!(
         frame,
