@@ -35,7 +35,22 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\check-install.ps1') -Destination $checker
     $env:PASCALVODKA_GAME = Join-Path $root 'not-imported.exe'
     $env:LARP_AGILITY = '0'
+    # A missing replacement folder, a driver variant alone, or a zero-byte
+    # root entry must not pass the stock ZIP check.
+    $missingShader = '[MISS] shader-replace\*.dxil'
+    Assert-Check 1 $missingShader -PortableOnly
+    Add-File 'shader-replace\nvidia-od\variant.compute.dxil'
+    Assert-Check 1 $missingShader -PortableOnly
+    $shader = 'shader-replace\fixture.compute.dxil'
+    [IO.File]::WriteAllText((Join-Path $root $shader), '')
+    Assert-Check 1 $missingShader -PortableOnly
+    Add-File $shader
     Assert-Check 0 'Portable file checks passed' -PortableOnly
+    try {
+        & $checker -PortableOnly -GameExe $env:PASCALVODKA_GAME 6>&1 | Out-Null
+        throw 'Portable and installation options should be mutually exclusive.'
+    } catch [System.Management.Automation.ParameterBindingException] {}
+
     Remove-Item -LiteralPath (Join-Path $root 'D3D12\D3D12Core.dll')
     Assert-Check 1 '1 portable file(s) missing' -PortableOnly
     Add-File 'D3D12\D3D12Core.dll'
@@ -45,7 +60,10 @@ try {
     Add-File 'fsr\amd_fidelityfx_loader_dx12.dll'
     Assert-Check 1 '[MISS] fsr\amd_fidelityfx_upscaler_dx12.dll'
     Add-File 'fsr\amd_fidelityfx_upscaler_dx12.dll'
+    # Full mode still checks the installation, not the stock ZIP layout.
+    Remove-Item -LiteralPath (Join-Path $root $shader)
     Assert-Check 0 'All checks passed'
+    Add-File $shader
     # A truncated proxy is not merely a different pack version.
     [IO.File]::WriteAllText((Join-Path $root 'd3d12.dll'), '')
     Assert-Check 1 '[MISS] d3d12.dll (empty or unavailable mesh proxy)' -PortableOnly
@@ -56,7 +74,7 @@ try {
     Remove-Item -LiteralPath (Join-Path $root 'tools\meshemu-conv.exe')
     Assert-Check 1 '[MISS] tools\meshemu-conv.exe' -PortableOnly
     Assert-Check 1 '[MISS] tools\meshemu-conv.exe'
-    Write-Host 'Install checker: 11 cases passed.'
+    Write-Host 'Install checker: 15 cases passed.'
 } finally {
     $env:PASCALVODKA_GAME = $previousGame
     $env:LARP_AGILITY = $previousAgility

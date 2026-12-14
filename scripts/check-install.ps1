@@ -53,6 +53,18 @@ if ($PortableOnly) {
         if (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf) { Pass $file }
         else { Fail $file 're-extract the release ZIP' }
     }
+    # Stock MeshEmu ZIPs always have top-level replacements. A nested
+    # driver variant alone is not enough. Check layout, not bytecode.
+    $dir = Get-Item -LiteralPath (Join-Path $root 'shader-replace') -Force
+    $shader = if ($dir -and $dir.PSIsContainer -and -not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.dxil' -Force |
+            Where-Object {
+                $_.Extension -eq '.dxil' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.Length -gt 0
+            } | Select-Object -First 1
+    }
+    if ($shader) { Pass 'shader-replace\*.dxil' }
+    else { Fail 'shader-replace\*.dxil (no non-empty local file)' 're-extract the release ZIP' }
+
     Info 'FSR is installed separately. Run without -PortableOnly to check the FSR installation.'
     if ($bad) {
         Write-Host "$bad portable file(s) missing." -ForegroundColor Yellow
