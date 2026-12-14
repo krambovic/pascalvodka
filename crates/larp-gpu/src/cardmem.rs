@@ -452,6 +452,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [[local_live, local_retained], [shared_live, shared_retained]] = crate::ownedslab::usage_bytes();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -472,6 +473,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        slab_default_live_aligned_bytes = local_live,
+        slab_default_retained_heap_bytes = local_retained,
+        slab_shared_live_aligned_bytes = shared_live,
+        slab_shared_retained_heap_bytes = shared_retained,
         "card memory summary"
     );
 }

@@ -181,6 +181,19 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
 
+/// For the periodic memory summary only: `[default, shared]` slab pools,
+/// each `[live aligned copy bytes, retained heap bytes]`. The default pool
+/// also serves owned copies via `place()`, independent of `LARP_SHADOW_SLABS`.
+/// The current heap counts even when empty. These independent relaxed
+/// samples are allocator charges, not residency or reusable free space.
+pub(crate) fn usage_bytes() -> [[u64; 2]; 2] {
+    sample(&COUNTS, &SHARED_COUNTS)
+}
+
+fn sample(default: &Counts, shared: &Counts) -> [[u64; 2]; 2] {
+    [default, shared].map(|c| [c.live.load(Relaxed), c.kept.load(Relaxed)])
+}
+
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     place_in(size, false)
@@ -331,6 +344,31 @@ mod tests {
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn slab_samples_keep_live_and_retained_bytes_separate_without_consuming_them() {
+        let (card, shared) = (counts(), counts());
+        let mut local = Slabs::<u32> { counts: card, now: None };
+        let mut staging = Slabs::<u32> { counts: shared, now: None };
+        let first = local.place(1, || Some(1)).placed.unwrap().2;
+        let mirror = staging.place(ALIGN + 1, || Some(2)).placed.unwrap().2;
+        // Pin only the first range in heap 1 and spill into heap 3.
+        for _ in 1..HEAP / ALIGN {
+            drop(local.place(ALIGN, || unreachable!()).placed.unwrap());
+        }
+        let next = local.place(LARGEST, || Some(3)).placed.unwrap().2;
+        let expected = [[ALIGN + LARGEST, 2 * HEAP], [2 * ALIGN, HEAP]];
+        assert_eq!(sample(card, shared), expected);
+        assert_eq!(sample(card, shared), expected);
+        drop(first);
+        assert_eq!(sample(card, shared), [[LARGEST, HEAP], [2 * ALIGN, HEAP]]);
+        drop((next, mirror));
+        assert_eq!(sample(card, shared), [[0, HEAP], [0, HEAP]]);
+        drop(local);
+        assert_eq!(sample(card, shared), [[0, 0], [0, HEAP]]);
+        drop(staging);
+        assert_eq!(sample(card, shared), [[0, 0]; 2]);
     }
 
     /// The heap let go for a new one comes back to the caller (to be
