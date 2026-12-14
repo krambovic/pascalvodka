@@ -71,6 +71,8 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Includes rejected checks, even when no pipeline could be created.
+    attempted_pipeline: bool,
     /// Programs whose code was replaced by our own (`shader_replace`).
     replaced: usize,
     /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
@@ -144,6 +146,7 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.attempted_pipeline |= other.attempted_pipeline;
         self.replaced += other.replaced;
         self.live_quads += other.live_quads;
         self.live_quad_kills[0] += other.live_quad_kills[0];
@@ -359,7 +362,7 @@ pub fn run(
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
-    Ok(())
+    finish_pipeline_checks(device.as_ref(), t.attempted_pipeline, device_health)
 }
 
 fn translate(
@@ -425,7 +428,12 @@ fn translate_programs(
             t.merge(first);
             continue;
         }
-        let mut again = Tally { list: t.list, ..Tally::default() };
+        // A replacement may already have reached the device on the first attempt.
+        let mut again = Tally {
+            list: t.list,
+            attempted_pipeline: first.attempted_pipeline,
+            ..Tally::default()
+        };
         if structure::without_live_quads(|| translate_program(container, hash, &p, example, &mut again, checks)) {
             again.live_quads_before += 1;
             if again.list {
@@ -635,6 +643,7 @@ fn check(
     if let Some(device) = checks.host
         && !larp_gpu::pipeline::left_out_on_amd(hash)
     {
+        t.attempted_pipeline = true;
         match check_pipeline(device, &shader, &mut checks.stubs) {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
@@ -873,6 +882,27 @@ fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Re
     pipelines.then(make).transpose().map_err(anyhow::Error::msg)
 }
 
+// Query the workers' actual device (possibly an explicit WARP validator),
+// not the process-wide gameplay host or a newly enumerated adapter.
+fn device_health((host, _): &(Host, emit::HostShader)) -> Result<(), u32> {
+    // SAFETY: the batch still owns the device after every worker has joined.
+    unsafe { host.device.GetDeviceRemovedReason() }.map_err(|e| e.code().0 as u32)
+}
+
+/// A refused pipeline is a partial result. A lost device invalidates the batch.
+fn finish_pipeline_checks<H>(
+    host: Option<&H>,
+    attempted: bool,
+    probe: impl FnOnce(&H) -> Result<(), u32>,
+) -> Result<()> {
+    if attempted && let Some(host) = host {
+        probe(host).map_err(|hr| {
+            anyhow::anyhow!("D3D12 device removed during offline pipeline checks (0x{hr:08X})")
+        })?;
+    }
+    Ok(())
+}
+
 /// Runs `work` on `threads` threads at once, each given the one `host`.
 fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + Sync) {
     std::thread::scope(|scope| {
@@ -936,6 +966,39 @@ mod tests {
 
     /// Stands in for the host device: counts how many are made.
     struct Device(u32);
+
+    #[test]
+    fn offline_pipeline_device_loss_reaches_the_cli() {
+        use std::process::{ExitCode, Termination};
+
+        let device = Device(7);
+        let mut total = Tally::default();
+        finish_pipeline_checks(None::<&Device>, false, |_| panic!("no pipeline device")).unwrap();
+        finish_pipeline_checks(Some(&device), total.attempted_pipeline, |_| panic!("skipped"))
+            .unwrap();
+
+        total.merge(Tally {
+            attempted_pipeline: true,
+            ..Tally::default()
+        });
+        total.merge(Tally::default());
+        assert!(total.attempted_pipeline);
+        let mut probes = 0;
+        let live = finish_pipeline_checks(Some(&device), total.attempted_pipeline, |actual| {
+            assert!(std::ptr::eq(actual, &device));
+            probes += 1;
+            Ok(())
+        });
+        assert_eq!(probes, 1);
+        assert_eq!(live.report(), ExitCode::SUCCESS);
+
+        let removed = finish_pipeline_checks(Some(&device), true, |_| Err(0x887A_0005));
+        let message = removed.as_ref().unwrap_err().to_string();
+        assert!(message.contains("0x887A0005"), "{message}");
+        // Same Result termination as main(), without starting a process.
+        let synthetic = removed.map_err(|e| e.context("synthetic device-loss test"));
+        assert_eq!(synthetic.report(), ExitCode::FAILURE);
+    }
 
     #[test]
     fn one_host_is_made_and_every_worker_shares_it() {

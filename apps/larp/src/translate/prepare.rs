@@ -11,7 +11,10 @@ use larp_hle::modules::d3d12x;
 use larp_shader::HwStage;
 use larp_shader::emit::{self, host};
 
-use super::{VertexStubs, check_pipeline, lock, open_host, worker_threads};
+use super::{
+    VertexStubs, check_pipeline, device_health, finish_pipeline_checks, lock, open_host,
+    worker_threads,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum PrepareMode {
@@ -130,6 +133,10 @@ impl Stats {
             Some(false) => self.failed_pipelines += 1,
             None => {}
         }
+    }
+
+    fn attempted_pipeline(&self) -> bool {
+        self.pipelines != 0 || self.failed_pipelines != 0
     }
 
     // The total is exact only at EOF. Serialize progress with completions so
@@ -299,6 +306,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         return Ok(());
     }
     let s = stats.into_inner().unwrap();
+    finish_pipeline_checks(device.as_ref(), s.attempted_pipeline(), device_health)?;
     if s.failed_pipelines != 0 {
         eprintln!(
             "Shader preparation: {} pipeline checks failed. These pipelines may need to compile during play.",
@@ -337,6 +345,26 @@ mod tests {
             s.record_pipeline(result);
         }
         assert_eq!((s.pipelines, s.failed_pipelines, s.skipped), (2, 1, 0));
+    }
+
+    #[test]
+    fn offline_pipeline_device_check_preserves_skips_and_partial_results() {
+        let mut s = Stats::default();
+        s.record_pipeline(None);
+        finish_pipeline_checks(Some(&()), s.attempted_pipeline(), |_| panic!("skipped")).unwrap();
+
+        for accepted in [false, true] {
+            let mut s = Stats::default();
+            s.record_pipeline(Some(accepted));
+            assert!(s.attempted_pipeline());
+            finish_pipeline_checks(Some(&()), s.attempted_pipeline(), |_| Ok(())).unwrap();
+            let lost =
+                finish_pipeline_checks(Some(&()), s.attempted_pipeline(), |_| Err(0x887A_0007));
+            assert!(lost.is_err());
+            s.record_pipeline(Some(!accepted));
+            finish_pipeline_checks(Some(&()), s.attempted_pipeline(), |_| Ok(())).unwrap();
+            assert_eq!((s.pipelines, s.failed_pipelines), (1, 1));
+        }
     }
 
     #[test]
