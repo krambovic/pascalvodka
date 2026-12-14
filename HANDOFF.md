@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, portable MeshEmu path preflight)
+## Latest checkpoint (2026-12-14, report memory holdings and graphics refusals)
+
+- Validated source 0bbb506659ccafb6e41425415256996afc0f9614. Windows GPU library 705 passed, 62 ignored, zero failures; offline release diagnostics check passed.
+- The periodic memory summary includes default/shared live aligned bytes and retained heap bytes from existing counters. They are allocator accounting, not physical free VRAM; policy, memory limits and copies are unchanged.
+- The existing final graphics E_INVALIDARG report records whether the selected pixel shader declares barycentrics, only after applicable retries. Unknown or invalid metadata is not interpreted as lack of requirement. This is diagnostic information, not a diagnosis of a driver rejection or a change to GPU support.
+- Passed single slab accounting test, two pixel feature decoding tests and two existing retry tests in isolation, using no game data. No launch, binary artifact, setting or installed package change.
+
+## Previous checkpoint (2026-12-14, portable MeshEmu path preflight)
 
 - Validated source 477443eb594c28a2c073bc32a74893f3e35a1627. Windows GPU library 702 passed, 62 ignored, zero failures; offline release diagnostics check passed.
 - Check MeshEmu's expected title data directory before preparing the profile. A regular file or a source-tree marker at that path is refused without listing or changing its contents. NoMesh paths remain separately validated.
