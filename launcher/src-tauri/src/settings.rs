@@ -150,11 +150,16 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         "\n"
     };
     let lines: Vec<_> = source.lines().collect();
-    let last: HashMap<_, _> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, line)| entry(line).map(|(key, _)| (key, i)))
-        .collect();
+    // Only explicit edits consult the last occurrence. Launch still cleans up defaults.
+    let last: HashMap<_, _> = if changes.is_empty() {
+        HashMap::new()
+    } else {
+        lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| entry(line).map(|(key, _)| (key, i)))
+            .collect()
+    };
     let mut explicit_defaults = HashSet::new();
     for (key, value) in lines.iter().filter_map(|line| entry(line)) {
         if let Some(def) = defs.get(key)
@@ -351,6 +356,29 @@ mod tests {
         assert!(!updated.contains("resolution ="));
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
+    }
+
+    #[test]
+    fn launch_rewrite_preserves_duplicates_but_edits_only_replace_the_last() {
+        let input = concat!(
+            "[picture]\n  frame_rate = 40 ; old\nframe_rate = 60 # current\n",
+            "taa = 1\ntaa = DEFAULT ; reset\nresolution = 1280x720 # launch\n",
+            "frame_warp = on\nfuture_key = yes",
+        );
+        let tail = "; reset\n# launch\nframe_warp = on\nfuture_key = yes\n";
+        let unchanged = "[picture]\n  frame_rate = 40 ; old\nframe_rate = 60 # current\n";
+        let edited = "[picture]\n  ; old\nframe_rate = 30 # current\n";
+        let changes = Values::from([("frame_rate".into(), "30".into())]);
+        for (bom, newline) in [("", "\n"), ("\u{feff}", "\r\n")] {
+            let encode = |s: &str| format!("{bom}{}", s.replace('\n', newline));
+            let original = encode(input);
+            for (edits, prefix) in [(&Values::new(), unchanged), (&changes, edited)] {
+                let expected = encode(&format!("{prefix}{tail}"));
+                assert_eq!(rewrite(&original, edits).unwrap(), expected);
+                assert_eq!(rewrite(&expected, edits).unwrap(), expected);
+            }
+        }
+        assert_eq!(rewrite("taa = default", &Values::new()).unwrap(), "");
     }
 
     #[test]
