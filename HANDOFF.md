@@ -1,6 +1,14 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, report memory holdings and graphics refusals)
+## Latest checkpoint (2026-12-14, reuse one CPU job vector per MeshEmu thread)
+
+- Validated source 9e8beb986b114c49e22aa7c5641bb54f6bd30989. Windows GPU library 707 passed, 63 ignored, zero failures; offline release diagnostics check passed.
+- Reuse one cleared and capped CPU Vec of jobs per thread. No GPU address, resource, list, fence ticket or COM hold persists in the spare. The restored buffer starts with no entries or lookup links; simultaneous nested records own separate vectors.
+- At 32 jobs, three optimized standalone CPU microbenchmarks reported 128–130 ns/batch before and 79–80 after, with 24/24 lower pairs each. Explicit Vec creations/growth after warmup were zero in the new measured arm; not a system-allocation trace or FPS result. Also tested 1/8/33/128/256.
+- Full harness passed six MeshEmu CPU tests and GTX 1070 corner reset plus separate DIRECT and COMPUTE grow/submit/reset readbacks. Source idea adapted narrowly from bymsec/victory-rx580 3e1b520546dcba80daed77aed264bff1b796fa22, not its graphics bindings, assets or defaults.
+- No game, GUI, installation, driver, Gemini, release or binary changed.
+
+## Previous checkpoint (2026-12-14, report memory holdings and graphics refusals)
 
 - Validated source 0bbb506659ccafb6e41425415256996afc0f9614. Windows GPU library 705 passed, 62 ignored, zero failures; offline release diagnostics check passed.
 - The periodic memory summary includes default/shared live aligned bytes and retained heap bytes from existing counters. They are allocator accounting, not physical free VRAM; policy, memory limits and copies are unchanged.
