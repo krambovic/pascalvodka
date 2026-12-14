@@ -152,6 +152,7 @@ let savingCount = 0
 let saveFlashText = ''
 let saveFlashTimer: number | undefined
 let ready = false
+let readyRequest = 0
 let pathStates: Record<keyof Paths, PathCheckState> = {
   gameDir: { state: 'missing', detail: 'Checking…' },
   larpExe: { state: 'missing', detail: 'Checking…' },
@@ -1815,6 +1816,24 @@ async function refreshBindings(notify = false): Promise<void> {
   }
 }
 
+async function acceptSavedBindings(payload: BindingsPayload): Promise<void> {
+  const firstPath = !config.paths.bindings && !!payload.path
+  // load_bindings can report a missing file before the first path check settles.
+  const restored = !bindingsExists && (pathStates.bindings.state === 'error'
+    || (pathStates.bindings.state === 'optional' && bindingsPath === payload.path))
+  bindingsState = payload.bindings
+  bindingsPath = payload.path
+  bindingsExists = payload.exists
+  bindingsError = undefined
+  if (firstPath) {
+    config.paths.bindings = payload.path
+    await invoke<void>('save_config', { config })
+  }
+  if ((firstPath || restored) && payload.exists && payload.path && payload.path === config.paths.bindings) {
+    await refreshReady()
+  }
+}
+
 async function persistBindings(label = 'Saved'): Promise<void> {
   if (!bindingsState) return
   savingCount++
@@ -1825,14 +1844,7 @@ async function persistBindings(label = 'Saved'): Promise<void> {
       gameDir: config.paths.gameDir,
       bindings: bindingsState,
     })
-    bindingsState = payload.bindings
-    bindingsPath = payload.path
-    bindingsExists = payload.exists
-    bindingsError = undefined
-    if (!config.paths.bindings && payload.path) {
-      config.paths.bindings = payload.path
-      await invoke<void>('save_config', { config })
-    }
+    await acceptSavedBindings(payload)
     flashSaved(label)
   } catch (error) {
     setNotice(error, true)
@@ -2943,6 +2955,7 @@ function shaderPathsReady(): boolean {
 }
 
 async function refreshReady(): Promise<void> {
+  const request = ++readyRequest
   const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
   const snapshot = allKeys.map(k => config.paths[k])
 
@@ -2950,7 +2963,7 @@ async function refreshReady(): Promise<void> {
     allKeys.map((key, i) => invoke<void>('check_path', { key, path: snapshot[i] })),
   )
 
-  if (allKeys.some((k, i) => config.paths[k] !== snapshot[i])) return
+  if (request !== readyRequest || allKeys.some((k, i) => config.paths[k] !== snapshot[i])) return
 
   const wasReady = ready
   allKeys.forEach((key, i) => {
@@ -3351,14 +3364,7 @@ async function resetActiveSettingsTab(): Promise<void> {
         bindingsPath: config.paths.bindings,
         gameDir: config.paths.gameDir,
       })
-      bindingsState = payload.bindings
-      bindingsPath = payload.path
-      bindingsExists = payload.exists
-      bindingsError = undefined
-      if (!config.paths.bindings && payload.path) {
-        config.paths.bindings = payload.path
-        await invoke<void>('save_config', { config })
-      }
+      await acceptSavedBindings(payload)
       drawSettingsTabContent()
       flashSaved('Keybinds reset')
     } catch (error) {
