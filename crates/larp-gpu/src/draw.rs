@@ -10215,6 +10215,114 @@ mod tests {
     }
 
     #[test]
+    fn sparse_snapshot_replaces_aliased_endpoints_after_a_failed_stage_and_reset() {
+        // Two standing tables use the same scratch, not the same layout order.
+        // Slots 0/64 and 63/1023 share bit positions in different mask words.
+        let prior = At::Persistent(PERSISTENT_FAST as u32 - 1);
+        let next = At::Persistent(PERSISTENT_FAST as u32);
+        let mut state = Box::<State>::default();
+        for (at, order) in [(prior, [0, 63, 64, 1023]), (next, [1023, 64, 63, 0])] {
+            let b = state.built_mut(false, at);
+            b.entries.extend_from_slice(&order);
+            b.words.resize(1024, 0);
+            b.at.resize(1024, 0);
+            for (i, k) in order.into_iter().enumerate() {
+                let bytes = matches!(k, 0 | 1023);
+                if bytes {
+                    b.bytes.push(k);
+                }
+                let entry = Entry {
+                    word: if bytes { larp_shader::emit::BYTES_IN_HEAP | 1 } else { k },
+                    owed: k == 64,
+                    lasts: if bytes { Lasts::List } else { Lasts::Buffers },
+                    own: if bytes { Own::Place } else { Own::None },
+                };
+                b.write_entry(i, 0, [0; 4], &entry);
+            }
+            b.owe();
+            b.count = 1024;
+            b.made = true;
+        }
+
+        let mut named = [None; 64];
+        named[0] = Some(ResourceType::Srv);
+        named[63] = Some(ResourceType::Srv);
+        let mut slots = [0u64; 16];
+        slots[0] = 1;
+        slots[15] = 1 << 63;
+        let reads = Reads {
+            named: &named,
+            bits: &[1 | (1 << 63)],
+            picks: &[0, 9, 64, 1023, 1024],
+            slot_bits: Some(&slots),
+        };
+        let failed = state.with_table_scratch(|state, tmp| {
+            let b = state.built_ref(false, prior);
+            tmp.snapshot.capture(b, true, 0, reads, &[0, 8 * 1023], |_| [0xaaaa; 4]);
+            // Model a late refusal after five extended stage lists, before put.
+            for slot in 0..5 {
+                let start = tmp.words.len();
+                tmp.words.resize(start + LIST_MOST as usize, 7);
+                tmp.starts.push(Placed { slot, source: Source::Own(start), len: LIST_MOST as usize, chunk: 0, offset: 0 });
+            }
+            assert!(vec_retained_bytes(&tmp.words) > crate::host::KEEP_BYTES);
+            tmp.twins.push((0, View::Constant(1, 8), View::Constant(2, 8)));
+            None::<()>
+        });
+        assert!(failed.is_none());
+        let ptr = std::ptr::from_ref(state.scratch.tables.as_deref().unwrap());
+
+        // The next bind is sparse even though the previous stage failed.
+        // Only a buffer invalidation needs slot 63. Independent half reads
+        // include an unlisted entry, a repeat and a past-heap address.
+        for dirty in [false, true] {
+            state.with_table_scratch(|state, tmp| {
+                assert_eq!(std::ptr::from_ref(&*tmp), ptr);
+                assert!(tmp.words.is_empty() && tmp.starts.is_empty() && tmp.twins.is_empty());
+                let b = state.built_ref(true, next);
+                assert!(b.owes(64) && reads.needs_byte_views(&b.bytes));
+                let mask = b.counts.dirty_mask(Counts { buffers: u64::from(dirty), ..Default::default() });
+                let mut table: Vec<_> = (0..1024u64).map(|k| [k, k + 1, k + 2, k + 3]).collect();
+                let addr = table.as_ptr() as u64;
+                let mut seen = Vec::new();
+                tmp.snapshot.capture(b, false, mask, reads, &[72, 0, 8192], |k| {
+                    seen.push(k);
+                    table_record(addr, 1024, k)
+                });
+                let mut wanted = if dirty { vec![0, 63, 64, 1023] } else { vec![0, 64, 1023] };
+                let layout_reads = wanted.len();
+                wanted.extend([9, 0, 1024]);
+                assert_eq!(seen, wanted);
+                table.fill([0xbbbb; 4]);
+                for &k in &wanted[..layout_reads] {
+                    let i = usize::from(b.at[k as usize]) - 1;
+                    let actual = bind_record(Some(&tmp.snapshot.entries), addr, 1024, i, k);
+                    let x = u64::from(k);
+                    assert_eq!(actual, [x, x + 1, x + 2, x + 3]);
+                }
+                assert_eq!(tmp.snapshot.halves, [[9, 10, 11, 12], [0, 1, 2, 3], [0; 4]]);
+            });
+        }
+        state.clear();
+        let saved = state.scratch.tables.as_deref().unwrap();
+        assert_eq!(saved.words.capacity(), 0);
+        assert!(saved.snapshot.entries.is_empty() && saved.snapshot.halves.is_empty());
+        for at in [next, prior] {
+            assert!(state.built_mut_opt(false, at).is_none());
+            let b = state.built_mut(false, at);
+            assert!(!b.made && !b.prior && b.owed == 0);
+            assert!(b.entries.is_empty() && b.at.is_empty() && b.owing.is_empty() && b.bytes.is_empty());
+        }
+        state.built_mut(false, next).entries.push(0);
+        state.with_table_scratch(|state, tmp| {
+            let b = state.built_ref(false, next);
+            tmp.snapshot.capture(b, true, 0, reads, &[], |_| [17; 4]);
+            assert_eq!(tmp.snapshot.entries, [[17; 4]]);
+            assert!(tmp.snapshot.halves.is_empty());
+        });
+    }
+
+    #[test]
     fn descriptor_rebuild_updates_the_binding_and_owed_work_with_or_without_snapshots() {
         // Entry zero names slot 65, in the second word of the owed mask.
         let mut built = Built::default();
