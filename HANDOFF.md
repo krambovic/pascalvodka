@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, optionally compare the portable MeshEmu proxy hash)
+## Latest checkpoint (2026-12-14, avoid overlapping validation of held shader bytes)
+
+- When two warmup sweeps meet the same populated DXIL slot, only one checks that copy against the cache before shedding it. Ordinary readers remain independent; existing lock is released before I/O, and an unavailable, mismatched, or interrupted probe preserves bytes for a later retry. The compiler key and cache format are unchanged.
+- Windows CPU fixture reproduced two overlapping checks and exactly one release on the old branch; three targeted cases now pass, including the x64 slot size comparison. 719 plain GPU-library tests passed (65 ignored) and the offline release diagnostics check passed. Duplicate call count is proven only in the fixture, not wall-clock or FPS improvement.
+- No existing cache, game, launcher, installed package, or graphics defaults were used or changed.
+
+## Previous checkpoint (2026-12-14, optionally compare the portable MeshEmu proxy hash)
 
 - The trusted local portable-report script can compare the fixed MeshEmu d3d12.dll with a caller-provided SHA-256 using --expected-proxy-sha256 HEX. Without that argument the DLL is not inspected and the existing JSON is preserved. With it the extra result is match, mismatch, or unknown. The two-pass bounded read can detect inconsistent input; it does not authenticate a signature, establish provenance, or verify game compatibility.
 - The 16 Windows Python cases used inert files only, including identical-length mismatches, missing DLL, reparse metadata, and uncertain reads. The ordinary 716 GPU-library tests passed (65 ignored) along with the offline release diagnostics check.
