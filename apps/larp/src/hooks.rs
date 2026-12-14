@@ -866,6 +866,14 @@ fn pager_globals() -> &'static PagerGlobals {
     PAGER_GLOBALS.get().expect("set before the replacements are placed")
 }
 
+/// Validate the effective window before XMem records either reservation.
+/// The pager needs a whole page, but keeps any trailing bytes in the window.
+fn pager_window_size(window_size: u64, pre: u64, pre_size: u64) -> Option<usize> {
+    let selected = if pre != 0 && pre_size != 0 { pre_size } else { window_size };
+    let size = usize::try_from(selected).ok()?;
+    (size >= larp_hle::pager::PAGE).then_some(size)
+}
+
 /// In place of `xmem_pager_init(window_size, pool_size)`: the arena of the
 /// layer's allocator, of the window's size (the prereserved window's, which
 /// overrides the argument as in the title's code), in the title's window's
@@ -873,7 +881,7 @@ fn pager_globals() -> &'static PagerGlobals {
 /// windows; no pool, no pool view, no queue. Beside it, by the same call,
 /// the range of the pieces' addresses (`larp_gpu::pieces`), of the
 /// same size: reserved, never backed. 0 if the windows are set already, or
-/// the arena cannot be reserved (said).
+/// the effective window is too small or cannot be reserved (said).
 extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     let g = pager_globals();
     // SAFETY: the title's globals, eight bytes each, in its mapped image.
@@ -882,7 +890,10 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         return 0;
     }
     let (pre, pre_size) = (read(g.prereserved), read(g.prereserved_size));
-    let size = if pre != 0 && pre_size != 0 { pre_size } else { window_size } as usize;
+    let Some(size) = pager_window_size(window_size, pre, pre_size) else {
+        tracing::error!(window_size, pre_size, "streamed memory: invalid pager window size; the windows stay unset");
+        return 0;
+    };
     const MEM_RESERVE: u32 = 0x2000;
     const PAGE_READWRITE: u32 = 4;
     let arena =
@@ -3078,6 +3089,25 @@ pub fn population(blake3_hex: &str, base: usize) {
     }
     larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+#[cfg(test)]
+mod pager_tests {
+    use super::*;
+
+    #[test]
+    fn a_pager_window_requires_one_whole_page_after_the_override() {
+        let page = larp_hle::pager::PAGE as u64;
+        assert_eq!(pager_window_size(0, 0, 0), None);
+        assert_eq!(pager_window_size(8 << 30, 1, 4096), None);
+        assert_eq!(pager_window_size(page - 1, 0, page), None);
+        assert_eq!(pager_window_size(page, 1, page - 1), None);
+        assert_eq!(pager_window_size(page, 1, 0), Some(page as usize));
+        assert_eq!(pager_window_size(0, 1, page), Some(page as usize));
+        assert_eq!(pager_window_size(page + 1, 0, 0), Some(page as usize + 1));
+        assert_eq!(pager_window_size(8 << 30, 0, 0), Some(8 << 30));
+        assert_eq!(pager_window_size(8 << 30, 1, 6 << 30), Some(6 << 30));
+    }
 }
 
 #[cfg(test)]
