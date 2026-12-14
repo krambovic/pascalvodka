@@ -1264,6 +1264,45 @@ mod tests {
         }
     }
 
+    // Offline package check, not a feature query. Exercise both inputs to the
+    // runtime selector explicitly; neither an unset switch nor a PCI ID tells
+    // this test what the device reported. No DXC, Agility or global folder.
+    #[test]
+    #[ignore = "requires LARP_SHADER_REPLACE pointing to a compiled replacement folder"]
+    fn packaged_pascal_choices_target_cs_6_6() {
+        use super::{Form, replacement_form};
+        use larp_shader::{Container, DxilProgram, FourCC, ShaderKind};
+        use std::path::PathBuf;
+
+        // The five interface-backed programs and the six translated fixtures.
+        let interfaces = [
+            "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04",
+            "96ccb14ef981fd85", "dbdbf36298727135",
+        ];
+        let dir = PathBuf::from(std::env::var_os("LARP_SHADER_REPLACE").expect("compiled shader directory"));
+        assert!(dir.is_absolute(), "use an absolute shader directory");
+        let set = super::read(&dir).expect("read compiled replacements");
+        for id in interfaces.into_iter().chain(PASCAL_MISS.map(|(id, _, _)| id)) {
+            let key = (ReplacementHash::parse(id).unwrap(), "compute");
+            let file = set.active(key, false).unwrap_or_else(|| panic!("{id}: missing compute replacement"));
+            if interfaces.contains(&id) {
+                assert!(file.interface.is_some(), "{id}: missing interface");
+            }
+            for missed in [false, true] {
+                let (path, bytes) = match (missed, replacement_form(file, missed)) {
+                    (false, Form::Full) => (&file.path, &file.bytes),
+                    (true, Form::Miss(m)) => (&m.path, &m.bytes),
+                    _ => panic!("{id}: unexpected replacement form for missed={missed}"),
+                };
+                let suffix = if missed { ".miss.dxil" } else { ".dxil" };
+                assert_eq!(path, &dir.join(format!("{id}.compute{suffix}")));
+                let c = Container::parse(bytes).unwrap();
+                let p = DxilProgram::parse(c.part(FourCC::DXIL).unwrap().data).unwrap();
+                assert_eq!((p.kind, p.shader_model), (ShaderKind::Compute, (6, 6)), "{}", path.display());
+            }
+        }
+    }
+
     #[test]
     fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
         let name = "NVIDIA GeForce RTX 5070 Ti";
