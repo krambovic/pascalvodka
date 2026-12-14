@@ -1552,6 +1552,39 @@ fn relocated(
     r
 }
 
+// Level, slice, subresource, placement, rows, unpadded row bytes and span.
+type DetilePart = (u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+
+/// Keep the original upload layout unless compute takes at least one piece.
+/// Retain visits each original placement once, in order, before repacking.
+fn retain_cpu_parts(
+    parts: &mut Vec<DetilePart>,
+    total: u64,
+    gpu: bool,
+    cpu: bool,
+    hashes: bool,
+    mut gpu_takes: impl FnMut(&DetilePart) -> bool,
+) -> u64 {
+    if !gpu || cpu || hashes {
+        return total;
+    }
+    let before = parts.len();
+    parts.retain(|p| !gpu_takes(p));
+    if parts.len() == before {
+        return total;
+    }
+    let mut packed = 0u64;
+    for p in parts {
+        packed = packed.next_multiple_of(PLACEMENT);
+        p.3.Offset = packed;
+        packed += p.6;
+    }
+    packed
+}
+
+#[cfg(test)]
+mod detile_parts_tests;
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1644,10 +1677,8 @@ fn detile(
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
-    for (level, slice, sub, f, rows, row_bytes, n) in parts {
+    total = retain_cpu_parts(&mut parts, total, gpu, cpu, hashes, |&(level, slice, sub, f, rows, row_bytes, n)| {
         let source = (|| {
-            if !gpu || cpu || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
             if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
                 || f.Footprint.Depth != 1
@@ -1664,18 +1695,14 @@ fn detile(
             d.done.push((level, slice));
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+            true
         } else {
-            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+            false
         }
-    }
+    });
+    let cpu_parts = parts;
     if cpu_parts.is_empty() {
         return d;
-    }
-    total = 0;
-    for p in &mut cpu_parts {
-        total = total.next_multiple_of(PLACEMENT);
-        p.3.Offset = total;
-        total += p.6;
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
