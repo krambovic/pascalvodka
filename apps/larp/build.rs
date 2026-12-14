@@ -115,6 +115,7 @@ fn has_miss_form(source: &Path) -> std::io::Result<bool> {
     let text = std::fs::read_to_string(source)?;
     let dir = source.parent().unwrap_or(Path::new("."));
     let mut miss = text.contains("LARP_RT_MISS");
+    if !text.contains('#') { return Ok(miss); }
     // A missing include is not evidence that an existing miss was retired.
     // Check even warm outputs: a deleted header has no mtime to invalidate them.
     for inc in text.lines()
