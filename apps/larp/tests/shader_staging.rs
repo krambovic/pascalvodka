@@ -110,6 +110,52 @@ fn cold_and_warm_cargo_layouts_get_both_miss_sources_and_the_od_sidecar() {
 }
 
 #[test]
+fn interrupted_publication_requires_exact_ownership_evidence() {
+    let f = Fixture::new("interrupted");
+    let source = format!("{DIRECT}.hlsl");
+    let name = format!("{DIRECT}.miss.dxil");
+    f.source(&source, "#ifdef LARP_RT_MISS\n#endif", 1);
+    let profiles = ["before/debug", "after/debug", "unknown/debug", "edited/debug"];
+    for profile in profiles {
+        f.run(profile, 2);
+        let dir = f.0.join(profile).join("shader-replace");
+        let saved = dir.join(".vodka-build").join(format!("{name}.saved"));
+        let pending = saved.with_extension("pending");
+        let dest = dir.join(&name);
+        if profile == "unknown/debug" {
+            // Even a byte-identical file without a receipt must remain unowned.
+            fs::remove_file(saved).unwrap();
+        } else {
+            fs::write(&pending, b"next").unwrap();
+            match profile {
+                "after/debug" => fs::write(dest, b"next").unwrap(),
+                "edited/debug" => fs::write(dest, b"user").unwrap(),
+                _ => {}
+            }
+        }
+    }
+    let old = fs::read(f.0.join("target/shader-replace").join(&name)).unwrap();
+    f.source(&source, "#ifdef LARP_RT_MISS\n// updated\n#endif", 3);
+    for profile in profiles {
+        f.run(profile, 4);
+        let dir = f.0.join(profile).join("shader-replace");
+        let actual = fs::read(dir.join(&name)).unwrap();
+        match profile {
+            "unknown/debug" => assert_eq!(actual, old),
+            "edited/debug" => assert_eq!(actual, b"user"),
+            _ => {
+                let current = fs::read(f.0.join("target/shader-replace").join(&name)).unwrap();
+                assert_ne!(current, old);
+                assert_eq!(actual, current);
+                let saved = dir.join(".vodka-build").join(format!("{name}.saved"));
+                assert_eq!(fs::read(&saved).unwrap(), current);
+                assert!(!saved.with_extension("pending").exists());
+            }
+        }
+    }
+}
+
+#[test]
 fn never_claim_or_prune_user_files() {
     let f = Fixture::new("custom");
     let source = format!("{DIRECT}.hlsl");
@@ -138,4 +184,49 @@ fn never_claim_or_prune_user_files() {
         assert_eq!(fs::read(path).unwrap(), b"user copy");
     }
     assert_eq!(fs::read_dir(custom).unwrap().count(), 1);
+}
+
+#[test]
+fn parallel_profiles_share_one_cold_compile_and_repair_their_own_files() {
+    let f = Fixture::new("parallel");
+    f.source(&format!("{DIRECT}.hlsl"), "#if LARP_RT_MISS\n#endif", 1);
+    let profiles = ["target/debug", "external/debug", "external/release", "target/debug"];
+    let gate = std::sync::Barrier::new(profiles.len());
+    let mut calls = std::thread::scope(|scope| {
+        let (f, gate) = (&f, &gate);
+        let workers = profiles.map(|profile| scope.spawn(move || {
+            gate.wait();
+            f.run(profile, 2)
+        }));
+        workers.map(|worker| worker.join().unwrap())
+    });
+    calls.sort_unstable();
+    assert_eq!(calls, [0, 0, 0, 2]);
+    let name = format!("{DIRECT}.miss.dxil");
+    let canonical = fs::read(f.0.join("target/shader-replace").join(&name)).unwrap();
+    for profile in profiles {
+        let dir = f.0.join(profile).join("shader-replace");
+        let saved = dir.join(".vodka-build").join(format!("{name}.saved"));
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), canonical);
+        assert_eq!(fs::read(saved).unwrap(), canonical);
+    }
+}
+
+#[test]
+fn missing_include_cannot_prune_a_warm_miss() {
+    let f = Fixture::new("missing-include");
+    f.source(&format!("{SHARED}.hlsl"), "#include \"common.hlsli\"", 1);
+    f.source("common.hlsli", "#ifdef LARP_RT_MISS\n#endif", 1);
+    let profile = "target/debug";
+    assert_eq!(f.run(profile, 2), 2);
+    let dir = f.0.join(profile).join("shader-replace");
+    let name = format!("{SHARED}.miss.dxil");
+    let original = fs::read(dir.join(&name)).unwrap();
+    fs::remove_file(f.0.join("shaders/replace/common.hlsli")).unwrap();
+    assert!(std::panic::catch_unwind(|| f.run(profile, 3)).is_err());
+    assert_eq!(fs::read(dir.join(&name)).unwrap(), original);
+    assert_eq!(fs::read(dir.join(".vodka-build").join(format!("{name}.saved"))).unwrap(), original);
+    f.source("common.hlsli", "#ifdef LARP_RT_MISS\n// updated\n#endif", 4);
+    assert_eq!(f.run(profile, 5), 2);
+    assert_ne!(fs::read(dir.join(name)).unwrap(), original);
 }

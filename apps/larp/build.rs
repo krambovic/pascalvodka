@@ -107,18 +107,22 @@ fn dxc() -> PathBuf {
 /// Whether `source` has a miss form (`<16 hex>.<stage>.miss.dxil`, compiled
 /// with `-D LARP_RT_MISS`, which the layer takes under `LARP_RT_MISS=1`): the
 /// text names `LARP_RT_MISS`, itself or in an include of the same folder.
-fn has_miss_form(source: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(source) else {
-        return false;
-    };
-    if text.contains("LARP_RT_MISS") {
-        return true;
-    }
+fn has_miss_form(source: &Path) -> std::io::Result<bool> {
+    let text = std::fs::read_to_string(source)?;
     let dir = source.parent().unwrap_or(Path::new("."));
-    text.lines()
+    let mut miss = text.contains("LARP_RT_MISS");
+    // A missing include is not evidence that an existing miss was retired.
+    // Check even warm outputs: a deleted header has no mtime to invalidate them.
+    for inc in text.lines()
         .filter_map(|l| l.trim().strip_prefix("#include"))
         .filter_map(|rest| rest.trim().strip_prefix('"').and_then(|r| r.split('"').next()))
-        .any(|inc| std::fs::read_to_string(dir.join(inc)).is_ok_and(|t| t.contains("LARP_RT_MISS")))
+    {
+        let path = dir.join(inc);
+        let include = std::fs::read_to_string(&path)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        miss |= include.contains("LARP_RT_MISS");
+    }
+    Ok(miss)
 }
 
 /// One file compiled; written beside the output and renamed, so a reader
@@ -227,11 +231,9 @@ pub(crate) fn build_replacements(
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
+    if !sources.try_exists().unwrap_or_else(|e| panic!("{}: {e}", sources.display())) {
         return;
-    };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    files.sort();
+    }
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     // Debug, release and cross-target builds share this output, even with
     // separate Cargo target directories. Serialize the freshness check and
@@ -240,6 +242,12 @@ pub(crate) fn build_replacements(
         .open(repo.join("target").join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
+    // Plan from a complete directory listing after waiting for other Cargo
+    // profiles. A partial list must never authorize removal of staged files.
+    let mut files: Vec<_> = std::fs::read_dir(&sources)
+        .and_then(|entries| entries.map(|e| e.map(|v| v.path())).collect())
+        .unwrap_or_else(|e| panic!("{}: {e}", sources.display()));
+    files.sort();
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut jobs = Vec::new();
@@ -283,7 +291,7 @@ pub(crate) fn build_replacements(
                 jobs.push((path.as_path(), od, profile, "-Od", false));
             }
         }
-        if has_miss_form(path) {
+        if has_miss_form(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())) {
             let to = out.join(format!("{name}.miss.dxil"));
             // Cargo binaries prefer their local folder over the canonical
             // output, including on warm builds with no pending DXC work.
