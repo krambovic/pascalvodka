@@ -15283,7 +15283,47 @@ impl HitchCopies {
         self.carry = self.sample(total);
         self.last = [0; 2];
     }
+
+    /// Use the same totals for the per-second report and the hitch
+    /// baseline: a separate load could miss work just before the swap.
+    fn drain(&mut self, counters: &[AtomicU64; 2], track_hitches: bool) -> [u64; 2] {
+        let total = counters.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        if track_hitches {
+            self.drained(total);
+        }
+        total
+    }
 }
+
+#[test]
+fn hitch_copy_drain_carries_only_work_after_the_last_present() {
+    let mut copies = HitchCopies::default();
+    let counters = [550, 1000].map(AtomicU64::new);
+    let read = || counters.each_ref().map(|v| v.load(Ordering::Relaxed));
+    assert_eq!(copies.sample(read()), [550, 1000]);
+    // Work after the last present, but still in the old second.
+    counters[0].fetch_add(50, Ordering::Relaxed);
+    counters[1].fetch_add(20, Ordering::Relaxed);
+    assert_eq!(copies.drain(&counters, true), [600, 1020]);
+    assert_eq!(read(), [0, 0]);
+    counters[0].fetch_add(250, Ordering::Relaxed);
+    counters[1].fetch_add(880, Ordering::Relaxed);
+    assert_eq!(copies.sample(read()), [300, 900]);
+    assert_eq!(copies.sample(read()), [0, 0]);
+    // No work between the last sample and this drain.
+    assert_eq!(copies.drain(&counters, true), [250, 880]);
+    assert_eq!(copies.sample(read()), [0, 0]);
+}
+
+#[test]
+fn hitch_copy_drain_still_reports_totals_with_hitches_off() {
+    let mut copies = HitchCopies::default();
+    let counters = [71, 320].map(AtomicU64::new);
+    assert_eq!(copies.drain(&counters, false), [71, 320]);
+    assert_eq!(copies.drain(&counters, false), [0, 0]);
+    assert_eq!(copies.sample([4, 25]), [4, 25]);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -15473,13 +15513,10 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
+        let prep = self.prep_copies.drain(&PREPARING, thresh != 0);
+        let back = self.back_copies.drain(&COPY_BACK, thresh != 0);
+        let [copy_ms, copy_mb] = [0, 1].map(|i| prep[i] as f64 / [1e3, 1e6][i] / frames);
+        let [back_ms, back_mb] = [0, 1].map(|i| back[i] as f64 / [1e3, 1e6][i] / frames);
         // Those counters start again from zero: so do the hitch line's marks of them.
         self.hitch[..4].fill(0);
         let dropped = crate::draw::take_dropped() as f64 / frames;
