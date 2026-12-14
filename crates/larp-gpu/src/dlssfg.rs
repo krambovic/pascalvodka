@@ -326,19 +326,18 @@ pub fn status() -> String {
     if !crate::dlss::on() {
         return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
     }
+    generator_status(generator, asked, most, (running(), generated_each()))
+}
+
+fn generator_status(generator: Generator, asked: u32, most: u32, current: (Option<Generator>, u32)) -> String {
     let count = asked.min(most);
-    let active = (running(), generated_each()) == (Some(generator), count);
-    if generator == Generator::Dlss {
-        return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
-    }
-    let mut said = if active {
-        format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
-    } else {
-        match generator {
-            Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
-            Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
-            Generator::Mvfg => format!("MVFG generates {count} to each frame ({}x).", count + 1),
+    let mut said = match generator {
+        Generator::Dlss => {
+            let active = current == (Some(generator), count);
+            return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
         }
+        Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
+        Generator::Mvfg => format!("MVFG generates {count} to each frame ({}x).", count + 1),
     };
     if asked > most {
         said.push_str(&format!(" Its most is {}x.", most + 1));
@@ -2506,6 +2505,18 @@ mod tests {
         assert_eq!(second, Err(ResizeBlocked::TimedOut));
         assert_eq!(attempt(&ready, &mut delayed), Ok(()));
         assert_eq!(discarded, 1);
+    }
+
+    #[test]
+    fn generator_status_keeps_the_selected_backend_when_active() {
+        use super::{Generator::*, generator_status};
+
+        for current in [(None, 0), (Some(Fsr), 1), (Some(Mvfg), 3)] {
+            assert_eq!(generator_status(Mvfg, 3, 3, current), "MVFG generates 3 to each frame (4x).");
+        }
+        assert!(generator_status(Fsr, 1, 1, (Some(Fsr), 1)).starts_with("FSR generates 1 to each frame (2x), by "));
+        assert!(generator_status(Dlss, 3, 3, (Some(Dlss), 3)).starts_with("DLSS 4x configured,"));
+        assert_eq!(generator_status(Dlss, 3, 3, (Some(Mvfg), 3)), dlss_status(3, 3, None));
     }
 
     #[test]
