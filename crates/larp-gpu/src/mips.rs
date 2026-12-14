@@ -3045,8 +3045,10 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
                 }
                 // SAFETY: the upload memory's mapping holds each footprint
                 // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, u.buffer.GetDesc().Width, &at, plan.rows, plan.row_bytes) }
-                    .ok_or_else(|| unread(NOT_READ, detail, || format!("invalid upload footprint for level {level}")))?;
+                let bytes = unsafe {
+                    pack_rows::<true>(u.base, u.buffer.GetDesc().Width, &at, plan.rows, plan.row_bytes)
+                }
+                .ok_or_else(|| unread(NOT_READ, detail, || format!("invalid upload footprint for level {level}")))?;
                 add(IMAGES_UPLOAD, 1);
                 Ok(Got::Image(plan.image(bytes)))
             }
@@ -3241,6 +3243,20 @@ pub(crate) unsafe fn tight(
     rows: u32,
     row_bytes: u32,
 ) -> Option<Arc<[u8]>> {
+    // SAFETY: the same mapping contract. Keep ordinary, cached readback on memcpy.
+    unsafe { pack_rows::<false>(base, size, parts, rows, row_bytes) }
+}
+
+/// # Safety
+/// As for `tight`. Only unsent, immutable upload cuts may opt into streaming reads.
+/// The handles' lock orders the producer's writes and keeps the mapping alive.
+unsafe fn pack_rows<const UPLOAD: bool>(
+    base: *const u8,
+    size: u64,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Option<Arc<[u8]>> {
     let size = usize::try_from(size).ok()?;
     if base.is_null() || size > isize::MAX as usize || parts.is_empty() || rows == 0 || row_bytes == 0 {
         return None;
@@ -3263,6 +3279,15 @@ pub(crate) unsafe fn tight(
     // temporary Vec or copy the tight image again to convert it to an Arc.
     let mut image = Arc::<[u8]>::new_uninit_slice(len);
     let mut dst = Arc::get_mut(&mut image)?.as_mut_ptr().cast::<u8>();
+    #[cfg(target_arch = "x86_64")]
+    if UPLOAD && streamable(base, parts, row_bytes) {
+        // SAFETY: every extent and the exact sum were checked above. Each row
+        // starts aligned, AVX2 is available and the fresh image cannot alias it.
+        unsafe {
+            copy_wc_rows(base, dst, parts, rows, row_bytes);
+            return Some(image.assume_init());
+        }
+    }
     for (_, f) in parts {
         let pitch = f.Footprint.RowPitch as usize;
         let count = rows * f.Footprint.Depth as usize;
@@ -3278,6 +3303,59 @@ pub(crate) unsafe fn tight(
     }
     // SAFETY: both paths wrote exactly count * row_bytes for every part.
     Some(unsafe { image.assume_init() })
+}
+
+// Adapted from vanya890 and ows, larpcity/larp #6555, GPL-3.0-or-later,
+// fad4e5d24306783bba45d2ed35ddf21f9d0e7a25. Stream only the upload path,
+// after the bounds checks and into the final Arc rather than a temporary Vec.
+#[cfg(target_arch = "x86_64")]
+fn streamable(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    row_bytes: usize,
+) -> bool {
+    row_bytes >= 32
+        && std::arch::is_x86_feature_detected!("avx2")
+        && parts.iter().all(|(_, f)| {
+            base.wrapping_add(f.Offset as usize).addr().is_multiple_of(32)
+                && f.Footprint.RowPitch.is_multiple_of(32)
+        })
+}
+
+/// # Safety
+/// AVX2 and checked, immutable upload footprints with 32-byte aligned row
+/// starts. `dst` is disjoint and writable for the sum of all packed rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_wc_rows(
+    base: *const u8,
+    mut dst: *mut u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: usize,
+    row_bytes: usize,
+) {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let vectors = row_bytes & !31;
+    // SAFETY: order the streaming reads against ordinary memory operations.
+    // Each vector fits inside the row. The tail never reads padding; the
+    // destination need not be aligned, even after an odd-width row.
+    unsafe {
+        _mm_mfence();
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..rows * f.Footprint.Depth as usize {
+                let src = base.add(f.Offset as usize + row * pitch);
+                for at in (0..vectors).step_by(32) {
+                    let v = _mm256_stream_load_si256(src.add(at).cast());
+                    _mm256_storeu_si256(dst.add(at).cast(), v);
+                }
+                std::ptr::copy_nonoverlapping(src.add(vectors), dst.add(vectors), row_bytes - vectors);
+                dst = dst.add(row_bytes);
+            }
+        }
+        _mm_mfence();
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
@@ -3635,6 +3713,9 @@ pub(crate) fn line(frames: f64) {
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
     }
 }
+
+#[cfg(test)]
+mod wc_tests;
 
 #[cfg(test)]
 mod row_tests {
