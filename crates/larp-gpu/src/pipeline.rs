@@ -217,6 +217,8 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
+    /// Only the sweep checking these held bytes owns this claim, never a reader.
+    shed_probe: AtomicBool,
     plan: OnceLock<Arc<host::Plan>>,
 }
 
@@ -539,7 +541,23 @@ fn shed_slot(slot: &OnceLock<Option<Translated>>, container: &[u8], quad: bool, 
     if t.replaced {
         return None;
     }
-    let held = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    // Queue drain and the render-phase waiter can sweep the same slot.
+    // Claim while the bytes are still held, but never block readers on I/O.
+    // A failed or interrupted probe leaves the bytes for a later sweep.
+    struct Probe<'a>(&'a AtomicBool);
+    impl Drop for Probe<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let (_probe, held) = {
+        let bytes = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        let held = bytes.as_ref()?;
+        t.shed_probe
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        (Probe(&t.shed_probe), Arc::clone(held))
+    };
     if reload(container, quad).as_deref() != Some(&held[..]) {
         return None;
     }
@@ -631,6 +649,7 @@ fn quad_mask_stage<'a>(
         threads: None,
         replaced: false,
         dxil: Mutex::new(Some(dxil)),
+        shed_probe: AtomicBool::new(false),
         plan: OnceLock::new(),
     }));
     let pixel = Arc::new(Shader {
@@ -727,7 +746,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), shed_probe: AtomicBool::new(false), plan: OnceLock::new() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1483,7 +1502,7 @@ mod shed_tests {
         larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new() }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), shed_probe: AtomicBool::new(false), plan: OnceLock::new() };
         t.store_dxil();
         t
     }
@@ -1524,7 +1543,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), shed_probe: AtomicBool::new(false), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());
@@ -1577,7 +1596,7 @@ mod shed_tests {
             probes.fetch_add(1, Ordering::Relaxed);
             Some(Arc::from(&[7u8; 4][..]))
         };
-        let (one, two) = std::thread::scope(|scope| {
+        let (one, two, pending) = std::thread::scope(|scope| {
             let (entered, ready) = mpsc::channel();
             let (release, resume) = mpsc::channel();
             let first_probe = &probe;
@@ -1594,8 +1613,9 @@ mod shed_tests {
             let slot = &s.translated().unwrap().dxil;
             assert_eq!(slot.try_lock().unwrap().as_deref(), Some(&[7; 4][..]));
             let second = s.shed_dxil_if_safe_with(false, true, &probe);
+            let pending = kept();
             release.send(()).unwrap();
-            (first.join().unwrap(), second)
+            (first.join().unwrap(), second, pending)
         });
         let after = kept();
         assert!(matches!((one, two), (Some(4), None) | (None, Some(4))));
@@ -1603,6 +1623,7 @@ mod shed_tests {
         assert_eq!(&after[2..], &before[2..], "exactly one release");
         assert_eq!(probes.load(Ordering::Relaxed), 1, "duplicate held DXIL probe");
         assert_eq!((one, two), (Some(4), None));
+        assert_eq!(&pending[2..], &[before[2] + 1, before[3] + 4], "skip keeps the held bytes");
     }
 
     #[test]
@@ -1623,6 +1644,24 @@ mod shed_tests {
         assert_eq!(s.translated().unwrap().dxil.lock().unwrap().as_deref(), Some(&[1, 2][..]));
         assert_eq!(s.shed_dxil_if_safe_with(false, true, &|_, _| Some(Arc::from(&[1u8, 2][..]))), Some(2));
         assert_eq!(&kept()[2..], &before[2..]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn shed_probe_fits_existing_translation_slot() {
+        // The shader retains three slots. Compare with the pre-claim fields
+        // on this compiler rather than assuming a specific Rust layout.
+        #[allow(dead_code)]
+        struct Before(
+            larp_shader::emit::HostShader, Vec<larp_shader::UsedResource>,
+            bool, bool, bool, Option<[u32; 3]>, bool,
+            Mutex<Option<Arc<[u8]>>>, OnceLock<Arc<host::Plan>>,
+        );
+        fn layout<T>() -> (usize, usize) {
+            (std::mem::size_of::<T>(), std::mem::align_of::<T>())
+        }
+        assert_eq!(layout::<Translated>(), layout::<Before>());
+        assert_eq!(layout::<OnceLock<Option<Translated>>>(), layout::<OnceLock<Option<Before>>>());
     }
 
     #[test]
