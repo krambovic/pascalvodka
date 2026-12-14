@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, verify both required Agility payloads in the release fixture)
+## Latest checkpoint (2026-12-14, report runtime and shader verification accurately)
+
+- The launcher now distinguishes a missing, unchecked or mismatched runtime from a verified file in the DLSS installation/repair notice and Play hints. A synthetic GTX 1060 example can install Streamline while correctly reporting that MFG-Unlocker still needs checking. Manual Install, Repair, Import, FSR settings and the GTX 1070 profile are unchanged. Windows inert Node: 75/86 before, 86/86 after; TypeScript noEmit passed.
+- A shader diagnostic now says when an nvidia-od candidate was loaded without claiming it was selected. The warning also explains that an override bypasses only one check. Numeric driver ranges and fields, fallback logic, tests and shader bytes were unchanged. In-tree parsing and message consumers were checked separately.
+- 748 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only, no title, app, driver, existing installation or distribution touched.
+
+## Previous checkpoint (2026-12-14, verify both required Agility payloads in the release fixture)
 
 - The offline ZIP test now distinguishes equal-length dummy D3D12Core and SDKLayers inputs and validates every byte of both expected entries plus EOF. It does not trust filenames, lengths or an internally refreshed ZIP checksum alone.
 - Windows PowerShell 5.1 and 7 each reproduced the old test accepting a disposable fixture with swapped dummy contents. Both rejected that same fixture with the new test, reporting the incorrect D3D12Core bytes, and then passed the original mapping. No real DLL or public ZIP was packaged, changed or verified by this fixture.
