@@ -1264,6 +1264,30 @@ mod tests {
         }
     }
 
+    const PASCAL_INTERFACES: [&str; 5] = [
+        "002e93a6cc2aa355",
+        "07c93bfb77fecebb",
+        "0e64f14fae060d04",
+        "96ccb14ef981fd85",
+        "dbdbf36298727135",
+    ];
+
+    // These five programs have no translation to fall back to. In b0's
+    // second float4, x/y are the two tables and w is the dispatch base.
+    fn check_group_base(id: &str, interface: &super::Interface) {
+        assert_eq!(interface.group_base, Some(7), "{id}: expected group-base at user dword 7");
+    }
+
+    #[test]
+    fn pascal_source_interfaces_keep_group_base() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for id in PASCAL_INTERFACES {
+            let path = dir.join(format!("{id}.compute.interface"));
+            let interface = super::read_interface(&path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            check_group_base(id, &interface);
+        }
+    }
+
     // Offline package check, not a feature query. Exercise both inputs to the
     // runtime selector explicitly; neither an unset switch nor a PCI ID tells
     // this test what the device reported. No DXC, Agility or global folder.
@@ -1275,18 +1299,15 @@ mod tests {
         use std::path::PathBuf;
 
         // The five interface-backed programs and the six translated fixtures.
-        let interfaces = [
-            "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04",
-            "96ccb14ef981fd85", "dbdbf36298727135",
-        ];
         let dir = PathBuf::from(std::env::var_os("LARP_SHADER_REPLACE").expect("compiled shader directory"));
         assert!(dir.is_absolute(), "use an absolute shader directory");
         let set = super::read(&dir).expect("read compiled replacements");
-        for id in interfaces.into_iter().chain(PASCAL_MISS.map(|(id, _, _)| id)) {
+        for id in PASCAL_INTERFACES.into_iter().chain(PASCAL_MISS.map(|(id, _, _)| id)) {
             let key = (ReplacementHash::parse(id).unwrap(), "compute");
             let file = set.active(key, false).unwrap_or_else(|| panic!("{id}: missing compute replacement"));
-            if interfaces.contains(&id) {
-                assert!(file.interface.is_some(), "{id}: missing interface");
+            if PASCAL_INTERFACES.contains(&id) {
+                let interface = file.interface.as_ref().unwrap_or_else(|| panic!("{id}: missing interface"));
+                check_group_base(id, interface);
             }
             for missed in [false, true] {
                 let (path, bytes) = match (missed, replacement_form(file, missed)) {
