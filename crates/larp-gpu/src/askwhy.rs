@@ -147,7 +147,7 @@ pub(crate) use on::*;
 #[cfg(feature = "diagnostics")]
 mod on {
     use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::{Mutex, OnceLock};
 
     use super::{Ask, WHO_WORDS, WHOS, Who};
@@ -705,6 +705,49 @@ mod on {
 
     // ----- The report -----
 
+    // About 5 s per report, not a wall clock. Keep no Shadow references.
+    const WINDOW_REPORTS: usize = 4;
+    const WINDOW_SPANS: usize = 2048;
+    type WindowHistory = VecDeque<HashMap<(u64, u64), u64>>;
+
+    /// Additional IDs observed for exactly the same window, not a count of
+    /// evictions: promotion and reuse of the address can also change the ID.
+    /// Each ID has just one row, even across many refreshes. Compare with
+    /// prior reports only, so iteration order cannot affect the count.
+    fn window_generations(
+        history: &mut WindowHistory,
+        copies: &HashMap<u64, CopyRow>,
+    ) -> Option<(usize, usize)> {
+        let mut sample = HashMap::new();
+        let mut extra = 0;
+        let mut complete = true;
+        for (&id, copy) in copies {
+            if !copy.window {
+                continue;
+            }
+            let span = (copy.start, copy.len);
+            let seen = sample.get(&span).copied();
+            if seen.is_none() && sample.len() == WINDOW_SPANS {
+                // Skip this interval rather than keeping an arbitrary subset.
+                complete = false;
+                sample.clear();
+                break;
+            }
+            let prior = history.iter().filter_map(|report| report.get(&span)).max();
+            // With no baseline, one ID starts the span and the rest count.
+            if prior.map_or(seen.is_some(), |&last| id > last) {
+                extra += 1;
+            }
+            sample.insert(span, id.max(seen.unwrap_or(0)));
+        }
+        let counts = complete.then_some((extra, sample.len()));
+        if history.len() == WINDOW_REPORTS {
+            history.pop_front();
+        }
+        history.push_back(sample);
+        counts
+    }
+
     fn mb(bytes: u64, frames: f64) -> f64 {
         bytes as f64 / 1e6 / frames
     }
@@ -720,6 +763,21 @@ mod on {
             (std::mem::take(&mut s.rows), std::mem::take(&mut s.res), std::mem::take(&mut s.copies), s.ever)
         };
         let (rows, res, copies, ever) = taken;
+        // After unlocking STATS, before filtering out rows without write-watch asks.
+        static HISTORY: Mutex<WindowHistory> = Mutex::new(WindowHistory::new());
+        let counts = {
+            let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+            window_generations(&mut history, &copies)
+        };
+        match counts {
+            Some((extra, spans)) => tracing::debug!(
+                "  ask-why windows this report: {extra} additional copy IDs, {spans} exact spans observed; \
+                 lookback up to {WINDOW_REPORTS} reports, cause unknown"
+            ),
+            None => tracing::debug!(
+                "  ask-why window ID counts skipped: more than {WINDOW_SPANS} spans this report"
+            ),
+        }
         let per = |n: u64| n as f64 / frames;
         let units: u64 = res.values().map(|r| r.units).sum();
         let distinct: u64 = res.values().map(|r| r.copies).sum();
@@ -986,6 +1044,60 @@ mod on {
                 objects,
                 g.wider,
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn window(start: u64, len: u64) -> CopyRow {
+            // Exact refreshes have no write-watch asks but still name the copy.
+            CopyRow { start, len, window: true, units: 8, ..Default::default() }
+        }
+
+        #[test]
+        fn window_ids_count_distinct_generations_not_refreshes_or_clipped_spans() {
+            let mut history = WindowHistory::new();
+            let mut rows = HashMap::from([(8, window(4, 4)), (9, window(4, 4))]);
+            assert_eq!(window_generations(&mut history, &rows), Some((1, 1)));
+            rows.insert(10, window(4, 2));
+            rows.insert(11, window(6, 2));
+            rows.insert(12, CopyRow { window: false, ..window(4, 4) });
+            assert_eq!(window_generations(&mut history, &rows), Some((0, 3)));
+            rows.insert(13, window(4, 4));
+            rows.insert(14, window(4, 4));
+            assert_eq!(window_generations(&mut history, &rows), Some((2, 3)));
+            assert_eq!(window_generations(&mut history, &rows), Some((0, 3)));
+        }
+
+        #[test]
+        fn window_history_ages_even_with_no_rows_and_skips_overflow_in_full() {
+            let mut history = WindowHistory::new();
+            let mut rows = HashMap::from([(1, window(4, 4))]);
+            assert_eq!(window_generations(&mut history, &rows), Some((0, 1)));
+            for _ in 1..WINDOW_REPORTS {
+                assert_eq!(window_generations(&mut history, &HashMap::new()), Some((0, 0)));
+            }
+            rows = HashMap::from([(2, window(4, 4))]);
+            assert_eq!(window_generations(&mut history, &rows), Some((1, 1)));
+            for _ in 0..WINDOW_REPORTS {
+                assert_eq!(window_generations(&mut history, &HashMap::new()), Some((0, 0)));
+            }
+            rows = HashMap::from([(3, window(4, 4))]);
+            assert_eq!(window_generations(&mut history, &rows), Some((0, 1)));
+
+            let limit = WINDOW_SPANS as u64;
+            rows = (1..=limit).map(|id| (id, window(id, 1))).collect();
+            for _ in 0..=WINDOW_REPORTS {
+                assert_eq!(window_generations(&mut history, &rows), Some((0, WINDOW_SPANS)));
+            }
+            assert_eq!(history.len(), WINDOW_REPORTS);
+            assert!(history.iter().all(|sample| sample.len() == WINDOW_SPANS));
+            rows.insert(limit + 1, window(limit + 1, 1));
+            assert_eq!(window_generations(&mut history, &rows), None);
+            assert_eq!(history.len(), WINDOW_REPORTS);
+            assert!(history.back().unwrap().is_empty());
         }
     }
 }
