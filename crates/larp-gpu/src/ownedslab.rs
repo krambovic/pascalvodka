@@ -36,7 +36,11 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+/// Once old ranges start pinning the pool, limit the next heap a small
+/// surviving copy can pin. Leave dense startup allocations alone.
+const SMALL_HEAP: u64 = 4 << 20;
+const PINNED_THRESHOLD: u64 = 96 << 20;
+/// The largest copy placed: even the smaller heap holds four.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
@@ -60,11 +64,12 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    capacity: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.capacity, Relaxed);
     }
 }
 
@@ -84,16 +89,24 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+fn fit_in(capacity: u64, next: u64, size: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= capacity).then_some((at, end))
+}
+
+fn next_capacity(compact: bool, live: u64, kept: u64) -> u64 {
+    if compact && kept.saturating_sub(live) >= PINNED_THRESHOLD {
+        SMALL_HEAP
+    } else {
+        HEAP
+    }
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
+fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+    kept.saturating_add(capacity)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
@@ -127,7 +140,7 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; no
     /// placement for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    fn place_with(&mut self, size: u64, compact: bool, make: impl FnOnce(u64) -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
@@ -135,7 +148,7 @@ impl<H: Clone> Slabs<H> {
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_in(n.book.capacity, n.next, bytes)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -149,13 +162,16 @@ impl<H: Clone> Slabs<H> {
         // The last heap is let go here: the copies in it hold it. Its book
         // goes now (an atomic); the heap after the lock.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        let live = counts.live.load(Relaxed);
+        let kept = counts.kept.load(Relaxed);
+        let capacity = next_capacity(compact, live, kept);
+        if !may_grow(live, kept, bytes, capacity) {
             return out;
         }
-        let Some(heap) = make() else { return out };
-        let Some((at, end)) = fit(0, bytes) else { return out };
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        let Some(heap) = make(capacity) else { return out };
+        let Some((at, end)) = fit_in(capacity, 0, bytes) else { return out };
+        counts.kept.fetch_add(capacity, Relaxed);
+        let book = Arc::new(Book { counts, capacity });
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -202,13 +218,18 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 /// The same, in the slab pool for `shared` buffers. The heap a placement let
 /// go is released here, after the pool's lock, not under it.
 fn place_in(size: u64, shared: bool) -> Option<(ID3D12Heap, u64, Placed)> {
+    static COMPACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let compact = !shared && *COMPACT.get_or_init(|| {
+        crate::host::host().is_some_and(|host| host.pascal_1070())
+            && std::env::var("LARP_SLAB_1070").as_deref() != Ok("0")
+    });
     let p = {
         let mut slabs = if shared {
             SHARED.lock().unwrap_or_else(|e| e.into_inner())
         } else {
             SLABS.lock().unwrap_or_else(|e| e.into_inner())
         };
-        slabs.place(size, || make(shared))
+        slabs.place_with(size, compact, |capacity| make(shared, capacity))
     };
     drop(p.gone);
     p.placed
@@ -251,11 +272,11 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn make(shared: bool) -> Option<ID3D12Heap> {
+fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: capacity,
         Properties: properties(shared),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -275,7 +296,8 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     tracing::debug!(
         shared,
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + capacity) >> 20,
+        heap_mb = capacity >> 20,
         "host copies: a heap made for buffer copies"
     );
     Some(heap)
@@ -284,6 +306,53 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+        fit_in(HEAP, next, size)
+    }
+
+    impl Slabs<u32> {
+        fn place(&mut self, size: u64, make: impl FnOnce() -> Option<u32>) -> Placing<u32> {
+            self.place_with(size, false, |capacity| {
+                assert_eq!(capacity, HEAP);
+                make()
+            })
+        }
+    }
+
+    #[test]
+    fn smaller_heaps_keep_their_own_bounds_and_charges_until_retirement() {
+        const { assert!(SMALL_HEAP >= 4 * LARGEST) };
+        let c = counts();
+        let mut pool = Slabs::<u32> { counts: c, now: None };
+        assert_eq!(next_capacity(true, ALIGN, PINNED_THRESHOLD), HEAP);
+        assert_eq!(next_capacity(false, 0, PINNED_THRESHOLD), HEAP);
+        assert_eq!(next_capacity(true, ALIGN, 0), HEAP);
+        // Model previous heaps that still have live copies.
+        c.live.store(64 << 20, Relaxed);
+        c.kept.store((64 << 20) + PINNED_THRESHOLD, Relaxed);
+        let first = pool.place_with(1, true, |bytes| {
+            assert_eq!(bytes, SMALL_HEAP);
+            Some(1)
+        }).placed.unwrap();
+        c.kept.fetch_sub(PINNED_THRESHOLD, Relaxed);
+        for index in 1..SMALL_HEAP / ALIGN {
+            let (heap, at, _) = pool.place_with(ALIGN, true, |_| unreachable!()).placed.unwrap();
+            assert_eq!((heap, at), (1, index * ALIGN));
+        }
+        let next = pool.place_with(LARGEST, true, |bytes| {
+            assert_eq!(bytes, HEAP);
+            Some(2)
+        });
+        assert_eq!(next.gone, Some(1));
+        assert_eq!(next.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
+        assert_eq!(c.kept.load(Relaxed), (64 << 20) + SMALL_HEAP + HEAP);
+        drop(first);
+        assert_eq!(c.kept.load(Relaxed), (64 << 20) + HEAP);
+        drop((pool, next));
+        assert_eq!(c.kept.load(Relaxed), 64 << 20);
+        assert_eq!(c.live.load(Relaxed), 64 << 20);
+    }
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
