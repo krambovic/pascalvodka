@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, verify deferred copy ordering on physical GTX 1070)
+## Latest checkpoint (2026-12-14, preflight each renderer shader cache directory)
+
+- The portable renderer selector checks its own fixed cache/shaders child after checking the parent, before publishing a profile. Missing or empty directories remain allowed; existing files, visible reparse points, or source markers are refused. This is path preflight, not validation of shader content or protection against simultaneous changes.
+- In both Windows PowerShell 5.1 and PowerShell 7 the old selector accepted a blocked shader-cache child; the new version passed 85 selector and 11 installer checks per shell, with inert files only. The 715 ordinary GPU-library tests passed (65 ignored) along with the offline release diagnostics check.
+- No game/launcher was opened. Existing installation, package, profiles, caches, and graphics defaults were unchanged.
+
+## Previous checkpoint (2026-12-14, verify deferred copy ordering on physical GTX 1070)
 
 - An opt-in ignored test covers three natural command chunks, close, and actual deferred upload/readback ordering. A physical GTX 1070 produced all 932 expected bytes (including guarded edges); the dependent CPU tail after the snapshot ran exactly once. No intentional GPU wait gate and no title workload. The separate offline test process used a reviewed signed Microsoft Agility core and bounded dispatch completion.
 - 715 standard GPU-library tests passed (65 ignored), the targeted native test passed separately, and the offline release diagnostics check passed. Only test source changed besides this handoff. This does not measure FPS, scheduling frequency or game compatibility.
