@@ -273,9 +273,9 @@ const LATENCY_FRAMES: usize = 15;
 const LATENCY_MOST: usize = 16;
 const GONE: usize = 17;
 const NOT_MAPPED: usize = 18;
-/// Read locks: every copy sent had landed; a newer copy in the air with
+/// Read locks: a landing and no copy in the air; a newer copy in the air with
 /// the last landed sent up to 1, 2, 3 or more frames before; a copy in the
-/// air and none landed; no copy ever sent (the GPU never wrote it).
+/// air and none landed; no landing and no copy in the air.
 const READ_CURRENT: usize = 19;
 const READ_IN_AIR: usize = 20; // + 0..3
 const READ_NOTHING: usize = 23;
@@ -309,7 +309,9 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+/// Mapped copies for which at least one piece could not be written.
+const NOT_WRITTEN: usize = 41;
+const N: usize = 42;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -620,33 +622,61 @@ pub(crate) fn land(backs: Vec<Back>) {
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
-        rb.begin_land();
-        for &(from, to) in &c.ranges {
-            let at = rb.start + from;
-            let len = to - from;
-            crate::watch::our_write(at, len, || {
-                // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
-            });
-        }
-        // When the landing overwrote the entire object, hash the mapped
-        // read-back buffer directly instead of re-reading title memory through
-        // `title_hash` + `SCRATCH`.
-        let direct_hash = (c.ranges.as_slice() == [(0, rb.len)]).then(|| {
-            // SAFETY: mapped above with `Begin = 0, End = rb.len`.
-            *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes()
-        });
-        // SAFETY: mapped above; nothing written.
-        unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-        // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
-        rb.finish_land(direct_hash.or_else(|| title_hash(rb)));
-        rb.landed_sent.store(back.frame + 1, Relaxed);
-        #[cfg(feature = "diagnostics")]
-        rb.landings.fetch_add(1, Relaxed);
-        add(LANDED, 1);
-        add(LANDED_BYTES, c.bytes());
+        land_mapped(
+            rb,
+            back.frame,
+            &c.ranges,
+            |from, to| {
+                let at = rb.start + from;
+                let len = to - from;
+                crate::watch::our_write(at, len, || {
+                    // SAFETY: this interval lies in the mapped range and was copied by the GPU.
+                    crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len)
+                })
+            },
+            || {
+                // SAFETY: called only for [0, rb.len), while the mapping is live.
+                *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes()
+            },
+            // SAFETY: mapped above; nothing written to the read-back buffer.
+            || unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) },
+        );
     }
+}
+
+/// Called with the object's `alive` lock. A failed write may have copied
+/// some pages. Always try the remaining ranges, restore the even sequence
+/// and publish the hash of what was actually left in title memory.
+fn land_mapped(
+    rb: &Readback,
+    frame: u64,
+    ranges: &[(usize, usize)],
+    mut write: impl FnMut(usize, usize) -> bool,
+    mapped_hash: impl FnOnce() -> [u8; 32],
+    unmap: impl FnOnce(),
+) {
+    rb.begin_land();
+    let mut whole = true;
+    let mut bytes = 0u64;
+    for &(from, to) in ranges {
+        whole &= write(from, to);
+        bytes += (to - from) as u64;
+    }
+    // Only a successful full overwrite makes the mapped copy a valid
+    // substitute for reading title memory (including any untouched gaps).
+    let direct = (whole && ranges == [(0, rb.len)]).then(mapped_hash);
+    unmap();
+    rb.finish_land(direct.or_else(|| title_hash(rb)));
+    if !whole {
+        add(NOT_WRITTEN, 1);
+        once!("a readback object's copy could not be written in full: not counted as landed");
+        return;
+    }
+    rb.landed_sent.store(frame + 1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    rb.landings.fetch_add(1, Relaxed);
+    add(LANDED, 1);
+    add(LANDED_BYTES, bytes);
 }
 
 /// `bytes`, the object's title memory, went up to its card copy
@@ -855,14 +885,14 @@ pub(super) fn report(frames: f64) {
         h.0 += 1;
         h.1 += rb.len as u64;
     }
-    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
+    let completed = d[LANDED] + d[GONE] + d[NOT_MAPPED] + d[NOT_WRITTEN];
     tracing::debug!(
         "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
          write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
          heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
          {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
          buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
-         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
+         to completion mean {:.2} (most since the start {}); released {:.2}, not mapped {:.2}, incomplete writes {:.2}",
         now[1].0,
         now[1].1 as f64 / 1e6,
         now[0].0,
@@ -882,16 +912,17 @@ pub(super) fn report(frames: f64) {
         mb(BUFFER_BYTES),
         per(LANDED),
         mb(LANDED_BYTES),
-        if landed > 0 { d[LATENCY_FRAMES] as f64 / landed as f64 } else { 0.0 },
+        if completed > 0 { d[LATENCY_FRAMES] as f64 / completed as f64 } else { 0.0 },
         ever[LATENCY_MOST],
         per(GONE),
         per(NOT_MAPPED),
+        per(NOT_WRITTEN),
     );
     tracing::debug!(
-        "  readback objects' locks per frame: read locks {:.2}: every copy sent had landed (the newest GPU write \
-         handed back) {:.2}, a newer copy in the air (the last landed handed back, its copy sent up to 1 frame before \
-         {:.2}, 2 {:.2}, 3 or more {:.2}), a copy in the air and none landed {:.2}, no copy ever sent (the GPU never \
-         wrote it) {:.2}; locks that may write {:.2} (since the start {}); at a lock's close {:.2}: title memory as the \
+        "  readback objects' locks per frame: read locks {:.2}: a previous landing and nothing in the air {:.2}, a newer \
+         copy in the air (the last landing's copy sent up to 1 frame before {:.2}, 2 {:.2}, 3 or more {:.2}), a copy \
+         in the air and none landed {:.2}, none landed and nothing in the air {:.2}; locks that may write {:.2} \
+         (since the start {}); at a lock's close {:.2}: title memory as the \
          layer left it {:.2}, a CPU write found and the object sent up whole {:.2} ({:.3} MB; of them with a copy in the \
          air {:.2}, before its card copy was made {:.2}), not judged {:.2}; the read waits for no copy (0 ms); since the \
          start {} read locks, {} with a copy in the air, {} CPU writes found",
@@ -923,8 +954,8 @@ pub(super) fn report(frames: f64) {
     for ((coherent, len), g) in &groups {
         tracing::debug!(
             "  readback objects of {len} B in the {} heap: {} now; since their making copies sent {}, landed {}; read \
-             locks {} (every copy landed {}, a newer copy in the air {}, a copy in the air and none landed {}, never \
-             written {}); CPU writes found at a lock's close {}",
+             locks {} (a landing and nothing in the air {}, a newer copy in the air {}, a copy in the air and none \
+             landed {}, none landed and nothing in the air {}); CPU writes found at a lock's close {}",
             if *coherent { "coherent" } else { "write-combined" },
             g.n,
             g.sent,

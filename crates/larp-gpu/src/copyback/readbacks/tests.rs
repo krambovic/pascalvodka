@@ -13,6 +13,92 @@ const TAIL: usize = SIZE - 4;
 const HEADWORD: [u8; 4] = 0x1122_3344u32.to_le_bytes();
 const TAILWORD: [u8; 4] = 0x5566_7788u32.to_le_bytes();
 
+#[test]
+fn incomplete_landings_publish_actual_bytes_and_allow_a_later_full_copy() {
+    let mut guest = [0x11u8; 16];
+    let start = guest.as_mut_ptr() as usize;
+    created(start, guest.len(), true);
+    let rb = at(start).unwrap();
+    let alive = rb.lock_alive();
+    let before = EVER[NOT_WRITTEN].load(Relaxed);
+    let unmapped = std::cell::Cell::new(0);
+    let unmap = || {
+        assert_eq!(rb.seq.load(Relaxed) % 2, 1);
+        unmapped.set(unmapped.get() + 1);
+    };
+    let full = [(0, guest.len())];
+    let check = |guest: &[u8], seq, landed| {
+        assert_eq!(rb.seq.load(Relaxed), seq);
+        assert_eq!(rb.landed_sent.load(Relaxed), landed);
+        let actual = *blake3::hash(guest).as_bytes();
+        assert_eq!(rb.compare_seqlocked(|| Some(actual)), Compared::Equal(actual, seq));
+    };
+
+    // A successful subrange is a landing, but its gap is not in the mapping.
+    land_mapped(
+        &rb, 3, &[(2, 6)],
+        |from, to| {
+            guest[from..to].fill(0x22);
+            true
+        },
+        || panic!("not the whole object"),
+        unmap,
+    );
+    check(&guest, 2, 4);
+
+    // A full-size request can still leave part of the old contents behind.
+    land_mapped(
+        &rb, 4, &full,
+        |_, _| {
+            guest[..4].fill(0x33);
+            false
+        },
+        || panic!("a failed full-size write must not hash the mapping"),
+        unmap,
+    );
+    check(&guest, 4, 4);
+
+    // A failed range must not suppress a later, independently writable one.
+    land_mapped(
+        &rb, 5, &[(0, 4), (12, 16)],
+        |from, to| {
+            if from == 0 {
+                return false;
+            }
+            guest[from..to].fill(0x44);
+            true
+        },
+        || panic!("disjoint writes"),
+        unmap,
+    );
+    assert_eq!(&guest[12..], &[0x44; 4]);
+    check(&guest, 6, 4);
+    assert!(EVER[NOT_WRITTEN].load(Relaxed) >= before + 2);
+
+    let source = [0x55; 16];
+    let mut direct = false;
+    land_mapped(
+        &rb, 6, &full,
+        |_, _| {
+            guest.copy_from_slice(&source);
+            true
+        },
+        || {
+            assert_eq!(unmapped.get(), 3);
+            direct = true;
+            *blake3::hash(&source).as_bytes()
+        },
+        unmap,
+    );
+    assert!(direct);
+    assert_eq!(unmapped.get(), 4);
+    check(&guest, 8, 7);
+    #[cfg(feature = "diagnostics")]
+    assert_eq!(rb.landings.load(Relaxed), 2);
+    drop(alive);
+    assert!(released(start));
+}
+
 struct Guest(*mut [u8]);
 
 impl Guest {
