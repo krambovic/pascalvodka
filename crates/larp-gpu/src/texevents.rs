@@ -1087,6 +1087,7 @@ struct Late {
     shape: Arc<Shape>,
     address: u64,
     state: Mutex<Bytes>,
+    charge: UploadCharge,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
     settled: std::sync::Condvar,
@@ -1102,16 +1103,56 @@ enum Bytes {
     /// One thread is reading them.
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
-    /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    /// not be detiled, no copy).
+    Read(Option<(ID3D12Resource, u64)>),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
 }
 
+/// The queue charges a worker's cut before it finishes reading. Keep the
+/// charge with this upload across Reading -> Read, not with its address.
+/// Only used under QUEUE; the atomic allows mutation through a shared Late.
+#[derive(Default)]
+struct UploadCharge(AtomicU64);
+
+impl UploadCharge {
+    // Not a possible upload allocation. A released worker may still be
+    // making a buffer outside QUEUE while a drain takes its old batch.
+    const RELEASED: u64 = u64::MAX;
+
+    fn admits(&self, queued: u64, bytes: u64, by_drain: bool) -> bool {
+        self.0.load(Relaxed) == 0 && (by_drain || queued == 0 || queued + bytes <= BOUND)
+    }
+
+    // upload_then rechecks admits after each unlock and calls this only
+    // for a successful cut in that same critical section.
+    fn record(&self, queued: &mut u64, bytes: u64, by_drain: bool) {
+        if !by_drain {
+            self.0.store(bytes, Relaxed);
+            *queued += bytes;
+        }
+    }
+
+    fn cancel(&self, state: &mut Bytes) -> Option<u64> {
+        if matches!(std::mem::replace(state, Bytes::Dropped), Bytes::Dropped) {
+            return None;
+        }
+        let held = self.0.load(Relaxed);
+        self.0.store(Self::RELEASED, Relaxed);
+        Some(held)
+    }
+}
+
+#[cfg(test)]
+mod upload_charge_tests;
+
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        Arc::new(Late {
+            hosted, shape, address, state: Mutex::new(Bytes::Waiting),
+            charge: UploadCharge::default(), settled: std::sync::Condvar::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1152,7 +1193,7 @@ fn read_late(late: &Late, by_drain: bool) {
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if settle(Bytes::Read(None, 0)) {
+        if settle(Bytes::Read(None)) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
@@ -1171,18 +1212,16 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| late.charge.admits(q.bytes, f.total, by_drain),
             |q, cut| {
-                if !by_drain {
-                    q.bytes += f.total;
-                }
+                late.charge.record(&mut q.bytes, f.total, by_drain);
                 cut
             },
         )
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        settle(if by_drain { Bytes::Read(None) } else { Bytes::Waiting });
         return;
     };
     let mut hash = None;
@@ -1193,8 +1232,7 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
-    let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !settle(Bytes::Read(detiled.then_some((buffer, offset)))) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
@@ -3261,11 +3299,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
                 let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
-                }
+                let Some(bytes) = p.late.charge.cancel(&mut state) else { continue };
+                freed += bytes;
                 drop(state);
                 p.late.settled.notify_all();
                 add(DROPPED, 1);
@@ -4341,7 +4376,7 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
+            Bytes::Read(Some((buffer, offset))) => Some((buffer, offset, late.shape.clone())),
             _ => None,
         };
         if let Some((_, _, shape)) = &from
