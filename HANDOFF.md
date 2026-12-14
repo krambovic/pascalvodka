@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, skip irrelevant memory probes during offline preparation)
+## Latest checkpoint (2026-12-14, optionally compare the portable MeshEmu proxy hash)
+
+- The trusted local portable-report script can compare the fixed MeshEmu d3d12.dll with a caller-provided SHA-256 using --expected-proxy-sha256 HEX. Without that argument the DLL is not inspected and the existing JSON is preserved. With it the extra result is match, mismatch, or unknown. The two-pass bounded read can detect inconsistent input; it does not authenticate a signature, establish provenance, or verify game compatibility.
+- The 16 Windows Python cases used inert files only, including identical-length mismatches, missing DLL, reparse metadata, and uncertain reads. The ordinary 716 GPU-library tests passed (65 ignored) along with the offline release diagnostics check.
+- No installed files, game, launcher, renderer profiles, or graphics defaults were opened or changed.
+
+## Previous checkpoint (2026-12-14, skip irrelevant memory probes during offline preparation)
 
 - Offline shader preparation skips a system memory probe when admitting the first active job, and when calculating the queue budget for pools of at most two workers. Their decisions cannot change with the probe result. Keep the pressure query for every other affected decision, without caching or changing memory limits, mutex order, or accounting.
 - The fresh native CPU test verified budgets, changing pressure, FIFO, EOF and counted probes with 64 synthetic jobs at one, two, and eight workers. This counts queries, not elapsed shader preparation, frame times, or FPS. 716 plain GPU-library tests passed (65 ignored) along with the offline release diagnostics check.
