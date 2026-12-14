@@ -1,6 +1,27 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, additional Pascal regression tests)
+## Latest checkpoint (2026-12-14, fewer retries and safer GPU bookkeeping)
+
+Validated source revision 2e6a7ead7752e762548d1381d7c96517c7d109a7:
+698 Windows GPU library tests passed (55 ignored), and the offline release
+check with diagnostics passed. Use the separate MeshEmu and experimental
+NoMesh runtimes as before; neither was launched.
+
+- Take the completed list's deferred readback work under one lock, then
+  release it before mapping or writing. Replay rows are retained.
+- Recompute an elastic pager shrink using actual usage under the existing
+  pager lock before applying it. Budget limits and presets are unchanged.
+- Stop pipeline retries for terminal device-loss errors and after a cached
+  fallback is found. Preserve the existing out-of-memory retry policy.
+- Add no-launch checks that refuse a NoMesh marker in the MeshEmu folder;
+  53 offline cases passed in each PowerShell version.
+
+Targeted tests covered both readback build modes, the late two-page
+handoff, injected retry outcomes, and five real GTX 1070 snapshots. These
+tests do not measure game FPS, reproduce a real driver loss, or update
+the installed package. Do not start the title or its GUI launcher.
+
+## Previous checkpoint (2026-12-14, additional Pascal regression tests)
 
 Validated source revision 6734b2432fd6fa43a3d14565cacd609801a85c74:
 694 Windows GPU library tests passed (55 ignored) and the offline release
