@@ -1,7 +1,8 @@
 # Windows PowerShell 5.1 or pwsh. Test only offline modes against text placeholders.
 $ErrorActionPreference = 'Stop'
 $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-$root = Join-Path $temp ('vodka render [A&B] ' + [char]0x0416 + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $temp ('vodka render [A&B] ' + [char]0x0416 + [guid]::NewGuid().ToString('N'))
+$root = Join-Path $fixture 'stable release'
 $selector = Join-Path $root 'scripts\select-renderer.ps1'
 $mesh = Join-Path $root 'renderers\meshemu'
 $nomesh = Join-Path $root 'renderers\nomesh'
@@ -20,7 +21,7 @@ function Set-FixtureFile([string]$Dir, [string]$Name, [string]$Content) {
 # Include empty directories and content, not just filenames. The only permitted
 # addition is the selected portable config on its first -PrepareOnly.
 function Get-Tree([string]$Except) {
-    $entries = Get-ChildItem -LiteralPath $root -Recurse -Force | Sort-Object FullName | ForEach-Object {
+    $entries = Get-ChildItem -LiteralPath $fixture -Recurse -Force | Sort-Object FullName | ForEach-Object {
         if ($_.FullName -ne $Except) {
             if ($_.PSIsContainer) { "$($_.FullName)\" }
             else {
@@ -218,11 +219,31 @@ try {
     [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh)
     [IO.File]::WriteAllText($default.ConfigPath, $original)
     [void](Assert-Plan @{} 'MeshEmu' $mesh -Configured)
+
+    # The standard release does not ship a selector. Move the offline
+    # fixture script to a sibling source tree, keeping both warm roots fixed.
+    $checkout = Join-Path $fixture 'source'
+    Set-FixtureFile $checkout '.larp-root' ''
+    [void][IO.Directory]::CreateDirectory((Join-Path $checkout 'renderers\meshemu'))
+    [void][IO.Directory]::CreateDirectory((Join-Path $checkout 'scripts'))
+    $fromSource = Join-Path $checkout 'scripts\select-renderer.ps1'
+    [IO.File]::Move($selector, $fromSource)
+    $selector = $fromSource
+    Invoke-Selection @{} 'source tree'
+    foreach ($prepare in $false, $true) {
+        [void](Assert-Plan $chooseMesh 'MeshEmu' $mesh -Configured -Prepare:$prepare)
+        [void](Assert-Plan $chooseNoMesh 'NoMesh' $nomesh -Prepare:$prepare)
+    }
+    foreach ($key in $oldEnv.Keys) {
+        if ([Environment]::GetEnvironmentVariable($key) -cne (Join-Path $root "foreign\$key")) {
+            throw "Selector modified the caller's $key."
+        }
+    }
     Write-Host "Renderer selection: $cases offline cases passed."
 } finally {
     foreach ($key in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $oldEnv[$key]) }
-    if ((Test-Path -LiteralPath $root) -and (Resolve-Path -LiteralPath $root).ProviderPath -eq $root -and
-        $root.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase)) {
-        Remove-Item -LiteralPath $root -Recurse -Force
+    if ((Test-Path -LiteralPath $fixture) -and (Resolve-Path -LiteralPath $fixture).ProviderPath -eq $fixture -and
+        $fixture.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase)) {
+        Remove-Item -LiteralPath $fixture -Recurse -Force
     }
 }
