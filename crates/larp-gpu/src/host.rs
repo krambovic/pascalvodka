@@ -9950,7 +9950,7 @@ impl Host {
         row_bytes: u32,
     ) -> Option<std::sync::Arc<[u8]>> {
         struct Own {
-            list: Prelude,
+            list: Option<Prelude>,
             fence: ID3D12Fence,
             event: HANDLE,
             sent: u64,
@@ -9966,18 +9966,18 @@ impl Host {
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(Own { list: Some(list), fence, event, sent: 0 })
             };
         }
         let o = own.as_mut()?;
         let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
         o.sent += 1;
-        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
+        let (fence, event, sent) = (&o.fence, o.event, o.sent);
         // SAFETY: the list's last run was waited for under this lock; a live
         // texture and buffer, footprints inside the buffer, subresources of
         // the texture; the fence and the event are ours.
         let recorded = unsafe {
-            (|| -> windows::core::Result<ID3D12CommandList> {
+            record_mip_pair(&mut o.list, || self.own_pair(), |allocator, list| {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 for (sub, footprint) in parts {
@@ -9993,9 +9993,8 @@ impl Host {
                     };
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
-                list.Close()?;
-                list.cast()
-            })()
+                Ok(())
+            }, |list| list.Close())?.and_then(|list| list.cast::<ID3D12CommandList>())
         };
         let commands = recorded.map_err(|e| {
             tracing::warn!(error = %e, "mips: a level readback could not be recorded");
@@ -14760,6 +14759,27 @@ fn check_readback_fence(target: u64, completed: u64) -> windows::core::Result<()
         ));
     }
     Ok(())
+}
+
+/// Only recording, before submission. Keep the private fence and event
+/// separate so a later read can replace the pair without replacing them.
+fn record_mip_pair<A, L, E>(
+    pair: &mut Option<(A, L)>,
+    make: impl FnOnce() -> Option<(A, L)>,
+    record: impl FnOnce(&A, &L) -> Result<(), E>,
+    close: impl FnOnce(&L) -> Result<(), E>,
+) -> Option<Result<&L, E>> {
+    if pair.is_none() {
+        *pair = make();
+    }
+    let (allocator, list) = pair.as_ref()?;
+    if let Err(error) = record(allocator, list) {
+        return Some(Err(error));
+    }
+    if let Err(error) = close(list) {
+        return Some(Err(error));
+    }
+    Some(Ok(&pair.as_ref()?.1))
 }
 
 fn finish_mip_readback(

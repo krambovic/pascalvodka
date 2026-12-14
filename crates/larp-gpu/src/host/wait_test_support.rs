@@ -173,6 +173,49 @@ fn delayed_queues_wait_for_their_own_event_or_poll_target() {
 }
 
 #[test]
+fn failed_mip_close_replaces_only_the_unsubmitted_pair_on_the_next_read() {
+    use std::cell::RefCell;
+
+    struct Part<'a>(&'static str, &'a RefCell<Vec<&'static str>>);
+    impl Drop for Part<'_> {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+
+    let drops = RefCell::new(Vec::new());
+    let make = |a, l| Some((Part(a, &drops), Part(l, &drops)));
+    let mut pair = make("allocator A", "list A");
+    let reset = record_mip_pair(&mut pair, || panic!(), |_, _| Err("reset"), |_| panic!());
+    assert_eq!(reset.unwrap().err(), Some("reset"));
+    let cast = record_mip_pair(&mut pair, || panic!(), |_, _| Ok(()), |_| Ok(()))
+        .unwrap()
+        .and_then(|_| Err::<(), _>("cast"));
+    assert_eq!(cast, Err("cast"));
+    assert!(drops.borrow().is_empty());
+
+    let closed = record_mip_pair(&mut pair, || panic!(), |_, list| {
+        assert_eq!(list.0, "list A");
+        Ok(())
+    }, |_| Err("close"));
+    assert_eq!(closed.unwrap().err(), Some("close"));
+    assert_eq!(drops.borrow().as_slice(), ["list A", "allocator A"]);
+    assert!(pair.is_none());
+    assert!(record_mip_pair::<_, _, ()>(&mut pair, || None, |_, _| panic!(), |_| panic!()).is_none());
+
+    let mut made = 0;
+    for _ in 0..2 {
+        let next = record_mip_pair(&mut pair, || {
+            made += 1;
+            make("allocator B", "list B")
+        }, |_, _| Ok(()), |_| Ok::<_, ()>(()));
+        assert_eq!(next.unwrap().unwrap().0, "list B");
+    }
+    assert_eq!(made, 1);
+    assert_eq!(drops.borrow().as_slice(), ["list A", "allocator A"]);
+}
+
+#[test]
 fn readback_faults_stop_before_wait_or_publication() {
     let injected = || Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "injected"));
     let result = finish_mip_readback(7, injected(), || panic!("registered after signal failure"), || panic!());
