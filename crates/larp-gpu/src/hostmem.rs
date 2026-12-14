@@ -382,10 +382,19 @@ fn mem_log_enabled() -> bool {
 }
 
 /// When the line was last written, in milliseconds from [`START`]; whether
-/// the card's use was above its budget at the last look.
+/// the card's use was above its budget at the last successful look.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
+
+/// A failed query is not a return below budget. Otherwise the next
+/// successful look can trigger a second immediate line for the same crossing.
+fn crossed_budget(previous: &AtomicBool, groups: Option<[[u64; 4]; 2]>) -> bool {
+    let Some([own, _]) = groups else { return false };
+    let over = own[1] > own[0];
+    let was_over = previous.swap(over, Ordering::Relaxed);
+    over && !was_over
+}
 
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
@@ -397,9 +406,7 @@ pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
-    let was_over = OVER.swap(over, Ordering::Relaxed);
-    let passed = over && !was_over;
+    let passed = crossed_budget(&OVER, groups);
     let every = if force_info { EVERY_MEM_LOG } else { EVERY };
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + every.as_millis() as u64 {
         return;
@@ -486,4 +493,16 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     } else {
         tracing::debug!("{msg}");
     }
+}
+
+#[test]
+fn missing_memory_samples_do_not_rearm_the_budget_warning() {
+    let previous = AtomicBool::new(false);
+    let budget = 8_u64 << 30;
+    // Shared use above its own budget does not count as a local crossing.
+    let sample = |used| Some([[budget, used, 0, 0], [1, 2, 0, 0]]);
+    let above = sample(budget + 1);
+    let readings = [None, sample(budget - 1), above, None, None, above, sample(budget), None, above];
+    let warnings = readings.map(|groups| crossed_budget(&previous, groups));
+    assert_eq!(warnings, [false, false, true, false, false, false, false, false, true]);
 }
