@@ -1,6 +1,13 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, exact capture bounds and launcher status)
+## Latest checkpoint (2026-12-14, GPU detection, shader metadata and upload retirement)
+
+- The launcher does not offer or apply an automatic GPU preset while DXGI detection is unavailable. The exact Pascal PCI match and existing manual, known NVIDIA and known AMD settings stay unchanged. Windows Node: 5/18 old, 32/32 with the other launcher fixes; TypeScript noEmit passed. No GUI was launched.
+- Source-only and optional packaged validation now assert the dispatch-base user dword for the five Pascal shadow interfaces. An isolated Windows CPU fixture accepted the five original files and rejected all 20 parseable-but-wrong mutations. No production shader, package, compiler invocation or runtime selection changed.
+- Removed early D3D12 GetDesc calls whose widths were discarded while deduplicating retired upload and scratch buffers. Order, first holds and the actual late budget accounting stay intact. Five Windows CPU-model tests passed, including 24 comparisons; a synthetic 128-unique case removed 128 early calls, not measured frame time.
+- The separate pager mask experiment stays unmerged: Windows synthetic short ranges improved, but the 65-128 fallback slowed down. 742 library tests passed, 68 were ignored; offline release diagnostics checked. Source-only update, no title, settings, existing installation or binary release touched.
+
+## Previous checkpoint (2026-12-14, exact capture bounds and launcher status)
 
 - Capture now limits mapped rows to the final active byte rather than assuming trailing row padding fits inside the readback buffer. The buffer allocation and copy protocol stay the same. In a separate synthetic GTX 1070 harness, RGBA and BGRA at 65x3 and 1x1 matched every active byte and decoded pixel plus CPU guards; Windows CPU replay was 2/5 before and 5/5 after, and three integrated tests passed. No title capture or driver fault was reproduced. The separate physical harness was not merged.
 - The launcher blocks a manual Recheck while another scan or installation is busy, preserving request tokens and the final post-install verification. It no longer labels an empty or mismatched runtime report as all verified. Windows exact-source Node fixtures passed all 14 cases; TypeScript noEmit passed. No UI was launched.
