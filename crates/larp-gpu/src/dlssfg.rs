@@ -1096,11 +1096,20 @@ impl Presenting {
         })
     }
 
-    fn reap(&mut self) -> u64 {
+    fn completed(&self) -> u64 {
         // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    fn reap(&mut self) -> Option<u64> {
+        let finished = self.completed();
+        // Device removal is not completion. In particular a pacer waking
+        // after a failed resize must not recycle a list on that signal.
+        if finished == u64::MAX {
+            return None;
+        }
         self.retiring.retain(|(value, _)| *value > finished);
-        finished
+        Some(finished)
     }
 
     /// Records with `record` into a list of ours whose last run has
@@ -1108,7 +1117,7 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        let finished = self.reap();
+        let Some(finished) = self.reap() else { return false };
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1255,12 +1264,11 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
+    /// Best effort before allocating replacements. Retired resources stay
+    /// pinned on timeout. A swap-chain resize requires drain_for_resize.
     fn wait(&self) {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        while self.completed() < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1282,7 +1290,7 @@ impl Presenting {
         if let Some(old) = self.pictures.take() {
             self.retire(Box::new(old));
             self.wait();
-            self.reap();
+            let _ = self.reap();
         }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1406,7 +1414,7 @@ fn forget_inputs() {
 
 /// Releases stopped FSR state only after its last submitted list finishes.
 fn drop_finished(presenting: &mut Option<Presenting>) {
-    if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
+    if presenting.as_mut().is_some_and(|p| p.reap().is_some_and(|done| done >= p.sent)) {
         *presenting = None;
     }
 }
@@ -1507,7 +1515,7 @@ pub(crate) fn present(
     if SL_EACH.load(Relaxed) != 0 {
         streamline_off();
     } else if crate::streamline::active() && let Some(side) = held(&SL_SIDE).as_mut() {
-        side.reap();
+        let _ = side.reap();
     }
     let mut presenting = held(&PRESENTING);
     if target.1 == 0 && generated_each() == 0 {
@@ -1527,7 +1535,7 @@ pub(crate) fn present(
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     // Even a present with no captured inputs must free finished slots.
-    p.reap();
+    let _ = p.reap();
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -1597,7 +1605,7 @@ pub(crate) fn present(
             p.retire(Box::new(old));
         }
         p.wait();
-        p.reap();
+        let _ = p.reap();
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(generator, format_args!("no textures for the generated frames"));
@@ -1827,7 +1835,7 @@ fn streamline_off() {
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
     if let Some(side) = held(&SL_SIDE).as_mut() {
-        side.reap();
+        let _ = side.reap();
     }
     forget_inputs();
     *held(&SL_EARLIER) = None;
@@ -1910,7 +1918,7 @@ fn streamline_frame(
     let mut earlier = held(&SL_EARLIER);
     let mut side = held(&SL_SIDE);
     if let Some(p) = side.as_mut() {
-        p.reap();
+        let _ = p.reap();
     }
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
@@ -2240,26 +2248,74 @@ fn streamline_frame(
     false
 }
 
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResizeBlocked {
+    TimedOut,
+    DeviceRemoved,
+}
+
+/// Both sets of private lists are outside the host flight tracker. Give
+/// them one deadline, and only discard queued pictures when both are idle.
+/// A retired generator may still own work even when its count is zero.
+fn drain_for_resize<T>(
+    side: Option<&T>,
+    own: Option<&mut T>,
+    until: Instant,
+    mut progress: impl FnMut(&T) -> (u64, u64),
+    discard: impl FnOnce(&mut T),
+) -> Result<(), ResizeBlocked> {
+    loop {
+        let mut pending = false;
+        for p in [side, own.as_deref()].into_iter().flatten() {
+            let (done, sent) = progress(p);
+            if done == u64::MAX {
+                return Err(ResizeBlocked::DeviceRemoved);
+            }
+            pending |= done < sent;
+        }
+        if !pending {
+            break;
+        }
+        if Instant::now() >= until {
+            return Err(ResizeBlocked::TimedOut);
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    if let Some(p) = own {
+        discard(p);
+    }
+    Ok(())
+}
+
+/// Called under the host presenter lock. On failure keep the old buffers
+/// and leave pending pictures available to the pacer on the old chain.
+pub(crate) fn before_resize() -> Result<(), ResizeBlocked> {
+    {
+        let side = held(&SL_SIDE);
+        // The pacer cannot take another picture between checking its last
+        // signal and clearing the queue. No SDK call under these locks.
+        let mut presenting = held(&PRESENTING);
+        drain_for_resize(
+            side.as_ref(),
+            presenting.as_mut(),
+            Instant::now() + Duration::from_secs(2),
+            |p| (p.completed(), p.sent),
+            |p| {
+                DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+                p.waiting.clear();
+                p.anew = true;
+                p.earlier = None;
+            },
+        )?;
+    }
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
         crate::streamline::resizing();
         SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
-            p.wait();
-        }
     }
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    p.anew = true;
-    p.earlier = None;
-    p.wait();
+    Ok(())
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -2335,6 +2391,84 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn resize_preserves_pending_pictures_until_both_fences_complete() {
+        use super::{Instant, ResizeBlocked::*, Shown, VecDeque, drain_for_resize};
+
+        struct State {
+            done: u64,
+            sent: u64,
+            waiting: VecDeque<Shown>,
+        }
+        let attempt = |side: Option<&State>, own: Option<&mut State>| {
+            drain_for_resize(side, own, Instant::now(), |p| (p.done, p.sent), |p| p.waiting.clear())
+        };
+        assert_eq!(attempt(None, None), Ok(()));
+        let mut side = State { done: 0, sent: 1, waiting: VecDeque::new() };
+        let pictures = VecDeque::from([Shown::Generated(1), Shown::Kept]);
+        let mut own = State { done: 6, sent: 7, waiting: pictures.clone() };
+        assert_eq!(attempt(Some(&side), None), Err(TimedOut));
+        assert_eq!(attempt(None, Some(&mut own)), Err(TimedOut));
+        for (sl, native, reason) in [
+            (0, 7, TimedOut),
+            (1, 6, TimedOut),
+            (u64::MAX, 7, DeviceRemoved),
+            (1, u64::MAX, DeviceRemoved),
+            (0, u64::MAX, DeviceRemoved),
+        ] {
+            side.done = sl;
+            own.done = native;
+            assert_eq!(attempt(Some(&side), Some(&mut own)), Err(reason));
+            assert!(own.waiting == pictures);
+        }
+        side.done = 2;
+        own.done = 7;
+        assert_eq!(attempt(Some(&side), Some(&mut own)), Ok(()));
+        assert!(own.waiting.is_empty());
+        side.sent = 0;
+        side.done = u64::MAX;
+        assert_eq!(attempt(Some(&side), None), Err(DeviceRemoved));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 graphics queue"]
+    fn resize_retries_a_delayed_private_list_on_either_side() {
+        use super::*;
+        use crate::host::wait_test_support::{QueueGate, wait_for_marker};
+
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        list.close();
+        // SAFETY: private fences on the host device; only the second
+        // fence depends on work submitted behind the gate.
+        let mut ready: ID3D12Fence = unsafe { host.device.CreateFence(1, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut delayed: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let gate = QueueGate::new(host, crate::queues::GRAPHICS, Duration::from_secs(5));
+        host.run_own(&list.list, &delayed, 1).unwrap();
+        let mut discarded = 0;
+        let mut attempt = |side: &ID3D12Fence, own: &mut ID3D12Fence| {
+            drain_for_resize(
+                Some(side),
+                Some(own),
+                Instant::now(),
+                // SAFETY: the caller keeps both fences live throughout.
+                |f| (unsafe { f.GetCompletedValue() }, 1),
+                |_| discarded += 1,
+            )
+        };
+        let first = attempt(&delayed, &mut ready);
+        let second = attempt(&ready, &mut delayed);
+        let closed = gate.is_closed();
+        drop(gate);
+        wait_for_marker(&delayed, 1);
+        list.release();
+        assert!(closed);
+        assert_eq!(first, Err(ResizeBlocked::TimedOut));
+        assert_eq!(second, Err(ResizeBlocked::TimedOut));
+        assert_eq!(attempt(&ready, &mut delayed), Ok(()));
+        assert_eq!(discarded, 1);
+    }
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {

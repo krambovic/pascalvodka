@@ -15897,10 +15897,16 @@ impl Host {
             }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Frame generation uses its own fences. Keep the current size
+            // and resources intact on timeout; the next present retries.
+            if let Err(reason) = crate::dlssfg::before_resize() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(?reason, "swap chain: frame generation blocked resize (said once)"));
+                return None;
+            }
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
-            crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
