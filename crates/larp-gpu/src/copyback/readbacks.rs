@@ -509,6 +509,51 @@ pub(crate) struct Back {
     frame: u64,
 }
 
+/// A failed readback allocation does not cancel the underlying GPU write.
+/// A second allocation for verification could succeed in the same submission
+/// and then compare post-write bytes against a pre-write hash. Neither sent
+/// nor seq advances for the missing copy, so the landing check cannot tell.
+#[cfg(feature = "diagnostics")]
+fn verification_buffer<T>(
+    missed: &[Arc<Readback>],
+    rb: &Arc<Readback>,
+    allocate: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if missed.iter().any(|writer| Arc::ptr_eq(writer, rb)) {
+        return None;
+    }
+    allocate()
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn verification_does_not_retry_a_failed_writer_in_the_same_submission() {
+    let bytes = [0x33u8; 16];
+    let start = bytes.as_ptr() as usize;
+    let make = || {
+        created(start, bytes.len(), true);
+        at(start).unwrap()
+    };
+    let writer = make();
+    let calls = std::cell::Cell::new(0);
+    let allocate = || {
+        let n = calls.get() + 1;
+        calls.set(n);
+        (n > 1).then_some(n)
+    };
+    // Only the real writer's request fails. An immediate diagnostic
+    // retry would succeed, but it would measure the wrong data.
+    assert_eq!(allocate(), None);
+    let missed = [writer.clone()];
+    assert_eq!(verification_buffer(&missed, &writer, allocate), None);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(verification_buffer(&[], &writer, allocate), Some(2), "next submission");
+    assert!(released(start));
+    let replacement = make();
+    assert_eq!(verification_buffer(&missed, &replacement, allocate), Some(3), "new generation");
+    assert!(released(start));
+}
+
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
 /// read-back buffer per object; with the check,
@@ -540,12 +585,16 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         add(WRITER_SUBMISSIONS, 1);
     }
     let mut out = Vec::with_capacity(writes.len());
+    #[cfg(feature = "diagnostics")]
+    let mut missed = smallvec::SmallVec::<[Arc<Readback>; 4]>::new();
     for (rb, shadow, ranges) in writes {
         if !*rb.lock_alive() {
             continue;
         }
         let Some(buffer) = rb.buffer(host, number) else {
             add(NO_BUFFER, 1);
+            #[cfg(feature = "diagnostics")]
+            missed.push(rb);
             continue;
         };
         out.push(Copy {
@@ -567,7 +616,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 add(VERIFY_SKIPPED, 1);
                 continue;
             };
-            let Some(buffer) = rb.buffer(host, number) else {
+            let Some(buffer) = verification_buffer(&missed, &rb, || rb.buffer(host, number)) else {
                 add(VERIFY_SKIPPED, 1);
                 continue;
             };
