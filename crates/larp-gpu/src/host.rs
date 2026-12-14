@@ -8871,20 +8871,29 @@ impl Host {
             GpuUpload { op_idx: usize, into: usize },
             Copy { op_idx: usize, from: usize, into: usize },
         }
-        let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
+        // Shows-only drains need the final transitions and publication, not
+        // copy scratch (larpcity/larp #4404). Reserve once at the first
+        // resolved copy instead of scanning the batch a second time.
+        let mut resolved: Vec<ResolvedOp> = Vec::new();
+        let mut record_copy = |step| {
+            if resolved.is_empty() {
+                resolved.reserve_exact(ops.len());
+            }
+            resolved.push(step);
+        };
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
                     buffers.push(buffer.clone());
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
-                        resolved.push(ResolvedOp::Upload { op_idx, into: i });
+                        record_copy(ResolvedOp::Upload { op_idx, into: i });
                     }
                 }
                 Op::GpuUpload { into, prepared, .. } => {
                     buffers.push(prepared.raw.clone());
                     gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
-                        resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
+                        record_copy(ResolvedOp::GpuUpload { op_idx, into: i });
                     }
                 }
                 Op::Copy { from, into, .. } => {
@@ -8892,7 +8901,7 @@ impl Host {
                         find(&mut seen, &mut seen_idx, from),
                         find(&mut seen, &mut seen_idx, into),
                     ) {
-                        resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
+                        record_copy(ResolvedOp::Copy { op_idx, from: f, into: i });
                     }
                 }
                 Op::Shows { handle, hosted } => {
@@ -8907,7 +8916,12 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
+                let wave_slots = if resolved.is_empty() { 0 } else { seen.len() };
+                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; wave_slots];
+                #[cfg(test)]
+                if shows.len() == ops.len() {
+                    assert_eq!((resolved.capacity(), wave_state.capacity()), (0, 0));
+                }
                 let mut wave_touched: Vec<usize> = Vec::new();
                 let mut wave_ops: Vec<ResolvedOp> = Vec::new();
                 let flush_wave = |seen: &mut [Seen],
