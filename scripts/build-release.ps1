@@ -116,6 +116,9 @@ function Test-ShaderNeedsMiss([IO.FileInfo]$Source) {
             throw "Expected a local shader include in '$($Source.Name)': '$name'."
         }
         $header = Join-Path $Source.DirectoryName $name
+        if (-not (Test-Path -LiteralPath $header -PathType Leaf)) {
+            throw "Missing shader include '$header' required by '$($Source.Name)'. Restore it before packaging."
+        }
         if ([IO.File]::ReadAllText($header).Contains('LARP_RT_MISS')) { $required = $true }
     }
     return $required
@@ -324,6 +327,8 @@ $shaderFiles = foreach ($source in $sources) {
     # The miss form (<hash>.<stage>.miss.dxil, build.rs: sources naming LARP_RT_MISS), used on
     # cards below ray-tracing tier 1.1.
     if ($source.Extension -eq '.hlsl') {
+        # A deleted include has no timestamp to disqualify an existing pair.
+        $needsMiss = Test-ShaderNeedsMiss $source
         $missPath = Join-Path $shaderOutput ([IO.Path]::ChangeExtension($source.Name, '.miss.dxil'))
         if (Test-Path -LiteralPath $missPath -PathType Leaf) {
             $miss = Get-Item -LiteralPath $missPath
@@ -332,7 +337,7 @@ $shaderFiles = foreach ($source in $sources) {
                 throw "Shader output '$missPath' is incomplete or stale. Rebuild before packaging."
             }
             $miss
-        } elseif (Test-ShaderNeedsMiss $source) {
+        } elseif ($needsMiss) {
             throw "Missing shader output '$missPath'. Rebuild before packaging."
         }
     }

@@ -116,6 +116,21 @@ try {
         Set-FixtureFile "target/$miss" ('3' * 32)
     }
 
+    # Both outputs exist and pass the timestamp checks. Hide just the
+    # direct include, then restore it with its original timestamp.
+    $header = Join-Path $fixture 'shaders\replace\common.hlsli'
+    $hold = Join-Path $fixture 'dist\common.hlsli.keep'
+    [IO.File]::Move($header, $hold)
+    try {
+        Assert-PackageFailure ([regex]::Escape("Missing shader include '$header' required by '$shared.hlsl'"))
+        if ([IO.File]::ReadAllText((Join-Path $target "shader-replace/$shared.dxil")) -ne ('0' * 32) -or
+            [IO.File]::ReadAllText((Join-Path $target $sharedMiss)) -ne ('3' * 32) -or
+            [IO.File]::ReadAllText($zip) -ne 'old zip' -or
+            [IO.File]::ReadAllText((Join-Path $fixture 'dist\vodka-win64\README.md')) -ne 'old folder') {
+            throw 'Missing include changed the compiled pair or the published package.'
+        }
+    } finally { [IO.File]::Move($hold, $header) }
+
     $handle = [IO.File]::Open($setup, 'Open', 'Read', 'None')
     try { Assert-PackageFailure 'VODKA-Setup\.exe' } finally { $handle.Dispose() }
     if ([IO.File]::ReadAllText($zip) -ne 'old zip') { throw 'Published zip with locked installer.' }
