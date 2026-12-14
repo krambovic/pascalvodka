@@ -220,6 +220,64 @@ fn abandoning_a_run_is_observed_before_command_64() {
 }
 
 #[test]
+fn rejected_reset_preserves_both_recordings_and_cancel_is_local() {
+    for extended in [false, true] {
+        for cancel in [false, true] {
+            let (mut a, first) = record(|this| topology(this, 4));
+            let (b, second) = record(|this| topology(this, 5));
+            let this: This = (&raw mut *a).cast_const().cast();
+            let status = if extended {
+                list_reset_x(this, null(), null(), 0)
+            } else {
+                list_reset(this, null(), null())
+            };
+            assert_eq!(status, E_INVALIDARG);
+            for (list, rec) in [(&a, &first), (&b, &second)] {
+                assert!(Arc::ptr_eq(list.thin.recording.as_ref().unwrap(), rec));
+                assert!(list.thin.closed && !list.thin.submitted);
+                assert!(!rec.abandoned.load(Acquire) && !rec.done());
+                assert_eq!(rec.handed.load(Acquire), 1);
+                assert_eq!(rec.translated.load(Acquire), 0);
+                assert!(held(&rec.inner).scheduled);
+            }
+            if cancel {
+                a.thin.begin(0, null());
+            }
+            assert_eq!(first.abandoned.load(Acquire), cancel);
+            assert!(!second.abandoned.load(Acquire));
+            // Marker-only chunks own no upload or COM payloads; replay in either order.
+            let mut order = [(&first, (!cancel).then_some(4)), (&second, Some(5))];
+            for _ in 0..2 {
+                for (rec, expected) in order {
+                    let mut back = upload_tests::closed_list();
+                    let mut seen = None;
+                    let inner = held(&rec.inner);
+                    let [chunk] = &inner.chunks[..] else { panic!("expected one chunk") };
+                    let result = translate_with(
+                        (&raw mut *back).cast_const().cast(),
+                        chunk,
+                        &rec.abandoned,
+                        || false,
+                        |_, _, _| panic!("unexpected mesh dispatch"),
+                        |op, _, args| {
+                            if op == Plain::TOPOLOGY as u64 {
+                                assert!(seen.replace(args[0]).is_none());
+                            } else {
+                                assert!(op == RESET || op == CLOSE);
+                            }
+                            op != CLOSE
+                        },
+                    );
+                    assert_eq!(result, (3, true));
+                    assert_eq!(seen, expected);
+                }
+                order.reverse();
+            }
+        }
+    }
+}
+
+#[test]
 fn reset_abandons_old_mesh_calls_but_not_upload_or_close() {
     let (mut front, old) = record(|this| {
         indirect(this, 0, 8);
