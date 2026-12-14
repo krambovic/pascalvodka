@@ -249,6 +249,18 @@ function isGtx1070(): boolean {
   return hardware?.vendorId === 0x10de && hardware.deviceId === 0x1b81
 }
 
+function isKnownPascalWithoutPreset(): boolean {
+  // These GTX cards lack DLSS. Keep runtime installs manual; 1B81 has its own preset.
+  // https://download.nvidia.com/XFree86/Linux-x86_64/535.154.05/README/supportedchips.html
+  // https://www.nvidia.com/en-us/geforce/technologies/dlss/
+  if (hardware?.vendorId !== 0x10de || hardware.deviceId == null) return false
+  return [
+    0x1b06, 0x1b80, 0x1b82, // GTX 1080 Ti, 1080, 1070 Ti
+    0x1b83, 0x1b84, 0x1c02, 0x1c03, 0x1c04, 0x1c06, // GTX 1060
+    0x1c81, 0x1c82, // GTX 1050, 1050 Ti
+  ].includes(hardware.deviceId)
+}
+
 function isNvidiaGpu(): boolean | undefined {
   // A pending or unavailable DXGI result must not select either vendor preset.
   const gpu = hardware?.gpu?.trim()
@@ -1099,6 +1111,7 @@ function renderMfgBannerOnPlay(): string {
   const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
 
   if (!stack.checked) return ''
+  const manualOnly = isKnownPascalWithoutPreset()
 
   if (stack.streamlineReady && stack.mfgReady) {
     const enabled = config.launch.useMfgUnlocker
@@ -1109,7 +1122,7 @@ function renderMfgBannerOnPlay(): string {
           <span>
             <strong>MFG-Unlocker v1.7.3</strong>
             <span class="mfg-inline-sub">${
-              enabled
+              manualOnly ? 'This GTX does not support DLSS.' : enabled
                 ? usingDlssFg
                   ? 'Active · DLSS Frame Gen unlocked for RTX 20/30/40'
                   : 'Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'
@@ -1119,7 +1132,7 @@ function renderMfgBannerOnPlay(): string {
         </div>
         <div class="mfg-inline-actions">
           ${
-            !usingDlssFg
+            !manualOnly && !usingDlssFg
               ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
               : ''
           }
@@ -1136,13 +1149,15 @@ function renderMfgBannerOnPlay(): string {
       <div class="mfg-inline-info">
         <span class="dot warn"></span>
         <span>
-          <strong>Unlock Native DLSS Frame Generation</strong>
-          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.</span>
+          <strong>${manualOnly ? 'Optional DLSS runtimes' : 'Unlock Native DLSS Frame Generation'}</strong>
+          <span class="mfg-inline-sub">${manualOnly
+            ? 'This GTX does not support DLSS.'
+            : 'Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.'}</span>
         </span>
       </div>
       <div class="mfg-inline-actions">
         <button type="button" class="btn sm primary" data-action="install-dlss-fg">
-          ${icons.download}<span>Install &amp; Unlock</span>
+          ${icons.download}<span>${manualOnly ? 'Install' : 'Install &amp; Unlock'}</span>
         </button>
       </div>
     </div>`
@@ -1573,6 +1588,9 @@ function renderUpscalingCallout(): string {
   const nvidia = isNvidiaGpu()
   if (nvidia === undefined) return ''
   const stack = dlssFgStackState()
+  const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
+  const manualOnly = isKnownPascalWithoutPreset()
+  if (manualOnly && (!nvidia || !needsInstall)) return ''
 
   if (!nvidia) {
     return `
@@ -1589,13 +1607,14 @@ function renderUpscalingCallout(): string {
       </div>`
   }
 
-  const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
   return `
     <div class="callout" role="note">
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
+          ${manualOnly
+            ? 'Optional runtime files only. This GTX does not support DLSS.'
+            : '<strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.'}
         </p>
       </div>
       <div class="callout-actions">
@@ -1604,7 +1623,7 @@ function renderUpscalingCallout(): string {
             ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install DLSS FG + MFG</span></button>`
             : ''
         }
-        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
+        ${manualOnly ? '' : `<button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>`}
       </div>
     </div>`
 }
@@ -3267,6 +3286,7 @@ function applyBestPreset(): void {
     void applyPascalPreset('balanced')
     return
   }
+  if (isKnownPascalWithoutPreset()) return
   const nvidia = isNvidiaGpu()
   if (nvidia === undefined) return
   if (nvidia) {
