@@ -1,6 +1,28 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, Pascal shader fallback)
+## Latest checkpoint (2026-12-14, additional Pascal regression tests)
+
+Validated source revision 6734b2432fd6fa43a3d14565cacd609801a85c74:
+694 Windows GPU library tests passed (55 ignored) and the offline release
+check with diagnostics passed. This update adds tests only.
+
+- A separate GTX 1070 readback fixture kept five 64 KiB snapshots alive
+  before the first CPU landing, including an uncached fifth buffer. Every
+  byte and the delivery order matched; only four slots remained cached.
+- A local MIP fixture treats an unknown memory budget and a reported zero
+  as distinct cases. It verifies pending-drop accounting as the budget
+  returns, including the exact reserve boundary, without allocating GPU
+  memory to simulate pressure.
+- A pinned MeshEmu fixture compared individual draws with fixed groups of
+  7 and 22 across a table edge. Both matched the input-assembly counts
+  11136 and 51552, including empty slots. This does not enable batching,
+  establish title performance, or validate arbitrary producer inputs.
+
+Keep MeshEmu and Balanced as defaults, NoMesh separate and experimental.
+Do not start the title or its GUI launcher. No executable, installation,
+settings, or desktop shortcut was changed.
+
+## Previous checkpoint (2026-12-14, Pascal shader fallback)
 
 Validated source revision 78345c17c54ac60c8c3a9b61547b9b7114657f08:
 693 Windows GPU library tests passed (54 ignored), and the offline release
