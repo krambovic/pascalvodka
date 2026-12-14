@@ -173,6 +173,73 @@ fn replacement_waits_for_overlapping_writers_before_hashing_and_preserves_a_new_
     assert!(released(start + 48));
 }
 
+#[test]
+fn replacement_rescans_for_a_writer_inserted_during_the_first_drain() {
+    use std::sync::mpsc::{TryRecvError, sync_channel};
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    // Keep this test's bytes alive even if the bounded wait fails. Each
+    // simulated write is made under that generation's own landing lock.
+    let bytes = Arc::new(Mutex::new([0x55u8; 80]));
+    let start = bytes.lock().unwrap().as_mut_ptr() as usize;
+    created(start + 16, 16, true);
+    created(start + 64, 16, true);
+    let first = at(start + 16).unwrap();
+    let adjacent = at(start + 64).unwrap();
+    let first_landing = first.lock_alive();
+    let keep = bytes.clone();
+    let (done, completion) = sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        created(start, 64, true);
+        drop(keep);
+        let _ = done.send(());
+    });
+
+    // The first drain holds [16, 32), not the registry. Introduce a new
+    // writer in the replacement's free suffix after its initial scan.
+    wait_for_detach(&first);
+    assert!(at(start).is_none());
+    assert_eq!(completion.try_recv(), Err(TryRecvError::Empty));
+    // Bound insertion too: a regression reserving the entire replacement
+    // before waiting could otherwise block on the first landing forever.
+    let keep = bytes.clone();
+    let (inserted, insertion) = sync_channel(1);
+    let inserting = std::thread::spawn(move || {
+        created(start + 40, 16, true);
+        drop(keep);
+        let _ = inserted.send(());
+    });
+    insertion.recv_timeout(LIMIT).expect("free suffix stayed blocked");
+    inserting.join().unwrap();
+    let second = at(start + 40).unwrap();
+    let second_landing = second.lock_alive();
+    bytes.lock().unwrap()[16..32].fill(0x66);
+    drop(first_landing);
+
+    // A one-time snapshot of overlaps would miss this second drain.
+    wait_for_detach(&second);
+    assert!(at(start).is_none());
+    assert!(at(start + 40).is_none());
+    assert_eq!(completion.try_recv(), Err(TryRecvError::Empty));
+    assert!(Arc::ptr_eq(&at(start + 64).unwrap(), &adjacent));
+    bytes.lock().unwrap()[40..56].fill(0x77);
+    drop(second_landing);
+    completion.recv_timeout(LIMIT).expect("replacement did not finish");
+    worker.join().unwrap();
+
+    assert!(!*first.lock_alive());
+    assert!(!*second.lock_alive());
+    let live = of(start, 64).unwrap();
+    let mut expected = [0x55u8; 64];
+    expected[16..32].fill(0x66);
+    expected[40..56].fill(0x77);
+    let baseline = *blake3::hash(&expected).as_bytes();
+    assert_eq!(live.compare_seqlocked(|| Some(baseline)), Compared::Equal(baseline, 0));
+    assert!(Arc::ptr_eq(&at(start + 64).unwrap(), &adjacent));
+    assert!(released(start));
+    assert!(released(start + 64));
+}
+
 struct Guest(*mut [u8]);
 
 impl Guest {
