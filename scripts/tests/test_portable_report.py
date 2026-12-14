@@ -72,6 +72,56 @@ class ReportTest(unittest.TestCase):
         self.gui.write_bytes(self.gui.read_bytes() + b"changed")
         self.assertEqual(self.invoke(1, "--expected-sha256", *hashes)["hashes"], "mismatch")
 
+    def test_proxy_never_inspected_by_default(self):
+        proxy = self.root / "d3d12.dll"
+        expected = self.invoke(0)
+        self.assertNotIn("proxyHash", expected)
+        proxy.write_bytes(b"ignored")
+
+        def guard(method):
+            def checked(path, *args, **kwargs):
+                self.assertNotEqual(path, proxy)
+                return method(path, *args, **kwargs)
+            return checked
+
+        with patch.object(Path, "lstat", guard(Path.lstat)), patch.object(Path, "stat", guard(Path.stat)), \
+                patch.object(Path, "open", guard(Path.open)):
+            self.assertEqual(self.invoke(0), expected)
+
+    def test_opt_in_proxy_hash_distinguishes_same_size_bytes_without_a_stamp(self):
+        proxy = self.root / "d3d12.dll"
+        data = b"0" * 698879
+        proxy.write_bytes(data + b"A")
+        ref = hashlib.sha256(proxy.read_bytes()).hexdigest().upper()
+        opt = ["--expected-proxy-sha256", ref]
+        self.assertEqual(self.invoke(0, *opt)["proxyHash"], "match")
+        hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.core, self.gui)]
+        self.assertEqual(self.invoke(1, *opt, "--expected-sha256", *reversed(hashes))["hashes"], "mismatch")
+        proxy.write_bytes(data + b"B")
+        result = self.invoke(1, *opt, "--expected-sha256", *hashes)
+        self.assertEqual((result["proxyHash"], result["hashes"]), ("mismatch", "match"))
+
+    def test_requested_proxy_missing_invalid_or_redirected_is_unknown(self):
+        flag = "--expected-proxy-sha256"
+        with patch.object(Path, "lstat", side_effect=AssertionError):
+            for ref in ("", "Private", "g" * 64, "0" * 65):
+                self.assertEqual(self.invoke(2, flag, ref)["reason"], "invalid-sha256")
+        proxy = self.root / "d3d12.dll"
+        self.assertEqual(self.invoke(2, flag, "a" * 64)["proxyHash"], "unknown")
+        for size in (0, 129):
+            proxy.write_bytes(b"x" * size)
+            with patch.dict(MAIN.__globals__, LIMIT=128), patch.object(Path, "open", side_effect=AssertionError):
+                self.assertEqual(self.invoke(2, flag, "a" * 64)["reason"], "invalid-size")
+        original = Path.lstat
+
+        def redirected(path):
+            if path == proxy:
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return original(path)
+
+        with patch.object(Path, "lstat", redirected), patch.object(Path, "open", side_effect=AssertionError):
+            self.assertEqual(self.invoke(2, flag, "a" * 64)["reason"], "redirected")
+
     def test_bad_reference_arguments_never_echo_input(self):
         self.invoke(2, commit="Private")
         self.invoke(2, "--expected-sha256", "a" * 64, "Private")
@@ -103,14 +153,24 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(self.invoke(0)["pair"], "matching-stamps")
 
     def test_same_length_rewrite_during_read_with_restored_mtime(self):
-        target = self.gui
-        refs = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.core, target)]
+        refs = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.core, self.gui)]
+        self.check_rewrite(self.gui, "--expected-sha256", *refs)
+
+    def test_proxy_rewrite_during_read_with_restored_mtime(self):
+        proxy = self.root / "d3d12.dll"
+        proxy.write_bytes(b"proxy" * 12)
+        ref = hashlib.sha256(proxy.read_bytes()).hexdigest()
+        result = self.check_rewrite(proxy, "--expected-proxy-sha256", ref)
+        self.assertEqual(result["proxyHash"], "unknown")
+
+    def check_rewrite(self, target, *args):
+        initial = target.read_bytes()
         before = target.stat()
 
         class ChangingReader(io.FileIO):
             def read(self, size=-1):
                 chunk = super().read(size)
-                if chunk.startswith(b"MZgui"):
+                if self.tell() == 16 and chunk == initial[:16]:
                     with io.FileIO(target, "r+") as writer:
                         writer.seek(2)
                         writer.write(b"X")
@@ -123,10 +183,11 @@ class ReportTest(unittest.TestCase):
             return ChangingReader(path, "r") if path == target else original(path, *args, **kwargs)
 
         with patch.object(Path, "open", intercept), patch.dict(MAIN.__globals__, BLOCK=16):
-            result = self.invoke(2, "--expected-sha256", *refs)
+            result = self.invoke(2, *args)
         self.assertEqual(result["reason"], "changed")
         self.assertNotIn("launcher", result)
-        self.assertTrue(target.read_bytes().startswith(b"MZXui"))
+        self.assertEqual(target.read_bytes(), initial[:2] + b"X" + initial[3:])
+        return result
 
     def test_reject_size_before_open_and_reject_nomesh_marker(self):
         with patch.dict(MAIN.__globals__, LIMIT=8), patch.object(Path, "open", side_effect=AssertionError):

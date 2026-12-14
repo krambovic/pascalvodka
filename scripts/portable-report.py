@@ -3,6 +3,8 @@
 Run from a trusted checkout against a stationary, trusted local directory:
   python -I -B scripts/portable-report.py --root ABSOLUTE_FOLDER --expected-commit FULL_SHA
 Optionally add --expected-sha256 CORE_SHA256 LAUNCHER_SHA256 from a trusted build.
+Only --expected-proxy-sha256 HEX compares the adjacent d3d12.dll to that
+trusted digest (proxyHash in the report). It checks bytes, not DLL validity.
 Each file is read twice (128 MiB per file per pass). This tests consistency,
 not an atomic snapshot of the pair or protection against concurrent writers.
 Exit 0: stamps agree with the commit prefix and any supplied hashes match;
@@ -48,7 +50,7 @@ def checked_stat(path, directory=False):
     return item
 
 
-def snapshot(root):
+def snapshot(root, check_proxy):
     # Inspect components before children. No recursive scan, profile, cache
     # or manifest reads. These metadata checks are not a sandbox against races.
     if not root.is_absolute() or ".." in root.parts or root.anchor == "//":
@@ -64,7 +66,10 @@ def snapshot(root):
         pass
     else:
         raise Unknown("nomesh-marker")
-    return tuple(checked_stat(root / name) for name in ("vodka.exe", "vodka-launcher.exe"))
+    names = ("vodka.exe", "vodka-launcher.exe")
+    if check_proxy:
+        names += ("d3d12.dll",)
+    return tuple(checked_stat(root / name) for name in names)
 
 
 def blocks(stream, remaining):
@@ -78,7 +83,7 @@ def blocks(stream, remaining):
         raise Unknown("changed")
 
 
-def inspect_exe(path, before):
+def inspect_file(path, before, *, hash_only=False):
     digest = hashlib.sha256()
     stamp = None
     carry = b""
@@ -87,9 +92,11 @@ def inspect_exe(path, before):
         if not os.path.samestat(before, opened) or opened.st_size != before.st_size:
             raise Unknown("changed")
         for chunk in blocks(stream, before.st_size):
+            digest.update(chunk)
+            if hash_only:
+                continue
             if not carry and not chunk.startswith(b"MZ"):
                 raise Unknown("missing-mz")
-            digest.update(chunk)
             window = carry + chunk
             for match in STAMP.finditer(window):
                 found = match[1].decode("ascii")
@@ -97,12 +104,13 @@ def inspect_exe(path, before):
                     raise Unknown("conflicting-stamps")
                 stamp = found
             carry = window[-OVERLAP:]
-        if stamp is None:
-            raise Unknown("missing-stamp")
-        try:
-            datetime.strptime(stamp[13:], "%Y%m%d%H%M%S")
-        except ValueError:
-            raise Unknown("invalid-stamp") from None
+        if not hash_only:
+            if stamp is None:
+                raise Unknown("missing-stamp")
+            try:
+                datetime.strptime(stamp[13:], "%Y%m%d%H%M%S")
+            except ValueError:
+                raise Unknown("invalid-stamp") from None
 
         # Re-read the same handle: an in-place edit can retain size and mtime.
         # Detect inconsistent reads, not a change after the observation ends.
@@ -119,13 +127,18 @@ def report(args):
     if not re.fullmatch("[0-9a-fA-F]{40}", args.expected_commit):
         raise Unknown("invalid-commit")
     expected = args.expected_sha256
-    if expected and any(not re.fullmatch("[0-9a-fA-F]{64}", value) for value in expected):
+    proxy_ref = args.expected_proxy_sha256
+    check_proxy = proxy_ref is not None
+    references = (expected or []) + ([proxy_ref] if check_proxy else [])
+    if any(not re.fullmatch("[0-9a-fA-F]{64}", value) for value in references):
         raise Unknown("invalid-sha256")
     root = Path(args.root)
-    before = snapshot(root)
-    core = inspect_exe(root / "vodka.exe", before[0])
-    launcher = inspect_exe(root / "vodka-launcher.exe", before[1])
-    for old, new in zip(before, snapshot(root)):
+    before = snapshot(root, check_proxy)
+    core = inspect_file(root / "vodka.exe", before[0])
+    launcher = inspect_file(root / "vodka-launcher.exe", before[1])
+    if check_proxy:
+        proxy = inspect_file(root / "d3d12.dll", before[2], hash_only=True)
+    for old, new in zip(before, snapshot(root, check_proxy)):
         if (not os.path.samestat(old, new) or old.st_size != new.st_size
                 or old.st_mtime_ns != new.st_mtime_ns):
             raise Unknown("changed")
@@ -138,8 +151,11 @@ def report(args):
     if expected:
         actual = [core["sha256"], launcher["sha256"]]
         hashes = "match" if actual == [v.lower() for v in expected] else "mismatch"
-    return {"expectedCommit": commit, "core": core, "launcher": launcher,
-            "pair": "matching-stamps" if pair else "stamp-mismatch", "source": source, "hashes": hashes}
+    result = {"expectedCommit": commit, "core": core, "launcher": launcher,
+              "pair": "matching-stamps" if pair else "stamp-mismatch", "source": source, "hashes": hashes}
+    if check_proxy:
+        result["proxyHash"] = "match" if proxy["sha256"] == proxy_ref.lower() else "mismatch"
+    return result
 
 
 def main(argv=None):
@@ -147,12 +163,18 @@ def main(argv=None):
     parser.add_argument("--root", required=True)
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--expected-sha256", nargs=2, metavar=("CORE", "LAUNCHER"))
+    parser.add_argument("--expected-proxy-sha256", metavar="HEX")
+    args = None
     try:
-        result = report(parser.parse_args(argv))
-        code = 0 if result["source"] == "prefix-match" and result["hashes"] != "mismatch" else 1
+        args = parser.parse_args(argv)
+        result = report(args)
+        code = 0 if (result["source"] == "prefix-match" and result["hashes"] != "mismatch"
+                     and result.get("proxyHash") != "mismatch") else 1
     except (Unknown, OSError, ValueError, OverflowError) as exc:
         reason = str(exc) if isinstance(exc, Unknown) else "unavailable"
         result = {"pair": "unknown", "source": "unknown", "hashes": "not-checked", "reason": reason}
+        if args is not None and args.expected_proxy_sha256 is not None:
+            result["proxyHash"] = "unknown"
         code = 2
     print(json.dumps({"schema": 1, "scope": "build-stamps-and-hashes-only", **result}))
     return code
