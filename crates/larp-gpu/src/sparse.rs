@@ -409,6 +409,21 @@ impl Drop for Span {
     }
 }
 
+/// Reuse cleared the previous idle_at. An older notice for this same
+/// chunk can no longer unmap it; refresh only the tail, where this cannot
+/// move any other chunk past its deadline. The caller publishes the
+/// oldest notice again even when the tail was also the head.
+fn queue_idle(idle: &mut VecDeque<(u64, u64, u32)>, now: u64, id: u64, chunk: u32) -> u64 {
+    if let Some((at, buffer, index)) = idle.back_mut()
+        && (*buffer, *index) == (id, chunk)
+    {
+        *at = now;
+    } else {
+        idle.push_back((now, id, chunk));
+    }
+    idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US))
+}
+
 /// Chunks `first` to `last` of buffer `id` count a user less (under [`SPARSE`]'s lock). One
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
 /// stands idle from now.
@@ -424,10 +439,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
-            idle.push_back((now, id, c));
-            if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
-            }
+            NEXT_IDLE_US.store(queue_idle(idle, now, id, c), Ordering::Release);
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -655,7 +667,54 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs};
+    use super::{IDLE_US, TileRun, coalesce_runs, queue_idle};
+    use std::collections::{BTreeMap, VecDeque};
+
+    #[test]
+    fn idle_tail_reuse_does_not_accumulate_stale_notices_or_expire_early() {
+        let mut idle = VecDeque::new();
+        for at in 0..65_536 {
+            assert_eq!(queue_idle(&mut idle, at, 4, 17), at + IDLE_US);
+        }
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle.front(), Some(&(65_535, 4, 17)));
+        println!("idle notices for 65536 consecutive releases of one chunk: {}", idle.len());
+    }
+
+    #[test]
+    fn idle_tail_matches_append_only_unmaps_across_buffers_and_time_ties() {
+        let mut all = VecDeque::new();
+        let mut idle = VecDeque::new();
+        let mut latest = BTreeMap::new();
+        for (at, id, chunk) in [
+            (0, 1, 0), (3, 1, 0), (4, 1, 1), (5, 2, 1), (6, 2, 1),
+            (7, 1, 0), (7, 1, 0), (7, 2, 0), (7, 1, 1), (8, 2, 1),
+        ] {
+            all.push_back((at, id, chunk));
+            latest.insert((id, chunk), at);
+            assert_eq!(queue_idle(&mut idle, at, id, chunk), IDLE_US + at.min(3));
+        }
+        // One chunk has been taken again and is still in use.
+        latest.remove(&(1, 1));
+        let due = |queue: &VecDeque<(u64, u64, u32)>, now: u64| {
+            let mut active = latest.clone();
+            let mut unmaps = Vec::new();
+            for &(at, id, chunk) in queue {
+                if at + IDLE_US > now {
+                    break;
+                }
+                if active.get(&(id, chunk)) == Some(&at) {
+                    active.remove(&(id, chunk));
+                    unmaps.push((id, chunk));
+                }
+            }
+            unmaps
+        };
+        for now in IDLE_US - 1..=IDLE_US + 9 {
+            assert_eq!(due(&idle, now), due(&all, now));
+        }
+        assert_eq!(due(&idle, IDLE_US + 9), [(1, 0), (2, 0), (2, 1)]);
+    }
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {
