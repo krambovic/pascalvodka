@@ -76,6 +76,38 @@ fn staged_bgra8_unorm_region_leaves_the_other_texels_alone() {
 }
 
 #[test]
+fn staged_byte_color_regions_stay_within_their_copy_family() {
+    let (base, mut src) = shape();
+    let rgba = [27, 28, 29, 30, 31, 32];
+    let bgra = [87, 90, 91];
+    let other = [0, 71, 88, 89, 92, 93];
+    for format in other {
+        assert!(!(PlacedFootprint { format, ..base }).rgba8_2d());
+    }
+    for group in [&rgba[..], &bgra[..]] {
+        for &format in group {
+            let dst = PlacedFootprint { format, ..base };
+            assert!(dst.rgba8_2d());
+            let full = dst.host_rows().unwrap();
+            for source in rgba.into_iter().chain(bgra).chain(other) {
+                src.Format.0 = source as i32;
+                let (fp, plan) = dst.staged_rgba8_rows(&src, 0, Some(REGION)).unwrap();
+                if group.contains(&source) {
+                    assert_eq!((fp.format, plan), (format, [512, 12, 2, 272]));
+                } else {
+                    // Out of scope: retain the original layout, not a format conversion.
+                    assert_eq!((fp, plan), full);
+                }
+            }
+            src.Format.0 = format as i32;
+            src.SampleDesc.Count = 2;
+            assert_eq!(dst.staged_rgba8_rows(&src, 0, Some(REGION)), Some(full));
+            src.SampleDesc.Count = 1;
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires an isolated hardware D3D12 process with enhanced barriers"]
 fn staged_rgba8_partial_copy_preserves_earlier_rows_on_hardware() {
     use crate::host::wait_test_support::adapter_name;

@@ -1601,7 +1601,7 @@ fn read_back(
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
         return Ok(());
     }
-    // Limit the smaller footprint to staged RGBA8 copies. Snapshot the
+    // Limit the smaller footprint to staged RGBA8/BGRA8 copies. Snapshot the
     // source box once so the checked extents and the GPU copy cannot differ.
     let rgba8 = src.kind == 0 && dst.footprint.rgba8_2d();
     let region = if rgba8 && !source_box.is_null() {

@@ -701,8 +701,10 @@ impl PlacedFootprint {
         Some((host, [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)]))
     }
 
+    /// RGBA8 and BGRA8 have the same row size but are separate copy
+    /// families. The BGRA8 IDs skip BGRX8 (88) and XR bias (89).
     pub(crate) fn rgba8_2d(&self) -> bool {
-        self.depth == 1 && (27..=32).contains(&self.format)
+        self.depth == 1 && matches!(self.format, 27..=32 | 87 | 90 | 91)
     }
 
     /// The staging copy and the CPU landing must agree on the bytes the
@@ -717,7 +719,7 @@ impl PlacedFootprint {
     ) -> Option<(Self, [u64; 4])> {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         if !self.rgba8_2d() || src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            || !(27..=32).contains(&src.Format.0) || src.SampleDesc.Count != 1
+            || src.SampleDesc.Count != 1 || family(src.Format.0 as u32) != family(self.format)
         {
             return self.host_rows();
         }
