@@ -199,7 +199,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'pascalTuning',
     label: 'Pascal lighting and scheduling',
-    description: 'Use indirect light, skip distant shadow meshes, reserve 2 GiB for host RAM pressure and prepare MVFG during loading.',
+    description: 'Use indirect lighting and skip distant shadow meshes. Skip optional GPU buffer copies when less than 2 GiB of system RAM is free. Prepare MVFG during loading only if frame generation is on and MVFG is selected and available.',
     control: 'toggle',
   },
   {
