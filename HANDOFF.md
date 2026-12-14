@@ -1,6 +1,12 @@
 # GTX 1070 handoff · 2026-12-14
 
-## Latest checkpoint (2026-12-14, verify diagnostics and portable MeshEmu packaging)
+## Latest checkpoint (2026-12-14, clarify portable checks and stale shader overrides)
+
+- The offline portable report now rejects repeated target and expected-value options before reading the destination. This prevents a contradictory expected digest, commit or path from being silently replaced by the last argument. The report schema and normal single-option behavior are unchanged. The old CLI returned a false success in synthetic conflict cases; all 18 fixtures passed in Linux and Windows with the fix.
+- If the configured shader replacement directory is stale, both launcher preparation paths now retain the original cause and add the effective path plus Settings -> Advanced -> Shader Replacements Folder. One exact Windows CPU test exercised both paths without starting a process or creating a cache. GUI not opened.
+- Selected source: 721 library tests passed, zero failed, 66 ignored; offline release diagnostics check passed. Existing installation/configuration unchanged. No in-game FPS result.
+
+## Previous checkpoint (2026-12-14, verify diagnostics and portable MeshEmu packaging)
 
 - Frame CSV uses Rust-compatible half-up rounding when P95/P99 lands exactly between two sample indices. Two prior expected failures; six Python tests passed on Windows. The CSV schema and FPS calculation are unchanged.
 - Launcher diagnostics preserve the complete direct DXGI exit status for device removed/hung. One exact CPU harness checks both status codes. The GUI was not opened.
