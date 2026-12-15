@@ -6,6 +6,16 @@ use super::*;
 #[test]
 #[ignore = "requires an isolated D3D12 process; use --exact --nocapture --test-threads=1"]
 fn shows_only_publishes_previously_uploaded_levels() {
+    run_shows(false);
+}
+
+#[test]
+#[ignore = "requires an isolated D3D12 device and late submissions"]
+fn ready_shows_publish_on_the_late_graphics_path() {
+    run_shows(true);
+}
+
+fn run_shows(late: bool) {
     use crate::host::{offline_host, submissions, wait_test_support::adapter_name};
     use std::time::Instant;
 
@@ -44,6 +54,14 @@ fn shows_only_publishes_previously_uploaded_levels() {
     assert_eq!(uploads.len(), fixtures.len());
     assert_eq!(shows.len(), fixtures.len());
     assert!(shows.iter().all(|op| matches!(op, Op::Shows { .. })));
+    assert!(!ready_shows(&[]));
+    assert!(!ready_shows(&uploads));
+    assert!(!ready_shows(&shows));
+    let shape = crate::texevents::handle_shape(&desc, 0).unwrap();
+    let absent = Hosted::for_loaded(&shape).unwrap();
+    // An attempted publication after a failed creation also sets ready.
+    absent.set_sent(1);
+    assert!(!ready_shows(&[Op::Shows { handle: fixtures[0].0, hosted: absent }]));
     let submit = || {
         let list = host.new_list().unwrap();
         // Keep a closed graphics list as an explicit end-of-submission fence
@@ -52,7 +70,11 @@ fn shows_only_publishes_previously_uploaded_levels() {
         list.close();
         let before = submissions().0;
         let start = Instant::now();
-        host.execute(&[&list]);
+        if late {
+            crate::host::wait_test_support::submit_mip_batch(host, &list);
+        } else {
+            host.execute(&[&list]);
+        }
         let ns = start.elapsed().as_nanos();
         list.release();
         assert_eq!(submissions(), (before + 1, before + 1));
@@ -75,31 +97,44 @@ fn shows_only_publishes_previously_uploaded_levels() {
     queue(uploads);
     submit();
     check(false);
+    assert!(ready_shows(&shows));
+    let mut mixed = vec![Op::Shows { handle: fixtures[0].0, hosted: fixtures[0].1.clone() }];
+    mixed.push(Op::Copy { from: fixtures[0].1.clone(), into: fixtures[1].1.clone(), subresources: vec![(0, 0)] });
+    assert!(!ready_shows(&mixed));
+    drop(mixed);
     queue(shows);
     submit();
     check(true);
-
-    // Repeated references stress the per-op allocation separately from the
-    // number of distinct resources. 63/64 straddle prepare_burst's threshold.
-    for count in [0, 1, 63, 64, 4096] {
-        let mut samples = Vec::new();
-        for round in 0..105 {
-            queue(fixtures.iter().cycle().take(count).map(|(handle, hosted, _)| Op::Shows {
-                handle: *handle,
-                hosted: hosted.clone(),
-            }));
-            let ns = submit();
-            if round >= 5 {
-                samples.push(ns);
+    if late {
+        queue(fixtures.iter().cycle().take(4096).map(|(handle, hosted, _)| Op::Shows {
+            handle: *handle,
+            hosted: hosted.clone(),
+        }));
+        submit();
+        check(true);
+    } else {
+        // Repeated references stress the per-op allocation separately from the
+        // number of distinct resources. 63/64 straddle prepare_burst's threshold.
+        for count in [0, 1, 63, 64, 4096] {
+            let mut samples = Vec::new();
+            for round in 0..105 {
+                queue(fixtures.iter().cycle().take(count).map(|(handle, hosted, _)| Op::Shows {
+                    handle: *handle,
+                    hosted: hosted.clone(),
+                }));
+                let ns = submit();
+                if round >= 5 {
+                    samples.push(ns);
+                }
             }
+            samples.sort_unstable();
+            eprintln!(
+                "Shows-only count={count} n=100 sync p50/p95/p99 ns={}/{}/{}",
+                samples[49], samples[94], samples[98]
+            );
         }
-        samples.sort_unstable();
-        eprintln!(
-            "Shows-only count={count} n=100 sync p50/p95/p99 ns={}/{}/{}",
-            samples[49], samples[94], samples[98]
-        );
+        check(true);
     }
-    check(true);
     for (handle, _, _) in fixtures {
         field_names(handle, false);
         assert!(!is_loaded(handle));

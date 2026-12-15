@@ -524,21 +524,31 @@ mod copy_span_tests {
     }
 }
 
+// Timed mode only: nonempty drains, lists avoided, handles published by them.
+static MIP_DRAINS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
+    let timed = crate::cardzones::times();
+    if timed {
+        let [drains, avoided, handles] = MIP_DRAINS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        if drains != 0 {
+            tracing::info!(drains, avoided, handles, "mip drains, empty lists avoided and their ready handles this interval");
+        }
+    }
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    if (!timed && !tracing::enabled!(tracing::Level::DEBUG)) || (c.iter().all(|&v| v == 0) && waits == [0, 0]) {
         return;
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    tracing::debug!(
+    let summary = format!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
@@ -555,6 +565,11 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[0]),
         n(waits[1]),
     );
+    if timed {
+        tracing::info!("{summary}");
+    } else {
+        tracing::debug!("{summary}");
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -7694,15 +7709,15 @@ fn coalesce_sends() -> bool {
 #[derive(Default)]
 struct PreludeSends {
     lists: Vec<Option<ID3D12CommandList>>,
-    /// Loaded mip handles whose upload was deferred in `lists`; notified via
-    /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
+    /// Handles awaiting publication after ExecuteCommandLists. Even when
+    /// every level was uploaded earlier, keep the same publication point.
     mips_sent: Vec<u64>,
     heap_scatter: Option<&'static HeapScatter>,
 }
 
 impl PreludeSends {
-    fn is_empty(&self) -> bool {
-        self.lists.is_empty()
+    fn pending(&self) -> bool {
+        !self.lists.is_empty() || !self.mips_sent.is_empty()
     }
 
     fn push(&mut self, list: ID3D12CommandList) {
@@ -8840,6 +8855,32 @@ impl Host {
         }
     }
 
+    fn publish_mips(
+        number: u64,
+        shows: &[(u64, std::sync::Arc<crate::texevents::Hosted>)],
+        coalesce: Option<&mut PreludeSends>,
+    ) -> Vec<u64> {
+        for (_, hosted) in shows {
+            hosted.set_sent(number);
+        }
+        crate::texevents::handles_sent(shows);
+        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        if let Some(batch) = coalesce {
+            batch.mips_sent.extend_from_slice(&handles);
+        } else {
+            crate::mips::sent(&handles);
+        }
+        handles
+    }
+
+    fn remake_mip_slots(handles: &[u64]) {
+        let slots = crate::texevents::slots_showing_batch(handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+    }
+
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
     /// one list makes their queued uploads and card copies in the order
     /// they were queued, each texture moved to the copy state it needs
@@ -8864,6 +8905,29 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
+        static READY_SHOWS: OnceLock<bool> = OnceLock::new();
+        let ready_only = crate::mips::ready_shows(&ops)
+            && crate::perf_flags::env_bool(&READY_SHOWS, "LARP_MIP_READY_SHOWS", "publish drained mip handles without an empty list");
+        if crate::cardzones::times() {
+            MIP_DRAINS[0].fetch_add(1, Ordering::Relaxed);
+            if ready_only {
+                MIP_DRAINS[1].fetch_add(1, Ordering::Relaxed);
+                MIP_DRAINS[2].fetch_add(ops.len() as u64, Ordering::Relaxed);
+            }
+        }
+        if ready_only {
+            // The full drain would record no copies or state transitions.
+            // Preserve queue ordering, duplicate handles and deferred reads.
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+            let shows: Vec<_> = ops.into_iter().map(|op| {
+                let Op::Shows { handle, hosted } = op else { unreachable!() };
+                (handle, hosted)
+            }).collect();
+            let handles = Self::publish_mips(number, &shows, coalesce);
+            drop(shows);
+            Self::remake_mip_slots(&handles);
+            return;
+        }
         crate::mips::prepare_burst(&ops);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -9115,18 +9179,7 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (_, hosted) in &shows {
-            hosted.set_sent(number);
-        }
-        crate::texevents::handles_sent(&shows);
-        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
-        // Publish the card reads only after ExecuteCommandLists, including
-        // when this prelude is coalesced with a later graphics submission.
-        if let Some(batch) = coalesce.as_deref_mut() {
-            batch.mips_sent.extend_from_slice(&handles);
-        } else {
-            crate::mips::sent(&handles);
-        }
+        let handles = Self::publish_mips(number, &shows, coalesce);
         if ahead {
             self.card_sent(crate::queues::GRAPHICS);
         } else {
@@ -9146,11 +9199,7 @@ impl Host {
         drop(seen);
         drop(ops);
         drop(shows);
-        let slots = crate::texevents::slots_showing_batch(&handles);
-        crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-        }
+        Self::remake_mip_slots(&handles);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -9466,7 +9515,11 @@ impl Host {
     /// single `ExecuteCommandLists` batch (used when `card_before` needs to
     /// submit under `QUEUE_ORDER` behind earlier sends).
     fn flush_prelude_sends(&self, prelude: &mut PreludeSends) {
-        if prelude.is_empty() {
+        if prelude.lists.is_empty() {
+            // No list to flush if all levels were submitted earlier.
+            if prelude.pending() {
+                prelude.finish(self);
+            }
             return;
         }
         if prelude.heap_scatter.is_some() {
@@ -11673,7 +11726,7 @@ impl Host {
             lists.push(Some(check));
         }
         // The first graphics group signals after the prepended helper lists.
-        let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|prelude| !prelude.is_empty()) {
+        let defer_sends_signal = if prelude_sends.as_ref().is_some_and(PreludeSends::pending) {
             self.sends_made.swap(false, Ordering::Relaxed)
         } else {
             self.sends_signal(&mut submitted, late);
@@ -19267,6 +19320,24 @@ mod in_air_seqlock_tests {
 #[cfg(test)]
 mod prelude_sends_tests {
     use super::prepend_batch;
+
+    #[test]
+    fn pending_mips_alone_defer_the_send_signal() {
+        let mut batch = super::PreludeSends::default();
+        assert!(!batch.pending());
+        batch.mips_sent.extend([11, 11, 23]);
+        assert!(batch.pending());
+        let mut lists = vec![None];
+        let mut ends = [1];
+        batch.prepend_into(&mut lists, &mut ends);
+        assert_eq!(lists.len(), 1);
+        assert_eq!(ends, [1]);
+        assert_eq!(batch.mips_sent, [11, 11, 23]);
+        batch.mips_sent.clear();
+        assert!(!batch.pending());
+        batch.lists.push(None);
+        assert!(batch.pending());
+    }
 
     #[test]
     fn prepend_batch_preserves_order_and_shifts_group_ends() {

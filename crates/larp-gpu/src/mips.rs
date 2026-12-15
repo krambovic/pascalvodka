@@ -664,6 +664,14 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
+/// Called under the submission lock. A previously drained texture starts
+/// and ends in its resting state. It may still need its first publication.
+/// A new, failed, or untransitioned resource must go through the full drain.
+pub(crate) fn ready_shows(ops: &[Op]) -> bool {
+    !ops.is_empty()
+        && ops.iter().all(|op| matches!(op, Op::Shows { hosted, .. } if hosted.ready() && hosted.made().is_some()))
+}
+
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {

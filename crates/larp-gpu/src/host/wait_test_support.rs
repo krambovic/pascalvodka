@@ -56,6 +56,23 @@ pub(crate) fn queue_state(host: &Host, queue: usize) -> QueueState {
     }
 }
 
+/// Exercise the late, non-owned graphics path without creating a swap chain.
+/// The caller owns the list and keeps it alive until the relay has landed it.
+pub(crate) fn submit_mip_batch(host: &Host, list: &HostList) {
+    assert!(late());
+    late_threads();
+    let before = host.sends_at.load(Ordering::Acquire);
+    let (submitted, sent) = host.submit(&[list], true, false, crate::queues::GRAPHICS, [0; 2], true, None).unwrap();
+    let mark = host.sends_at.load(Ordering::Acquire);
+    assert!(mark > before && mark <= sent.fence);
+    line().push_submission(sent, Vec::new(), Vec::new());
+    RELAY_MOVED.notify_one();
+    LINE_MOVED.notify_one();
+    drop(submitted);
+    settle_now(WHY_SYNC);
+    assert!(queue_state(host, crate::queues::GRAPHICS).completed >= mark);
+}
+
 pub(crate) fn adapter_name(host: &Host) -> String {
     let adapter = host
         .adapter
