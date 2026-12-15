@@ -9,13 +9,13 @@
 //! memory source is never served, and a decode that failed is never
 //! stored.
 //!
-//! Two files in `dstorage` of the cache: `data.bin`, records appended one
+//! Two files in a decoder-specific folder under `dstorage`: `data.bin`, records appended one
 //! after another (magic, path length, key, path, decoded bytes), and
 //! `index.bin`, one fixed record per entry (key, where its data record
 //! starts, its lengths, the decoded bytes' CRC-32, the record's own CRC-32),
 //! written after the data record. Both start with the store's identity: a
 //! magic and the BLAKE3 of the store's format, the BCPack decoder's source
-//! and tables, and this module's sources; another identity empties both.
+//! and tables. A change to that identity empties the selected pair only.
 //! At the start the index is read whole: a record whose CRC fails or that
 //! points past the data is ignored, a torn record at the end and data no
 //! record names (a run killed while writing) are cut off. A hit reads the
@@ -176,9 +176,17 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 30)
 }
 
-/// Keeps decoded results in `dir` (a folder of the cache) across runs. The
+/// The old lane decoder could succeed with different output at a fragment
+/// boundary. Keep its unversioned files intact for rollback. Never fall back
+/// to them if the new folder cannot be opened.
+fn decoder_dir(root: &Path, old_bc7: bool) -> PathBuf {
+    root.join(if old_bc7 { "bcpack-v2-old7" } else { "bcpack-v2" })
+}
+
+/// Keeps decoded results under `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
+    let dir = decoder_dir(&dir, larp_formats::bcpack::old_bc7_reading());
     let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
@@ -189,7 +197,7 @@ pub(crate) fn open(dir: PathBuf) {
         .name("dstorage store".into())
         .spawn(move || {
             let Some(store) = STORE.get() else { return };
-            match load(store, &dir) {
+            match std::fs::create_dir_all(&dir).and_then(|()| load(store, &dir)) {
                 Ok(files) => {
                     STATE.store(READY, Release);
                     write(store, files);
@@ -905,6 +913,31 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+    }
+
+    #[test]
+    fn corrected_lane_decoders_never_overwrite_the_legacy_store_or_each_other() {
+        let root = TempDir::new("decoder");
+        let normal = decoder_dir(&root.0, false);
+        let old7 = decoder_dir(&root.0, true);
+        assert_ne!(normal, old7);
+        for name in ["data.bin", "index.bin"] {
+            std::fs::write(root.0.join(name), b"pre-upgrade").unwrap();
+        }
+        for dir in [&normal, &old7] {
+            assert_eq!(dir.parent(), Some(root.0.as_path()));
+            std::fs::create_dir_all(dir).unwrap();
+            let store = Store::new(dir, 1 << 20);
+            let files = load(&store, dir).unwrap();
+            assert_eq!(files.data_end, HEADER);
+            assert_eq!(files.index_end, HEADER);
+        }
+        for name in ["data.bin", "index.bin"] {
+            assert_eq!(std::fs::read(root.0.join(name)).unwrap(), b"pre-upgrade");
+            for dir in [&normal, &old7] {
+                assert_eq!(std::fs::metadata(dir.join(name)).unwrap().len(), HEADER);
+            }
+        }
     }
 
     #[test]
