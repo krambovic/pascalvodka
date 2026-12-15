@@ -3207,6 +3207,9 @@ enum ReflectionSkip {
 }
 
 static REFLECTION_SKIPS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+// Resolved non-mirrored descriptors, including diagnostic scans and retries.
+// A lookup alone does not prove that a pass recorded or used the resource.
+static AMBIENT_STAGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn reflection_skip(reason: ReflectionSkip) {
     if crate::cardzones::times() {
@@ -3231,6 +3234,10 @@ fn report_reflection_skips() {
     use ReflectionSkip::*;
     if !crate::cardzones::times() {
         return;
+    }
+    let [transient, dense, sparse] = AMBIENT_STAGED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if transient | dense | sparse != 0 {
+        tracing::info!(transient, dense, sparse, "lighting: staged descriptor lookups including scans and retries");
     }
     let counts = [SkyPolicy, Layer, DisabledOrEmpty, NoImage, ImageMismatch, NoMatchingDepth, IncompatibleDepth, NotRecorded]
         .map(|reason| REFLECTION_SKIPS[reason as usize].swap(0, Ordering::Relaxed));
@@ -5653,11 +5660,49 @@ impl State {
         true
     }
 
+    fn ambient_table(&self, slot: u8, table: u64) -> Option<(&Built, Option<u32>)> {
+        let s = self.table_slots[1].get(usize::from(slot)).filter(|s| s.table == table)?;
+        let (built, index) = match s.described {
+            Described::Transient(_) => (s.built.as_ref(), None),
+            Described::Persistent(i) => (self.persistent_table(i)?, Some(i)),
+            _ => return None,
+        };
+        built.made.then_some((built, index))
+    }
+
+    /// A non-mirrored descriptor must still belong to this compute bind.
+    /// Capture its record and the persistent write count under the same
+    /// guard as stand(). Resolve resources only after releasing the guard.
+    fn ambient_staged(
+        &self,
+        (slot, table, offset): (u8, u64, u32),
+        list: u64,
+        heap: usize,
+        null: u32,
+        read: impl FnOnce() -> [u64; 4],
+    ) -> Option<(u32, [u64; 4])> {
+        let (built, index) = self.ambient_table(slot, table)?;
+        if built.part != self.part || built.list != list || built.heap != heap
+            || built.live == 0 || built.live != self.live.serial()
+            || offset & 7 != 0 || offset / 8 >= built.count
+        {
+            return None;
+        }
+        let word = *built.words.get((offset / 8) as usize)?;
+        if word == null || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
+            return None;
+        }
+        let _guard = index.and_then(crate::list::table_reading);
+        if built.writes != index.map_or(0, crate::tablefill::writes) {
+            return None;
+        }
+        Some((word, read()))
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything. Ported from
-    /// VIctory-Hydra's (commit 60d36c72): the reflections' role (`Miss`) is
-    /// left out, and the views are the host heap's mirrors of the title's
-    /// slots (`HostHeap::mirror`).
+    /// VIctory-Hydra's (commit 60d36c72). Use the host heap's mirrors or
+    /// the current compute table when a title slot has no direct mirror.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
@@ -5693,20 +5738,19 @@ impl State {
             // Past the host heap's end (NVIDIA cap) or not mirrored: the host
             // slot the stage's list for this table holds at the entry, built
             // at this bind ([`State::stand`]), with the title's record view.
-            let s = self.table_slots[1].get(usize::from(slot)).filter(|s| s.table == table)?;
-            let built: &Built = match s.described {
-                Described::Transient(_) => &s.built,
-                Described::Persistent(i) => self.persistent.get(&i)?,
-                _ => return None,
-            };
-            if !built.made {
-                return None;
+            let (word, record) = self.ambient_staged(
+                (slot, table, offset), list.id(), std::ptr::from_ref(heap) as usize,
+                host.title_null(), || crate::descriptor::record_words(handle),
+            )?;
+            let view = decoded_view(crate::descriptor::record_from_words(record))?;
+            if crate::cardzones::times() {
+                let storage = match self.table_slots[1][usize::from(slot)].described {
+                    Described::Persistent(i) if (i as usize) < PERSISTENT_FAST => 1,
+                    Described::Persistent(_) => 2,
+                    _ => 0,
+                };
+                AMBIENT_STAGED[storage].fetch_add(1, Ordering::Relaxed);
             }
-            let word = *built.words.get((offset / 8) as usize)?;
-            if word == host.title_null() || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
-                return None;
-            }
-            let view = crate::descriptor::view(handle)?;
             Some((view, word, host))
         };
         let resolve_slot = |kind, (slot, offset): (u8, u32)| {
@@ -7994,19 +8038,22 @@ impl State {
         }
     }
 
+    /// The non-allocating counterpart to built_mut for both storage classes.
+    #[inline]
+    fn persistent_table(&self, i: u32) -> Option<&Built> {
+        if (i as usize) < PERSISTENT_FAST {
+            self.persistent_fast.get(i as usize)?.as_deref()
+        } else {
+            self.persistent.get(&i).map(Box::as_ref)
+        }
+    }
+
     /// The list at `at`, which [`State::built_mut`] has made.
     #[inline]
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
             At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
-            At::Persistent(i) => {
-                let idx = i as usize;
-                if idx < PERSISTENT_FAST {
-                    self.persistent_fast[idx].as_deref().expect("built_mut created persistent_fast slot")
-                } else {
-                    &self.persistent[&i]
-                }
-            }
+            At::Persistent(i) => self.persistent_table(i).expect("built_mut created persistent table"),
         }
     }
 
@@ -9996,6 +10043,65 @@ mod tests {
         image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         image.Format = DXGI_FORMAT(42);
         assert_eq!(missing_reflection_input(Some(&image)), ReflectionSkip::ImageMismatch);
+    }
+
+    #[test]
+    fn ambient_fallback_sees_both_persistent_storage_classes() {
+        let mut state = Box::<State>::default();
+        state.table_slots[1].resize_with(2, SlotTable::default);
+        let slot = &mut state.table_slots[1][1];
+        slot.table = 0x2000;
+        slot.used = true;
+        for i in [PERSISTENT_FAST as u32, PERSISTENT_FAST as u32 - 1, 0] {
+            state.table_slots[1][1].described = Described::Persistent(i);
+            assert!(state.ambient_table(1, 0x2000).is_none());
+            let built = state.built_mut(true, At::Persistent(i));
+            built.made = true;
+            built.words.push(17 + i);
+            assert_eq!(state.ambient_table(1, 0x2000).map(|(b, _)| b.words[0]), Some(17 + i), "table {i}");
+            assert!(state.ambient_table(1, 0x2020).is_none());
+        }
+        state.clear();
+        assert!(state.ambient_table(1, 0x2000).is_none());
+    }
+
+    #[test]
+    fn ambient_staged_only_reads_a_current_live_compute_descriptor() {
+        for at in [At::Slot(1), At::Persistent(0), At::Persistent(255), At::Persistent(256)] {
+            let mut state = Box::<State>::default();
+            let live = state.live.begin();
+            state.table_slots[1].resize_with(2, SlotTable::default);
+            let slot = &mut state.table_slots[1][1];
+            slot.used = true;
+            slot.table = 0x2000;
+            slot.described = match at {
+                At::Slot(_) => Described::Transient(1),
+                At::Persistent(i) => Described::Persistent(i),
+            };
+            let built = state.built_mut(true, at);
+            built.made = true;
+            built.list = 11;
+            built.heap = 22;
+            built.live = live;
+            built.count = 3;
+            built.words.extend([77, larp_shader::emit::BYTES_IN_HEAP | 1, 311, 999]);
+            let entry = (1, 0x2000, 16);
+            let miss = || panic!("stale or unusable table read a descriptor");
+            assert_eq!(state.ambient_staged(entry, 11, 22, 77, || [4; 4]), Some((311, [4; 4])));
+            for offset in [0, 8, 12, 24, u32::MAX] {
+                assert_eq!(state.ambient_staged((1, 0x2000, offset), 11, 22, 77, miss), None);
+            }
+            assert_eq!(state.ambient_staged(entry, 12, 22, 77, miss), None);
+            assert_eq!(state.ambient_staged(entry, 11, 23, 77, miss), None);
+            state.built_mut(true, at).writes = 1;
+            assert_eq!(state.ambient_staged(entry, 11, 22, 77, miss), None);
+            state.built_mut(true, at).writes = 0;
+            state.part += 1;
+            assert_eq!(state.ambient_staged(entry, 11, 22, 77, miss), None);
+            state.part -= 1;
+            state.live.end();
+            assert_eq!(state.ambient_staged(entry, 11, 22, 77, miss), None);
+        }
     }
 
     #[test]
