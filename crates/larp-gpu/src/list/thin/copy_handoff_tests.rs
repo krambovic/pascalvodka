@@ -104,7 +104,7 @@ fn copy_snapshot_precedes_the_close_tail() {
     drain(&rec, None);
     let backs = submitted(&[this]);
     assert!(!rec.back().is_null());
-    assert_eq!(backs, [rec.back()]);
+    assert_eq!(&backs[..], &[rec.back()]);
     assert_eq!(rec.handed.load(Acquire), 4);
     let (taken, order) = list::detach(&backs);
     assert_eq!(order, [0]);

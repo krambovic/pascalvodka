@@ -19,8 +19,14 @@ A truncated tail without its host line is not a window.
 Alternative: -Run N -FirstWindow I -WindowCount K takes K consecutive observed
 timing + host pairs, numbered from one within N. No MinDraws/Warmup/Seconds.
 The skipped prefix is checked too. If frame samples are present they must
-cover every pair through the selected end. An orphan or missing requested
-window fails. Silently missing whole pairs cannot be detected.
+cover every pair through the selected end. Raw ranks and adjacent changes
+must agree with the reported tenths of a millisecond (50 us tie tolerance).
+Exact hitchCoverage is none, incomplete, or complete. Optional threshold
+records only supply split timings when all intervals match. Without raw
+samples they also need all eight published ranks; conflicting or partial
+records leave rounded tails unavailable, not the base frame count.
+An orphan or missing requested window fails. Silently missing whole pairs
+cannot be detected.
 Ordinals do not establish scene, cache, clock or route alignment.
 
 Base FPS = total title frames / total seconds, not the inverse median. The
@@ -29,6 +35,12 @@ ordinary host log suffices. Pooled percentiles require complete intervals_us
 LARP_HITCH_MS=0 disables hitch logging; a separate diagnostic run at 1 ms
 can still have gaps. Do not mix it with clean timing in a performance claim.
 Draw and GPU summaries are last-second snapshots, not full-window workloads.
+
+Render/output retain the reported context limits, not per-frame sizes.
+upscalerContext is the observed context backend, not frame generation.
+firstDispatchRequest is optional DEBUG evidence from the chosen run up to
+the selected end; it may predate the measurement. Neither context creation
+nor a request proves a successful dispatch. effectiveUpscaler stays unknown.
 
 A final off snapshot can hide an earlier generation event in a sampled window.
 Zero observed positive windows is not independent proof of frame generation off.
@@ -164,6 +176,17 @@ if ($PSCmdlet.ParameterSetName -eq 'Compare') {
             $warnings += "$key differs or is not confirmed."
         }
     }
+    $ca = $a.PSObject.Properties['upscalerContext']
+    $cb = $b.PSObject.Properties['upscalerContext']
+    if (!$ca -or !$cb -or $ca.Value -isnot [string] -or $cb.Value -isnot [string] -or
+        $ca.Value -cnotin 'FSR', 'XeSS', 'DLSS' -or $ca.Value -cne $cb.Value) {
+        $warnings += 'Upscaler context differs, changed or is unknown. Render/output are context limits only.'
+    }
+    $ra = $a.PSObject.Properties['firstDispatchRequest']
+    $rb = $b.PSObject.Properties['firstDispatchRequest']
+    if ($ra -and $rb -and ($ra.Value -cne $rb.Value -or $ra.Value -ceq 'mixed')) {
+        $warnings += 'First dispatch requests differ or are ambiguous. A request may predate measurement and does not prove execution.'
+    }
     $oldEvidence = $a.PSObject.Properties['generationPositiveWindows']
     $newEvidence = $b.PSObject.Properties['generationPositiveWindows']
     if (!$oldEvidence -or !$newEvidence) {
@@ -197,9 +220,77 @@ Assert-Tag $Tag
 $path = Get-LocalPath $AnalyzeLog $false
 if ([IO.Path]::GetExtension($path) -ine '.log') { throw 'AnalyzeLog expects a .log file.' }
 
+function Test-ContextSizes([string]$InputSize, [string]$OutputSize) {
+    foreach ($n in (($InputSize + 'x' + $OutputSize) -split 'x')) {
+        if ([long]$n -gt [uint32]::MaxValue) { return $false }
+    }
+    return $true
+}
+
 function Get-Percentile([long[]]$Sorted, [double]$Fraction) {
     # Meter::intervals_line rounds positive half indices up.
     $Sorted[[int][Math]::Floor(($Sorted.Length - 1) * $Fraction + 0.5)] / 1000.0
+}
+
+function Test-SampleRanks([string]$Timing, [long[]]$Samples, [switch]$Rounded, [switch]$Paired) {
+    # Meter::intervals_line reports ranks from these same intervals and from
+    # their absolute adjacent changes. Keep the existing shortest-only form.
+    $ms = '([0-9]{1,7}\.[0-9])'
+    $shape = $record + 'times between presents over [0-9]+ frames: shortest ' + $ms +
+        ' ms(?:, median ' + $ms + ', 95th percentile ' + $ms + ', 99th ' + $ms + ', longest ' + $ms +
+        '; change from one to the next: median ' + $ms + ' ms, 95th percentile ' + $ms +
+        ', largest ' + $ms + ')?; total interval [0-9]+ us\z'
+    if ($Timing -cnotmatch $shape) { return $false }
+    $reported = $Matches
+    if ($Rounded -and !$Paired -and !$reported.ContainsKey(2)) { return $false }
+    $sorted = $Samples.Clone()
+    [Array]::Sort($sorted)
+    $expected = @($sorted[0])
+    if ($reported.ContainsKey(2)) {
+        $steps = [long[]]::new($Samples.Length - 1)
+        for ($i = 1; $i -lt $Samples.Length; $i++) {
+            $steps[$i - 1] = [Math]::Abs($Samples[$i] - $Samples[$i - 1])
+        }
+        [Array]::Sort($steps)
+        foreach ($q in 0.50, 0.95, 0.99) { $expected += [long](1000 * (Get-Percentile $sorted $q)) }
+        $expected += $sorted[-1]
+        foreach ($q in 0.50, 0.95) { $expected += [long](1000 * (Get-Percentile $steps $q)) }
+        $expected += $steps[-1]
+    }
+    # The log rounds to tenths of a millisecond. Allow both sides of a
+    # half-tenth tie instead of rounding the raw microseconds a second time.
+    for ($i = 0; $i -lt $expected.Count; $i++) {
+        $loggedUs = [long]($reported[$i + 1].Replace('.', '')) * 100L
+        $tolerance = 50
+        if ($Rounded) {
+            # Rounding commutes with ranking duration values. A difference
+            # of two rounded endpoints can shift a change rank by one tenth.
+            $tolerance = 0
+            if ($i -ge 5) { $tolerance = 100 }
+        }
+        if ([Math]::Abs($expected[$i] - $loggedUs) -gt $tolerance) { return $false }
+    }
+    return $true
+}
+
+function Test-HitchTiming($Pending, [long[]]$Rounded) {
+    $lower = $upper = 0L
+    $hasRaw = $Pending.ContainsKey('values')
+    for ($i = 0; $i -lt $Rounded.Length; $i++) {
+        $dt = $Rounded[$i]
+        # hitch_threshold_us is either disabled or at least one ms. dt_us
+        # saturates at u32::MAX before the producer rounds it to 0.1 ms.
+        $lo = [Math]::Max(1000L, $dt - 50L)
+        $hi = [Math]::Min(4294967295L, $dt + 50L)
+        if ($lo -gt $hi) { return $false }
+        if ($hasRaw -and ($Pending['values'][$i] -lt $lo -or $Pending['values'][$i] -gt $hi)) { return $false }
+        $lower += $lo
+        $upper += $hi
+    }
+    if ($Pending.us -lt $lower -or $Pending.us -gt $upper) { return $false }
+    # The producer formats both lines from the same durations. Check
+    # published ranks too: on an exact tie both records must agree.
+    Test-SampleRanks $Pending.hitchSummary $Rounded -Rounded -Paired:$hasRaw
 }
 
 # Locate the chosen session without reading a second log or holding its text in memory.
@@ -261,6 +352,8 @@ if ($PSBoundParameters.ContainsKey('CompanionStdout')) {
 $play = 0
 $active = $playCount -eq 0
 $render = $outputSize = $generation = 'unknown'
+$context = $windowContext = $firstRequest = 'unknown'
+$contextSeen = $requestSeen = $false
 $windowFgPositive = $false
 $fgPositiveWindows = 0
 $entered = $exact
@@ -269,6 +362,19 @@ $rawMode = $false
 # Only the emitted stderr target or its stripped spelling. UTC is not a frame clock.
 $origin = '\A(?:\[stderr\] +)?(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z +INFO +)?'
 $record = $origin + '(?:(?:larp_gpu::)?host: *)?'
+# dlss.rs logs the selected backend when it creates a FidelityFX context.
+# Its first dispatch request is DEBUG and precedes backend execution.
+$backend = '("(?:FSR|XeSS|DLSS)"|FSR|XeSS|DLSS)'
+$size = '((?:0|[1-9][0-9]{0,9})x(?:0|[1-9][0-9]{0,9}))'
+$number = '-?[0-9]{1,39}(?:\.[0-9]{1,50})?(?:[eE][+-]?[0-9]{1,3})?'
+$contextHead = $origin + '(?:larp_gpu::)?dlss: +upscaler: the title made its FidelityFX context\b'
+$contextLine = $contextHead + ' upscaler=' + $backend + ' flags=0x[0-9a-f]{1,8} hdr=(?:true|false)' +
+    ' depth_inverted=(?:true|false) auto_exposure=(?:true|false) max_render=' + $size + ' max_upscale=' + $size + '\z'
+$debugOrigin = $origin.Replace('INFO', 'DEBUG')
+$destroyed = $debugOrigin + '(?:larp_gpu::)?dlss: +upscaler: the title destroyed its FidelityFX context\z'
+$requestHead = $debugOrigin + "(?:larp_gpu::)?dlss: +upscaler: the title's first upscaler dispatch\b"
+$requestLine = $requestHead + " render=$size upscale=$size jitter=$number $number motion_scale=$number $number" +
+    " frame_ms=$number pre_exposure=$number" + ' reset=(?:true|false) exposure_given=(?:true|false) upscaler=' + $backend + '\z'
 $discarded = $elapsed = $frames = $shown = 0L
 $allShown = $true
 $rawCount = $roundedCount = 0L
@@ -280,6 +386,10 @@ $pending = @{}
 $hitches = [Collections.Generic.List[long]]::new()
 $prep = $wait = $totalPrep = $totalWait = 0.0
 $splitFrames = 0L
+$sawHitches = $false
+$detail = '[a-z][a-z0-9_]*=[0-9]{1,20}(?:\.[0-9]{1,2})?'
+$exactHitch = $record.Replace('INFO', 'WARN') + 'hitch: frame interval exceeded threshold dt_ms=([0-9]{1,7}\.[0-9])' +
+    "(?: $detail)* prep_ms=([0-9]{1,17}\.[0-9])(?: $detail)* gpu_wait_ms=([0-9]{1,17}\.[0-9])(?: $detail)*\z"
 
 $reader = [IO.File]::OpenText($path)
 try {
@@ -298,6 +408,23 @@ try {
         }
         if (!$active) { continue }
         $line = $line -replace '\x1b\[[0-9;]*[A-Za-z]', ''
+        if ($line.Contains('upscaler: the title')) {
+            if ($line -cmatch $contextHead -or $line -cmatch $destroyed) {
+                $context = 'unknown'
+                if ($line -cmatch $contextLine -and (Test-ContextSizes $Matches[2] $Matches[3])) {
+                    $context = $Matches[1].Trim([char]34)
+                }
+                if ($contextSeen -and $windowContext -cne $context) { $windowContext = 'mixed' }
+                else { $windowContext = $context }
+                $contextSeen = $true
+            } elseif ($line -cmatch $requestHead) {
+                if ($requestSeen) { $firstRequest = 'mixed' }
+                elseif ($line -cmatch $requestLine -and (Test-ContextSizes $Matches[1] $Matches[2])) {
+                    $firstRequest = $Matches[3].Trim([char]34) + ' ' + $Matches[1] + '->' + $Matches[2]
+                }
+                $requestSeen = $true
+            }
+        }
         if ($line -match '\bmax_render=(\d+x\d+)\s+max_upscale=(\d+x\d+)') {
             $render = $Matches[1]; $outputSize = $Matches[2]
         }
@@ -325,7 +452,22 @@ try {
             }
         }
         if ($line -match 'hitch: frame interval exceeded threshold\b') {
-            if ($line -match '\bdt_ms=(\d+(?:\.\d+)?)\b.*?\bprep_ms=(\d+(?:\.\d+)?)\b.*?\bgpu_wait_ms=(\d+(?:\.\d+)?)\b') {
+            if ($exact) {
+                # Zero is impossible at a positive threshold. Keep it as a
+                # marker so even a surplus malformed record vetoes the split.
+                if ($pending.Count -or [regex]::Matches($line, '\b(?:dt_ms|prep_ms|gpu_wait_ms)=').Count -ne 3 -or
+                    $line -cnotmatch $exactHitch) {
+                    $hitches.Add(0)
+                } elseif ([long]($Matches[2].Replace('.', '')) -gt 184467440737095520L -or
+                          [long]($Matches[3].Replace('.', '')) -gt 184467440737095520L) {
+                    # u64::MAX microseconds formatted as tenths of a ms.
+                    $hitches.Add(0)
+                } else {
+                    $hitches.Add([long]($Matches[1].Replace('.', '')) * 100L)
+                    $prep += [double]$Matches[2]
+                    $wait += [double]$Matches[3]
+                }
+            } elseif ($line -match '\bdt_ms=(\d+(?:\.\d+)?)\b.*?\bprep_ms=(\d+(?:\.\d+)?)\b.*?\bgpu_wait_ms=(\d+(?:\.\d+)?)\b') {
                 $hitches.Add([long](1000.0 * [double]$Matches[1]))
                 $prep += [double]$Matches[2]
                 $wait += [double]$Matches[3]
@@ -372,6 +514,10 @@ try {
                     $pending['countFrames'] -ne $n -or $pending['us'] -ne $us)) {
                     throw 'Frame sample mismatch in exact range.'
                 }
+                if ($pending['sample'] -and !(Test-SampleRanks $line $pending['values'])) {
+                    throw 'Frame sample rank mismatch in exact range.'
+                }
+                $pending.hitchSummary = $line
             }
             if ($pending['countFrames'] -ne $n -or $pending['us'] -ne $us) {
                 $pending.Remove('values')
@@ -393,6 +539,7 @@ try {
                 [double]$Matches[1] -gt [uint32]::MaxValue -or ![uint64]::TryParse($Matches[2], [ref]$countDraws)) {
                 if ($entered) { throw 'Malformed host headline interrupted a contiguous measurement.' }
                 $windowFgPositive = $generation -notin 'off', 'unknown'
+                $windowContext = $context
                 $pending = @{}
                 $hitches.Clear()
                 $prep = $wait = 0.0
@@ -421,7 +568,7 @@ try {
                     $draws.Add($d)
                     if ($windowFgPositive) { $fgPositiveWindows++ }
                     if ($headline -cmatch '(?:^|\s)([0-9]{1,20}(?:\.[0-9])?) ms on the GPU\b') { $gpu.Add([double]$Matches[1]) }
-                    foreach ($entry in @{render=$render; output=$outputSize; generation=$generation}.GetEnumerator()) {
+                    foreach ($entry in @{render=$render; output=$outputSize; generation=$generation; upscalerContext=$windowContext}.GetEnumerator()) {
                         if (!$selected.ContainsKey($entry.Key)) { $selected[$entry.Key] = $entry.Value }
                         elseif ($selected[$entry.Key] -ne $entry.Value) { $selected[$entry.Key] = 'mixed' }
                     }
@@ -432,6 +579,10 @@ try {
                     # records are never extrapolated to all frames or added twice.
                     $haveHitches = $hitches.Count -eq $n -and !$hitches.Contains(0) -and
                         [Math]::Abs(($hitches | Measure-Object -Sum).Sum - $us) -le 50.0 * $n
+                    if ($exact -and $hitches.Count) {
+                        $sawHitches = $true
+                        if ($haveHitches) { $haveHitches = Test-HitchTiming $pending ($hitches.ToArray()) }
+                    }
                     if ($haveHitches) {
                         $splitFrames += $n
                         $totalPrep += $prep
@@ -448,6 +599,7 @@ try {
                 }
             }
             $windowFgPositive = $generation -notin 'off', 'unknown'
+            $windowContext = $context
             $pending = @{}
             $hitches.Clear()
             $prep = $wait = 0.0
@@ -491,6 +643,9 @@ $result = [ordered]@{
     frames = $frames
     render = $selected.render
     output = $selected.output
+    upscalerContext = $selected.upscalerContext
+    firstDispatchRequest = $firstRequest
+    effectiveUpscaler = 'unknown'
     generation = $selected.generation
     generationPositiveWindows = $fgPositiveWindows
     baseFps = [Math]::Round(1e6 * $frames / $elapsed, 2)
@@ -510,6 +665,11 @@ $result = [ordered]@{
     draws = [Math]::Round($snapshot.Average, 2)
     drawsMin = $snapshot.Minimum
     drawsMax = $snapshot.Maximum
+}
+if ($exact) {
+    $result['hitchCoverage'] = 'none'
+    if ($splitFrames -eq $frames) { $result['hitchCoverage'] = 'complete' }
+    elseif ($sawHitches) { $result['hitchCoverage'] = 'incomplete' }
 }
 if ($null -ne $companionStartup) {
     $result['startupGeneration'] = $companionStartup

@@ -113,6 +113,40 @@ COLOR = re.compile(r"\x1b\[[0-9;]*m")
 LAUNCHER_COPY = re.compile(r"\[(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\] \[(?:launcher|stdout|stderr)\] ")
 
 
+
+METER_MS = r"([0-9]{1,7}\.[0-9])"
+METER_RANKS = re.compile(
+    rf"times between presents over [0-9]+ frames: shortest {METER_MS} ms"
+    rf"(?:, median {METER_MS}, 95th percentile {METER_MS}, 99th {METER_MS}, "
+    rf"longest {METER_MS}; change from one to the next: median {METER_MS} ms, "
+    rf"95th percentile {METER_MS}, largest {METER_MS})?; total interval [0-9]+ us$"
+)
+
+
+def meter_sample_matches(line, samples):
+    # Old summary-only spellings do not publish ranks we can cross-check.
+    if not re.search(r" frames: shortest\b", line):
+        return True
+    match = METER_RANKS.search(line.rstrip("\r\n"))
+    if not match:
+        return False
+
+    def rank(values, pct):
+        # Rust's positive rounding of (len - 1) * pct / 100.
+        return values[((len(values) - 1) * pct + 50) // 100]
+
+    expected = [min(samples)]
+    if match[2] is not None:
+        if len(samples) < 2:
+            return False
+        times = sorted(samples)
+        changes = sorted(abs(b - a) for a, b in zip(samples, samples[1:]))
+        expected.extend([rank(times, 50), rank(times, 95), rank(times, 99), times[-1],
+                         rank(changes, 50), rank(changes, 95), changes[-1]])
+    return all(abs(us - 100 * int(text.replace(".", ""))) <= 50
+               for us, text in zip(expected, match.groups()))
+
+
 def parse(lines, min_draws):
     rows = {}
     run = 0
@@ -177,8 +211,12 @@ def parse(lines, min_draws):
                 pending.pop("intervals", None)
                 pending.pop("timing", None)
             else:
-                if timing != pending.get("timing"):
+                samples = pending.get("intervals")
+                if timing != pending.get("timing") or (
+                    samples and not meter_sample_matches(line, samples)
+                ):
                     pending.pop("intervals", None)
+                    pending.pop("shown", None)
                 pending["timing"] = timing
         host = HOST.search(line)
         if host and any(marker in host[1] for marker in (" fps,", "ms/frame", "draws/frame")):

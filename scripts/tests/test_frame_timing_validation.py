@@ -108,6 +108,36 @@ class TimingValidationTest(unittest.TestCase):
                 self.assertNotIn("shown_fps", row)
                 self.assertEqual(row["base_fps"], 10)
 
+
+    def test_native_ranks_and_adjacent_steps_gate_only_raw_dependent_fields(self):
+        flat = [50000] * 100
+        peak = [10000, 10000, 90000, 90000] + [50000] * 96
+        reordered = [10000, 10000] + [50000] * 96 + [90000, 90000]
+        head = "times between presents over 100 frames: "
+        tail = "; total interval 5000000 us"
+        equal = (head + "shortest 50.0 ms, median 50.0, 95th percentile 50.0, 99th 50.0, "
+                 "longest 50.0; change from one to the next: median 0.0 ms, 95th percentile 0.0, largest 0.0" + tail)
+        uneven = (head + "shortest 10.0 ms, median 50.0, 95th percentile 50.0, 99th 90.0, "
+                  "longest 90.0; change from one to the next: median 0.0 ms, 95th percentile 0.0, largest 80.0" + tail)
+        def run(samples, record):
+            return summary("frame sample shown=100 pso_wait_us=1000 intervals_us=" + str(samples), record)
+
+        self.assertEqual(run(flat, equal)["low_1pct_fps"], 20)
+        self.assertEqual(run(peak, uneven)["low_1pct_fps"], 11.11)
+        for samples, record in ((flat, uneven), (peak, equal), (reordered, uneven),
+                                (flat, equal.replace(", 99th 50.0", ""))):
+            row = run(samples, record)
+            self.assertEqual((row["base_fps"], row["timed_windows"], row["raw_windows"]), (20, 1, 0))
+            for key in ("p99_ms", "shown_fps", "low_1pct_fps", "pso_worker_ms_per_frame"):
+                self.assertIsNone(row.get(key), key)
+
+    def test_shortest_only_rounding_ties(self):
+        for value in (49950, 50050, 49949, 50051):
+            row = summary(f"frame sample intervals_us=[{value}, {value}]",
+                          f"times between presents over 2 frames: shortest 50.0 ms; total interval {2 * value} us")
+            self.assertEqual(row["raw_windows"], int(abs(value - 50000) <= 50))
+            self.assertEqual(row["timed_windows"], 1)
+
     def test_legacy_sample_without_summary_still_works(self):
         row = summary(RAW, "times between presents over 2 frames: median 100.0 ms")
         self.assertEqual((row["base_fps"], row["shown_fps"], row["p50_ms"]), (10, 10, 100))

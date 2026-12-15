@@ -77,7 +77,7 @@ const LOADING: u8 = 1;
 const READY: u8 = 2;
 const FAILED: u8 = 3;
 static STATE: AtomicU8 = AtomicU8::new(OFF);
-/// Cleared when a write fails or the cap is reached: nothing more is stored.
+/// Cleared on startup or write failure. FULL separately blocks new copies at the cap.
 static WRITING: AtomicBool = AtomicBool::new(true);
 static FULL: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
@@ -146,6 +146,21 @@ impl Store {
             wake: Condvar::new(),
         }
     }
+
+    fn stop_writing(&self) {
+        // Serialize closure with put's last check. Drop queued payloads off-lock.
+        let discarded = {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            WRITING.store(false, Release);
+            std::mem::take(&mut *queue)
+        };
+        drop(discarded);
+    }
+
+    fn fail_startup(&self) {
+        self.stop_writing();
+        STATE.store(FAILED, Release);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,24 +207,24 @@ pub(crate) fn open(dir: PathBuf) {
     if STORE.set(store).is_err() {
         return;
     }
+    let Some(store) = STORE.get() else { return };
     STATE.store(LOADING, Release);
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
-            let Some(store) = STORE.get() else { return };
             match std::fs::create_dir_all(&dir).and_then(|()| load(store, &dir)) {
                 Ok(files) => {
                     STATE.store(READY, Release);
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Release);
+                    store.fail_startup();
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Release);
+        store.fail_startup();
     }
 }
 
@@ -389,15 +404,17 @@ fn append_entry(
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
         return Ok(WriteOutcome::Oversized);
     };
-    let loc = Loc {
+    let mut loc = Loc {
         offset: files.data_end,
         path_len,
         len,
-        crc: zlib_rs::crc32::crc32(0, bytes),
+        crc: 0,
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
     }
+    // @hodenbaer (skuza-oss/vodka#2260): do not scan a payload we cannot store.
+    loc.crc = zlib_rs::crc32::crc32(0, bytes);
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
@@ -480,9 +497,7 @@ fn write(store: &Store, mut files: Files) {
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-                WRITING.store(false, Release);
-                queue.clear();
+                store.stop_writing();
                 return;
             }
         }
@@ -659,7 +674,10 @@ pub(crate) struct Kept(Vec<u8>);
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        PENDING.fetch_sub(self.0.len() as u64, Relaxed);
+        let n = self.0.len() as u64;
+        // Another producer may use the entire reservation as soon as it is returned.
+        drop(std::mem::take(&mut self.0));
+        PENDING.fetch_sub(n, Relaxed);
     }
 }
 
@@ -746,12 +764,22 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
+        let reserved = PENDING.fetch_update(Relaxed, Relaxed, |used| {
+            used.checked_add(n).filter(|&total| total <= QUEUE_BYTES)
+        });
+        if reserved.is_err() {
+            DROPPED.fetch_add(1, Relaxed);
+            return None;
+        }
+        // A failed copy for the optional disk cache must not lose the decoded destination.
+        let mut data = Vec::new();
+        if data.try_reserve_exact(bytes.len()).is_err() {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Kept(bytes.to_vec()))
+        data.extend_from_slice(bytes);
+        Some(Kept(data))
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
@@ -814,7 +842,7 @@ pub(crate) fn report() {
     tracing::debug!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
-         already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
+         already stored {}, not stored: queue or allocation limit {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
         take(&HITS),
         mb(take(&HIT_BYTES)),

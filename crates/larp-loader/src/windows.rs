@@ -218,9 +218,14 @@ fn map_dll(
     let Some(path) = title_dll_file(dirs.0, &name)? else {
         return Ok(());
     };
-    let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
-    let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    // Neither input buffer is needed while recursively mapping imports.
+    let image = {
+        let prepared = {
+            let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            prepare(&original).with_context(|| format!("preparing {}", path.display()))?
+        };
+        load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?
+    };
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())

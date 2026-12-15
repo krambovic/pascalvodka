@@ -442,8 +442,8 @@ struct Buffer {
 /// as zeros (`larp_hle` dstorage `into_destination`), and a buffer is read
 /// only once every byte of it has landed from requests that did not fail.
 /// The read's thread then neither zeroes nor faults pages in (14 ms in one
-/// frame of a trace, under the handles' lock). Off: zeroed bytes of their
-/// own, freed at the end, as before.
+/// frame of a trace, under the handles' lock). Larger reads or pool off:
+/// exact-size zeroed bytes, freed at the end.
 struct Memory {
     at: *mut u8,
     len: usize,
@@ -463,10 +463,11 @@ unsafe impl Sync for Memory {}
 const MEMORY_ALIGN: usize = 64;
 /// The smallest size class of the pool: 4 KiB.
 const POOL_MIN_SHIFT: u32 = 12;
-/// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
-const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
 const POOL_BYTES: usize = 128 << 20;
+/// Classes larger than the retention budget cannot be reused. Allocate
+/// those reads at their exact size through the existing non-pooled path.
+const POOL_CLASSES: usize = (POOL_BYTES.ilog2() - POOL_MIN_SHIFT + 1) as usize;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -4025,6 +4026,16 @@ mod read_pool_tests {
     }
 
     #[test]
+    fn only_classes_that_fit_the_idle_pool_are_reusable() {
+        assert_eq!(class_of(0), Some((0, 4096)));
+        let last = Some((POOL_CLASSES - 1, POOL_BYTES));
+        assert_eq!(class_of(POOL_BYTES - 1), last);
+        assert_eq!(class_of(POOL_BYTES), last);
+        assert_eq!(class_of(POOL_BYTES + 1), None);
+        assert_eq!(class_of(usize::MAX), None);
+    }
+
+    #[test]
     fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
         let mut pool = Pool::new();
         assert_eq!(pool.take(3, 32 << 10), None);
@@ -4039,8 +4050,10 @@ mod read_pool_tests {
         assert_eq!(pool.bytes, 0);
         // Past the cap, the caller frees the block.
         let big = POOL_BYTES / 2;
-        assert!(pool.give(15, big, 0x10_0000));
-        assert!(pool.give(15, big, 0x20_0000));
+        let (class, cap) = class_of(big).unwrap();
+        assert_eq!(cap, big);
+        assert!(pool.give(class, cap, 0x10_0000));
+        assert!(pool.give(class, cap, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
     }

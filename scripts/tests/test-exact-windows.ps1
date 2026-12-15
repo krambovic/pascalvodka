@@ -49,7 +49,7 @@ function Reject-Gap([string]$Id,[string[]]$Broken) {
     # Surplus complete pairs beyond the target must not cover a damaged pair.
     $path = Fixture $Id ($w1 + $Broken + $w2 + $w3 + $w4)
     foreach ($first in 1,3) {
-        Reject { & $Bench -AnalyzeLog $path -Run 1 -FirstWindow $first -WindowCount 2 -ReportDir $reports } $brokenReason "$Id/$first"
+        Reject { & $Bench -AnalyzeLog $path -Run 1 -FirstWindow $first -WindowCount 2 -ReportDir $reports -Tag a } $brokenReason "$Id/$first"
     }
 }
 $brokenReason = 'exact|orphan|malformed|missing|duplicate|out-of-order|mismatch|invalid|incomplete|unexpected'
@@ -224,6 +224,152 @@ try {
     Reject-Gap 'no-closing-bracket' @($w2[0].TrimEnd(']'),$w2[1],$w2[2])
     Reject-Gap 'bad-array-tail' @(($w2[0] + ' intervals_us=[1, 2]'),$w2[1],$w2[2])
     Reject-Gap 'bare-sample' @(($w2[0] -replace 'frame sample .*$', 'frame sample'),$w2[1],$w2[2])
+    # Same count and total can hide a completely different tail. Meter::intervals_line
+    # prints ranks from the same raw input, including absolute adjacent changes.
+    $uneven = @(10000,10000,90000,90000) + @(50000)*96
+    $reordered = @(10000,10000) + @(50000)*96 + @(90000,90000)
+    $raw = $w2[0] -creplace 'intervals_us=.*$', ('intervals_us=[' + ($uneven -join ', ') + ']')
+    $swapped = $w2[0] -creplace 'intervals_us=.*$', ('intervals_us=[' + ($reordered -join ', ') + ']')
+    $ranked = $w2[1].Replace('shortest 50.0','shortest 10.0').Replace('99th 50.0','99th 90.0').Replace('longest 50.0','longest 90.0').Replace('largest 0.0','largest 80.0')
+    $valid = Fixture 'valid-uneven' @($raw,$ranked,$w2[2])
+    $unevenReport = & $Bench -AnalyzeLog $valid -Run 1 -FirstWindow 1 -WindowCount 1
+    Check $unevenReport.p99ms 90 'valid uneven rank'
+    Check $unevenReport.onePercentLow 11.11 'valid uneven tail'
+    Reject-Gap 'different-tail' @($raw,$w2[1],$w2[2])
+    Reject-Gap 'hidden-tail' @($w2[0],$ranked,$w2[2])
+    Reject-Gap 'different-steps' @($swapped,$ranked,$w2[2])
+    $rankId = 0
+    foreach ($mark in 'shortest 50.0','median 50.0','95th percentile 50.0','99th 50.0','longest 50.0',
+                      'median 0.0','95th percentile 0.0','largest 0.0') {
+        $other = $mark.Substring(0,$mark.Length-1) + '1'
+        Reject-Gap "bad-rank-$rankId" @($w2[0],$w2[1].Replace($mark,$other),$w2[2])
+        $rankId++
+    }
+    Reject-Gap 'missing-rank' @($w2[0],$w2[1].Replace(', 99th 50.0',''),$w2[2])
+    $two = @(Window 2 20000 1 2)
+    $two[0] = $two[0].Replace('[20000, 20000]','[30000, 10000]')
+    $two[1] = $two[1].Replace('20.0','30.0').Replace('shortest 30.0','shortest 10.0').Replace('median 0.0','median 20.0').Replace('percentile 0.0','percentile 20.0').Replace('largest 0.0','largest 20.0')
+    $pair = Fixture 'upper-half' $two
+    Check (& $Bench -AnalyzeLog $pair -Run 1 -FirstWindow 1 -WindowCount 1).p50ms 30 'positive half index rounds up'
+    foreach ($us in 49950,50050) {
+        $tie = @(Window 100 $us 1 100)
+        $tie[1] = $w2[1].Replace('5000000 us',"$($us*100) us")
+        $tieLog = Fixture "tie-$us" $tie
+        Check (& $Bench -AnalyzeLog $tieLog -Run 1 -FirstWindow 1 -WindowCount 1).p99ms ($us / 1000.0) 'allow 50us formatting tie'
+    }
+    foreach ($us in 49949,50051) {
+        $outside = @(Window 100 $us 1 100)
+        $outside[1] = $w2[1].Replace('5000000 us',"$($us*100) us")
+        Reject-Gap "outside-$us" $outside
+    }
+    $abbrev = $w2[1] -creplace ' ms, median .*; total interval ', ' ms; total interval '
+    $shortRow = Fixture 'short-summary' @($w2[0],$abbrev,$w2[2])
+    Check (& $Bench -AnalyzeLog $shortRow -Run 1 -FirstWindow 1 -WindowCount 1).baseFps 20 'shortest-only form'
+    Reject-Gap 'shortest-only-conflict' @($raw,$abbrev,$w2[2])
+    # Optional threshold records can be sparse. They must not overrule the
+    # raw samples, fill a different tail or lend unsupported split timings.
+    function Hitches([long[]]$Us) {
+        foreach ($u in $Us) {
+            $ms = ($u / 1000.0).ToString('F1', [CultureInfo]::InvariantCulture)
+            "2026-12-14T10:00:05.000000Z  WARN larp_gpu::host: hitch: frame interval exceeded threshold dt_ms=$ms present_ms=1.5 dlssfg_ms=0.0 prep_ms=2.0 pre_prep_ms=0.0 gpu_wait_ms=3.0 draws=3000 making=0"
+        }
+    }
+    function Check-Hitches([string]$Id,[string[]]$Lines,[string]$Status,[string]$Coverage,$Tail) {
+        $p = Fixture "hitch-$Id" $Lines
+        $v = & $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1
+        Check $v.rawCoverage $Coverage "$Id tail authority"
+        Check $v.onePercentLow $Tail "$Id one-percent low"
+        Check $v.hitchCoverage $Status "$Id optional evidence"
+        if ($Status -eq 'complete') {
+            Check $v.prepMs 2 "$Id prep"
+            Check $v.gpuWaitMs 3 "$Id GPU wait"
+        } else {
+            Check $v.prepMs $null "$Id no prep"
+            Check $v.gpuWaitMs $null "$Id no GPU wait"
+        }
+        Check $v.baseFps 20 "$Id base remains valid"
+    }
+    $uniformH = @(Hitches (@(50000)*100))
+    $unevenH = @(Hitches $uneven)
+    $swappedH = @(Hitches $reordered)
+    $noRaw = @($ranked,$w2[2])
+    $withRaw = @($raw,$ranked,$w2[2])
+    Check-Hitches 'hidden' ($uniformH + $noRaw) incomplete incomplete $null
+    Check-Hitches 'good' ($unevenH + $noRaw) complete rounded-hitch 11.11
+    Check-Hitches 'absent' $noRaw none incomplete $null
+    Check-Hitches 'sparse' ($unevenH[0..98] + $noRaw) incomplete incomplete $null
+    Check-Hitches 'different' ($unevenH + $w2[1..2]) incomplete incomplete $null
+    Check-Hitches 'steps' ($swappedH + $noRaw) incomplete incomplete $null
+    Check-Hitches 'short-only' ($uniformH + @($abbrev,$w2[2])) incomplete incomplete $null
+    Check-Hitches 'with-raw' ($unevenH + $withRaw) complete full 11.11
+    Check-Hitches 'raw-sparse' ($unevenH[0..98] + $withRaw) incomplete full 11.11
+    Check-Hitches 'raw-hidden' ($uniformH + $withRaw) incomplete full 11.11
+    Check-Hitches 'raw-steps' ($swappedH + $withRaw) incomplete full 11.11
+    Check-Hitches 'post-summary' ($unevenH[0..98] + @($ranked,$unevenH[99],$w2[2])) incomplete incomplete $null
+    Check-Hitches 'post-sample' ($unevenH[0..98] + @($raw,$unevenH[99],$ranked,$w2[2])) incomplete full 11.11
+    $badH = @('dt_ms=500000000000000000000000000000.0','dt_ms=50.01','dt_ms=50.0 dt_ms=50.0','dt_ms=50.0 prep_ms=3.0','dt_ms=50.0 gpu_wait_ms=0.0','dt_ms=bad')
+    for ($i=0; $i -lt $badH.Count; $i++) {
+        $first = $uniformH[0].Replace('dt_ms=50.0',$badH[$i])
+        Check-Hitches "invalid-$i" (@($first) + $uniformH[1..99] + $w2) incomplete full 20
+    }
+    $hugeH = $uniformH[0].Replace('prep_ms=2.0','prep_ms=99999999999999999.0')
+    Check-Hitches 'impossible-prep' (@($hugeH) + $uniformH[1..99] + $w2) incomplete full 20
+    Check-Hitches 'extra' (@('hitch: frame interval exceeded threshold') + $uniformH + $w2) incomplete full 20
+    # A displayed duration has one rounded endpoint. A change has two.
+    # Raw [50049,50051] becomes [50.0,50.1], but its 2-us change is 0.0.
+    # Raw [50051,50149] becomes [50.1,50.1], but its 98-us change is 0.1.
+    foreach ($case in 'plus','minus') {
+        $pairH = @(Hitches @(50000,50100))
+        $pairT = 'host: times between presents over 2 frames: shortest 50.0 ms, median 50.1, 95th percentile 50.1, 99th 50.1, longest 50.1; change from one to the next: median 0.0 ms, 95th percentile 0.0, largest 0.0; total interval 100100 us'
+        if ($case -eq 'minus') {
+            $pairH = @(Hitches @(50100,50100))
+            $pairT = $pairT.Replace('50.0','50.1').Replace(' 0.0',' 0.1').Replace('100100 us','100200 us')
+        }
+        $p = Fixture "step-$case" ($pairH + @($pairT,$w2[2]))
+        Check (& $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1).hitchCoverage complete "$case 100-us step tolerance"
+        $p = Fixture "beyond-$case" ($pairH + @(($pairT -replace 'largest 0\.[01];','largest 0.3;'),$w2[2]))
+        Check (& $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1).hitchCoverage incomplete "$case over step tolerance"
+    }
+    # Even on a 50 us tie, both lines format the same duration in the same
+    # producer. Opposite displayed tenths cannot both be correct.
+    $tieRaw = @(Window 100 50050 1 100)
+    $tieRaw[1] = $w2[1].Replace('5000000 us','5005000 us')
+    $p = Fixture 'tie-same' ($uniformH + $tieRaw)
+    Check (& $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1).hitchCoverage complete '50 us same side'
+    $p = Fixture 'tie-opposite' (@(Hitches (@(50100)*100)) + $tieRaw)
+    $tc = & $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1
+    Check $tc.hitchCoverage incomplete '50 us inconsistent published side'
+    Check $tc.rawCoverage full 'untrusted optional records preserve raw data'
+    Check $tc.gpuWaitMs $null 'no inconsistent GPU wait'
+    $shortRaw = @($w2[0],$abbrev,$w2[2])
+    Check-Hitches 'short-with-raw' ($uniformH + $shortRaw) complete full 20
+    # Swapping these two lines preserves all rounded ranks, sums and counts.
+    # Per-index matching is mandatory if the raw intervals are available.
+    $edgeRaw = @(Window 2 50050 1 2)
+    $edgeRaw[0] = $edgeRaw[0].Replace('[50050, 50050]','[50049, 50051]')
+    $edgeRaw[1] = 'host: times between presents over 2 frames: shortest 50.0 ms, median 50.1, 95th percentile 50.1, 99th 50.1, longest 50.1; change from one to the next: median 0.0 ms, 95th percentile 0.0, largest 0.0; total interval 100100 us'
+    $p = Fixture 'edge-matched' (@(Hitches @(50000,50100)) + $edgeRaw)
+    Check (& $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1).hitchCoverage complete 'paired 49 us'
+    $p = Fixture 'edge-swapped' (@(Hitches @(50100,50000)) + $edgeRaw)
+    Check (& $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1).hitchCoverage incomplete 'unpaired 51 us'
+    $low = @(Window 2 1000 1 2 -Summary)
+    $p = Fixture 'below-threshold' (@(Hitches @(1000,1000)) + @($low[0].Replace('2000 us','1999 us'),$low[1]))
+    Check (& $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1).hitchCoverage incomplete 'below minimum logged duration'
+    $wrappedH = @($uniformH | ForEach-Object { "[stderr] $([char]27)[33m$_$([char]27)[0m" })
+    Check-Hitches 'native-stderr' ($wrappedH + $w2) complete full 20
+    Check-Hitches 'wrong-stream' (@("[stdout] $($uniformH[0])") + $uniformH[1..99] + $w2) incomplete full 20
+    $legacyH = Fixture 'legacy-unchanged' ($uniformH + $noRaw)
+    $legacyReport = & $Bench -AnalyzeLog $legacyH -MinDraws 0 -Seconds 0 -Warmup 0
+    Check $legacyReport.rawCoverage rounded-hitch 'elapsed mode unchanged'
+    Check $legacyReport.PSObject.Properties['hitchCoverage'] $null 'no new elapsed field'
+    $prefix = Fixture 'skip-hitches' ($swappedH + $noRaw + $unevenH + $noRaw)
+    $validLater = & $Bench -AnalyzeLog $prefix -Run 1 -FirstWindow 2 -WindowCount 1
+    Check $validLater.hitchCoverage complete 'unselected hitches are not evidence'
+    $partial = & $Bench -AnalyzeLog $prefix -Run 1 -FirstWindow 1 -WindowCount 2
+    Check $partial.hitchCoverage incomplete 'a later match cannot cover a conflict'
+    Check $partial.prepMs $null 'no partial split timing'
+    Check $partial.rawCoverage incomplete 'no partial tails'
+    Check $partial.baseFps 20 'both windows contribute to base'
     Check @(Get-ChildItem -LiteralPath $reports -File).Count 1 'failed exact analyses never publish'
     $b = & $Bench -AnalyzeLog $log -Tag b -MinDraws 0 -Warmup 0 -Seconds 1 -ReportDir $reports
     $c = & $Bench -AnalyzeLog $log -Tag c -Run 1 -FirstWindow 3 -WindowCount 2 -ReportDir $reports
@@ -231,7 +377,7 @@ try {
     Check $b.selectionMode 'elapsed' 'elapsed metadata'
     foreach ($k in 'firstWindow','windowCount','lastWindow') { Check $b.$k $null "$k inactive" }
     # A v1 report without selection fields is elapsed, not an implicit exact report.
-    $old = $b | Select-Object -Property * -ExcludeProperty selectionMode,firstWindow,lastWindow,windowCount
+    $old = $b | Select-Object -Property * -ExcludeProperty selectionMode,firstWindow,lastWindow,windowCount,upscalerContext,firstDispatchRequest,effectiveUpscaler
     function Save-SyntheticReport($Item, $Id) {
         $Item.tag = $Id
         $file = Join-Path $reports ('bench-202612141010101234567-' + [guid]::NewGuid().ToString('N') + "-$Id.json")
@@ -266,6 +412,93 @@ try {
     Check (($same.warnings -join ' ') -match 'selection mode|exact window range') $false 'no spurious selection warnings'
     Check $same.delta.baseFps 0 'identical replay'
     Check @(Get-ChildItem -LiteralPath $reports -File).Count 8 'compare never writes'
+    # A context label is not a successful dispatch. Render and output
+    # retain the old context maximum fields even for a smaller request.
+    $ct = '2026-12-14T10:00:00.000000Z  INFO larp_gpu::dlss: upscaler: the title made its FidelityFX context'
+    $flags = 'flags=0x1 hdr=true depth_inverted=false auto_exposure=false max_render=1120x624 max_upscale=1920x1080'
+    $fsr = "$ct upscaler=FSR $flags"
+    $xe = "$ct upscaler=`"XeSS`" $flags"
+    $dlss = "$ct upscaler=DLSS $flags"
+    $req = "2026-12-14T10:00:00.100000Z DEBUG larp_gpu::dlss: upscaler: the title's first upscaler dispatch render=1120x624 upscale=1920x1080 jitter=0 0 motion_scale=1120 624 frame_ms=50 pre_exposure=1 reset=false exposure_given=false upscaler=FSR"
+    $small = $req.Replace('1120x624','960x544')
+    function Context-Row([string]$Id,[string[]]$Events) {
+        $p = Fixture "context-$Id" ($meta + $Events + $w2)
+        & $Bench -AnalyzeLog $p -Run 1 -FirstWindow 1 -WindowCount 1
+    }
+    $f = Context-Row 'fsr' @($fsr,$req)
+    $xeRow = Context-Row 'xe' @($xe,$req.Replace('upscaler=FSR','upscaler=XeSS'))
+    $sm = Context-Row 'small' @($fsr,$small)
+    $flip = Context-Row 'flip' @($fsr,$xe,$fsr,$req)
+    $sameRow = Context-Row 'same' @("[stderr] $([char]27)[32m$fsr$([char]27)[0m",$fsr,$req)
+    Save-SyntheticReport $f 'e'
+    Save-SyntheticReport $xeRow 'f'
+    Save-SyntheticReport $sm 'g'
+    Save-SyntheticReport $flip 'h'
+    Save-SyntheticReport $sameRow 'i'
+    foreach ($pair in 'e,f','e,h','o,e') {
+        $comparison = & $Bench -Compare $pair -ReportDir $reports 3>$null
+        Check (($comparison.warnings -join ' ') -match 'upscaler context') $true "$pair advisory"
+    }
+    $sizes = & $Bench -Compare e,g -ReportDir $reports 3>$null
+    Check (($sizes.warnings -join ' ') -match 'dispatch request') $true 'different requested size'
+    Check $sizes.delta.baseFps 0 'warning leaves timings intact'
+    $equal = & $Bench -Compare e,i -ReportDir $reports 3>$null
+    Check $equal.warnings.Count 0 'identical native context and request'
+    Check $f.upscalerContext FSR 'native context'
+    Check $xeRow.upscalerContext XeSS 'quoted backend'
+    Check $flip.upscalerContext mixed 'switch within one window survives the final label'
+    Check $sm.render '1120x624' 'unchanged render limit'
+    Check $sm.output '1920x1080' 'unchanged output limit'
+    Check $sm.firstDispatchRequest 'FSR 960x544->1920x1080' 'separate request'
+    Check $sm.effectiveUpscaler unknown 'even a request does not prove execution'
+    $only = Context-Row 'only' @($dlss)
+    Check $only.upscalerContext DLSS 'DLSS context'
+    Check $only.firstDispatchRequest unknown 'missing debug evidence'
+    Check $only.effectiveUpscaler unknown 'context only'
+    $debugOnly = Context-Row 'debug' @($req)
+    Check $debugOnly.upscalerContext unknown 'no context inferred from a request'
+    Check $debugOnly.firstDispatchRequest 'FSR 1120x624->1920x1080' 'request without context'
+    $badContext = @("[stdout] $fsr","note: $xe",$fsr.Replace('gpu::dlss','gpu::fsr'),
+                    "$fsr upscaler=XeSS",$dlss.Replace('DLSS','FSR2'),$xe.Replace('XeSS','xess'),
+                    "upscaler=FSR $flags","XeSS frame generation: generating shown=2")
+    for ($i=0; $i -lt $badContext.Count; $i++) {
+        $badRow = Context-Row "foreign-$i" @($badContext[$i])
+        Check $badRow.upscalerContext unknown "no false context $i"
+        Check $badRow.baseFps 20 "no timing change $i"
+    }
+    $repeat = Context-Row 'duplicate' @($fsr,$req,$small)
+    Check $repeat.firstDispatchRequest mixed 'duplicate first request is ambiguous'
+    $discarded = Fixture 'context-ordinal' (@($fsr,$xe,$fsr) + $w2 + $w3)
+    Check (& $Bench -AnalyzeLog $discarded -Run 1 -FirstWindow 2 -WindowCount 1).upscalerContext FSR 'ignore a warmup-only switch'
+    Check (& $Bench -AnalyzeLog $discarded -Warmup 1 -Seconds 0).upscalerContext FSR 'elapsed warmup too'
+    $cross = Fixture 'context-cross' (@($fsr) + $w2 + @($xe) + $w3 + $w4)
+    Check (& $Bench -AnalyzeLog $cross -Run 1 -FirstWindow 2 -WindowCount 1).upscalerContext mixed 'change from inherited context'
+    Check (& $Bench -AnalyzeLog $cross -Run 1 -FirstWindow 3 -WindowCount 1).upscalerContext XeSS 'new stable window'
+    $twice = Fixture 'context-play' (@($start,$fsr,$req) + $w2 + @($end,$start,$xe) + $w3 + @($end))
+    $second = & $Bench -AnalyzeLog $twice -Run 2 -FirstWindow 1 -WindowCount 1
+    Check $second.upscalerContext XeSS 'Play isolated'
+    Check $second.firstDispatchRequest unknown 'no earlier first request leaks'
+    $destroy = '2026-12-14T10:00:00.500000Z DEBUG larp_gpu::dlss: upscaler: the title destroyed its FidelityFX context'
+    $gone = Fixture 'context-gone' (@($fsr) + $w2 + @($destroy) + $w3 + $w4)
+    Check (& $Bench -AnalyzeLog $gone -Run 1 -FirstWindow 2 -WindowCount 1).upscalerContext mixed 'context destroyed inside window'
+    Check (& $Bench -AnalyzeLog $gone -Run 1 -FirstWindow 3 -WindowCount 1).upscalerContext unknown 'no stale backend after destruction'
+    $quotedReq = $req.Replace('upscaler=FSR','upscaler="FSR"').Replace('jitter=0 0','jitter=-0.5 0.33333334')
+    $wrappedReq = Context-Row 'wrapped-request' @("[stderr] $([char]27)[34m$quotedReq$([char]27)[0m")
+    Check $wrappedReq.firstDispatchRequest 'FSR 1120x624->1920x1080' 'explicitly wrapped request'
+    $badReq = @("[stdout] $req","note: $req",$req.Replace('DEBUG','INFO'),"$req upscaler=FSR",
+                $req.Replace('1120x624','4294967296x624'),$req.Replace('jitter=0','jitter=bad'))
+    for ($i=0; $i -lt $badReq.Count; $i++) {
+        $ambiguous = Context-Row "wrong-request-$i" @($fsr,$badReq[$i])
+        Check $ambiguous.firstDispatchRequest unknown "no false request $i"
+        Check $ambiguous.upscalerContext FSR "invalid request does not override context $i"
+    }
+    $unbounded = Context-Row 'huge' @($fsr.Replace('1120x624','4294967296x624'))
+    Check $unbounded.upscalerContext unknown 'native context sizes are u32'
+    $late = Fixture 'context-late' (@($fsr) + $w2 + @($xe,$req) + $w3)
+    $early = & $Bench -AnalyzeLog $late -Run 1 -FirstWindow 1 -WindowCount 1
+    Check $early.firstDispatchRequest unknown 'request not borrowed from the future'
+    Check $early.upscalerContext FSR 'context not borrowed from the future'
+    Check @(Get-ChildItem -LiteralPath $reports -File).Count 13 'context comparisons do not write'
     foreach ($file in $inputs.Keys) { Check (Fingerprint $file) $inputs[$file] 'synthetic input unchanged' }
 } finally {
     # Delete only generated leaves in this unique fixture directory, no recursion.
@@ -273,7 +506,7 @@ try {
         if ((Test-Path -LiteralPath $dir) -and (Resolve-Path -LiteralPath $dir).ProviderPath -eq $dir -and
             $dir.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase)) {
             foreach ($file in Get-ChildItem -LiteralPath $dir -File) {
-                if (($dir -eq $reports -and $file.Name -cmatch '^bench-[0-9]{21}-[0-9a-f]{32}-[abcdoxyz]\.json$') -or
+                if (($dir -eq $reports -and $file.Name -cmatch '^bench-[0-9]{21}-[0-9a-f]{32}-[abcdefghioxyz]\.json$') -or
                     ($dir -eq $root -and $inputs.ContainsKey($file.FullName))) {
                     [IO.File]::Delete($file.FullName)
                 }

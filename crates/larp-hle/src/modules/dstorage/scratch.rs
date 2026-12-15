@@ -7,7 +7,7 @@ use std::thread::LocalKey;
 
 // Two retained buffers per worker. The compressed bytes must stay intact
 // while zlib writes the intermediate stream for a BCPack request.
-const RETAIN: usize = 1 << 20;
+pub(super) const RETAIN: usize = 1 << 20;
 thread_local! {
     static READ: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
     static PACKED: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };

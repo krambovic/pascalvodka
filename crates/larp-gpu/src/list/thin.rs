@@ -1072,7 +1072,7 @@ fn largest_first() -> bool {
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
-    pending: &mut [Arc<Recording>],
+    pending: &mut [&Arc<Recording>],
     queue: &Mutex<VecDeque<Arc<Recording>>>,
     by_size: bool,
 ) -> Option<Arc<Recording>> {
@@ -1102,6 +1102,20 @@ fn promote_pending(
     first
 }
 
+enum SubmissionSlot {
+    Plain(This),
+    Recorded(Arc<Recording>),
+}
+
+impl SubmissionSlot {
+    fn recording(&self) -> Option<&Arc<Recording>> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Recorded(r) => Some(r),
+        }
+    }
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1110,7 +1124,7 @@ fn promote_pending(
 /// blocking submission to the front of [`READY`] ahead of next-frame lists,
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+pub(super) fn submitted(lists: &[This]) -> smallvec::SmallVec<[This; 8]> {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     // Split hitches without allocating RecordingTrace for every list.
@@ -1122,13 +1136,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut block_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = smallvec::SmallVec::<[SubmissionSlot; 8]>::with_capacity(lists.len());
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            slots.push(SubmissionSlot::Plain(l));
             continue;
         }
         let front = front(l);
@@ -1139,12 +1150,16 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         front.close();
         front.submitted = true;
-        if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
-                pending.push(recording.clone());
-            }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+        if let Some(recording) = &front.recording {
+            slots.push(SubmissionSlot::Recorded(recording.clone()));
+        }
+    }
+    // The slots now own stable references. Sorting and draining the work
+    // queue must never change submission order or retain another Arc per job.
+    let mut pending = smallvec::SmallVec::<[&Arc<Recording>; 8]>::new();
+    for recording in slots.iter().filter_map(SubmissionSlot::recording) {
+        if !recording.done() {
+            pending.push(recording);
         }
     }
     let closed_us = if timed { thin_t0.elapsed().as_micros() as u64 } else { 0 };
@@ -1206,7 +1221,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        slots.iter().flatten().filter_map(|r| {
+        slots.iter().filter_map(SubmissionSlot::recording).filter_map(|r| {
             let t = *held(&r.inner).trace.as_deref()?;
             let finished = t.finished?;
             (finished >= thin_t0).then_some((finished, t, r.translated.load(Acquire)))
@@ -1214,11 +1229,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     } else {
         None
     };
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
+    let mut final_out = smallvec::SmallVec::with_capacity(slots.len());
+    for slot in &slots {
         match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
+            SubmissionSlot::Plain(list) => final_out.push(*list),
+            SubmissionSlot::Recorded(recording) => {
                 let back = recording.back();
                 if !back.is_null() {
                     final_out.push(back);
@@ -2324,6 +2339,37 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn submitted_preserves_plain_slots_and_duplicate_recordings_across_spill() {
+        let plain = Object::new(&super::super::LIST_FUNCTIONS);
+        let plain: This = &raw const plain;
+        let back = Object::new(&super::super::LIST_FUNCTIONS);
+        let back: This = &raw const back;
+        let mut lists = std::array::from_fn::<_, 3, _>(|_| {
+            let mut list = super::super::boxed(0, std::ptr::null(), super::super::Made::Front);
+            list.thin.closed = true;
+            list
+        });
+        let recorded = job(false);
+        // Synthetic published pointers belong to this test. No owned host list.
+        recorded.back_ptr.store(back as usize, Release);
+        recorded.done.store(true, Release);
+        lists[0].thin.recording = Some(recorded.clone());
+        let empty = job(false);
+        empty.done.store(true, Release);
+        lists[1].thin.recording = Some(empty);
+        let [ready, empty, missing] = lists.each_mut().map(|list| (&raw mut **list).cast_const().cast());
+        let pattern = [plain, ready, std::ptr::null(), empty, missing, ready];
+        assert!(submitted(&[]).is_empty());
+        for repeats in [1, 2, 3, 18] {
+            let output = submitted(&pattern.repeat(repeats));
+            assert_eq!(&output[..], &[plain, back, std::ptr::null(), back].repeat(repeats));
+            assert_eq!(output.spilled(), 5 * repeats > 8);
+            assert_eq!(Arc::strong_count(&recorded), 2);
+        }
+        assert!(lists.iter().all(|list| list.thin.submitted));
+    }
+
+    #[test]
     fn promotion_orders_only_pending_work_and_claims_each_recording_once() {
         let [small, big, tie, running, other] = std::array::from_fn(|_| job(false));
         small.handed.store(10, Release);
@@ -2334,7 +2380,7 @@ mod scheduler_tests {
         running.handed.store(20, Release);
         let slots = [small.clone(), big.clone(), running.clone(), tie.clone(), big.clone()];
         for by_size in [false, true] {
-            let mut pending = slots.clone();
+            let mut pending = slots.each_ref();
             let queue = Mutex::new(VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]));
             let first = promote_pending(&mut pending, &queue, by_size).unwrap();
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };

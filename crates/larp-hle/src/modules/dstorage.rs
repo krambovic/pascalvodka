@@ -7,8 +7,9 @@
 //! Submitted requests of every queue run on one pool of workers, as the
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
-//! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
+//! per level, counted in bytes). File decodes and large plain reads share
+//! staging; a single oversized read can run when staging is empty.
+//! Each request reads its source (a file or
 //! memory), inflates zlib data and/or unpacks BCPack data, and writes the
 //! destination, an address (a request whose destination is physical pages
 //! fails, [`execute`]). Completion is what stays
@@ -839,12 +840,13 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Plain file reads bounce through scratch before copying into guarded memory.
+/// Above the retention limit the whole source gets a separate allocation.
+/// Memory sources are borrowed. Keep the existing compressed-file charge.
 fn staging_bytes(request: &Request) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let large_plain = request.options == 0 && request.source_size as usize > scratch::RETAIN;
+    if large_plain || (buffered && request.options & MEMORY_SOURCE == 0) {
         u64::from(request.source_size)
     } else {
         0
@@ -1727,6 +1729,48 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn large_plain_file_reads_charge_the_whole_unpooled_source() {
+        let limit = scratch::RETAIN as u32;
+        for size in [0, 1, limit - 1, limit, limit + 1, u32::MAX] {
+            let charged = if size > limit { u64::from(size) } else { 0 };
+            assert_eq!(staging_bytes(&test_req(size, 0)), charged);
+            for options in [0, ZLIB, BCPACK, ZLIB | BCPACK] {
+                assert_eq!(staging_bytes(&test_req(size, options | MEMORY_SOURCE)), 0);
+                if options != 0 {
+                    assert_eq!(staging_bytes(&test_req(size, options)), u64::from(size));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_plain_reads_share_staging_and_an_oversized_read_can_still_start() {
+        for budget in [0, STAGING] {
+            let mut lanes = test_lanes(budget);
+            lanes.lanes.insert(1, Lane::new(0, 8));
+            for size in [24 << 20, 24 << 20, u32::MAX] {
+                let read = QueuedRequest::new(test_req(size, 0));
+                lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(read, None));
+            }
+            lanes.submit(1);
+            let mut first = lanes.start().expect("empty staging");
+            assert_eq!(lanes.staged, 24 << 20);
+            assert!(lanes.start().is_none());
+            lanes.release_staging(&mut first);
+            let second = lanes.start().expect("first source released");
+            lanes.finish(&first, Ok(()));
+            assert_eq!(lanes.staged, 24 << 20);
+            assert!(lanes.start().is_none());
+            lanes.finish(&second, Ok(()));
+            let jumbo = lanes.start().expect("single oversized read");
+            assert_eq!(lanes.staged, u64::from(u32::MAX));
+            lanes.finish(&jumbo, Err(END_OF_FILE));
+            assert_eq!(lanes.staged, 0);
+            assert!(lanes.start().is_none());
+        }
     }
 
     #[test]
