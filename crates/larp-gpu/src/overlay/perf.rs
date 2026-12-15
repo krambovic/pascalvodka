@@ -354,9 +354,9 @@ mod sampler {
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
-    const RATE_OVER_MS: f32 = 1000.0;
+    const RATE_NS: u64 = 1_000_000_000;
     /// The frames the lows and the longest frame are of: the last minute's.
-    const LOWS_OVER_MS: f32 = 60_000.0;
+    const LOWS_NS: u128 = 60 * RATE_NS as u128;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
@@ -368,10 +368,10 @@ mod sampler {
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
-        /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
-        /// and their sum.
-        minute: VecDeque<f32>,
-        minute_ms: f32,
+        /// Whole intervals, oldest first. Float accumulation can keep an
+        /// expired hitch in either window. Round only for display and lows.
+        minute: VecDeque<u64>,
+        minute_ns: u128,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
@@ -384,10 +384,41 @@ mod sampler {
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
-                minute_ms: 0.0,
+                minute_ns: 0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
             }
+        }
+
+        fn record(&mut self, interval: Duration) {
+            self.times.push_back(interval.as_secs_f32() * 1000.0);
+            if self.times.len() > GRAPH {
+                self.times.pop_front();
+            }
+            let ns = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+            self.minute.push_back(ns);
+            self.minute_ns += u128::from(ns);
+            while self.minute.len() > 1 && self.minute_ns - u128::from(self.minute[0]) >= LOWS_NS {
+                self.minute_ns -= u128::from(self.minute.pop_front().unwrap_or_default());
+            }
+        }
+
+        // At high frame rates the graph covers less than one second.
+        fn recent(&self) -> (u32, f64) {
+            let (mut n, mut ns) = (0u32, 0u64);
+            for &interval in self.minute.iter().rev() {
+                if ns >= RATE_NS {
+                    break;
+                }
+                n += 1;
+                ns = ns.saturating_add(interval);
+            }
+            (n, ns as f64 / 1_000_000.0)
+        }
+
+        fn lows(&self) -> Option<[f32; 3]> {
+            let samples = self.minute.iter().map(|&ns| Duration::from_nanos(ns).as_secs_f32() * 1000.0);
+            super::frame_lows(samples)
         }
 
         pub(super) fn switch_session(&mut self, toggles: u32) {
@@ -400,7 +431,7 @@ mod sampler {
         fn copy_from(&mut self, from: &Self) {
             self.toggles = from.toggles;
             self.last = from.last;
-            self.minute_ms = from.minute_ms;
+            self.minute_ns = from.minute_ns;
             self.refreshed = from.refreshed;
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
@@ -554,16 +585,7 @@ mod sampler {
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
-            let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            if s.times.len() > GRAPH {
-                s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
-            }
+            s.record(now.duration_since(s.last));
         }
         s.last = now;
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
@@ -795,18 +817,11 @@ mod sampler {
                 }
                 _ => None,
             };
-            let (mut n, mut sum) = (0u32, 0.0f32);
-            // At high frame rates the graph covers less than one second.
-            for &ms in self.minute.iter().rev() {
-                if sum >= RATE_OVER_MS {
-                    break;
-                }
-                (n, sum) = (n + 1, sum + ms);
-            }
+            let (n, sum) = self.recent();
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
-            if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+            if n > 0 && sum > 0.0 {
+                let rate = format!("{:.0}", f64::from(n) * 1000.0 / sum);
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
@@ -816,7 +831,7 @@ mod sampler {
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                head.push(right(format!("{:.1} ms", sum / f64::from(n)), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
@@ -826,7 +841,7 @@ mod sampler {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
             if Size::of(self.toggles) == Size::Simple {
-                if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
+                if let Some([one, _, _]) = self.lows() {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
@@ -853,7 +868,7 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
-            if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+            if let Some([one, tenth, longest]) = self.lows() {
                 rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 rows.push(line("0.1% low", rate_and_time(tenth), Tone::Value));
                 rows.push(line("longest", rate_and_time(longest), Tone::Dim));
@@ -983,20 +998,52 @@ mod sampler {
         fn headline_uses_a_second_even_when_the_graph_holds_less() {
             let mut s = Sampler::new(Size::Simple as u32, Instant::now());
             // A 100 ms outlier immediately before the window must stay out.
-            s.minute.push_back(100.0);
-            s.minute.extend([10.0; 40]);
-            s.minute.extend([5.0; 120]);
-            s.times.extend([5.0; GRAPH]);
+            s.record(Duration::from_millis(100));
+            for ms in [10; 40].into_iter().chain([5; 120]) {
+                s.record(Duration::from_millis(ms));
+            }
             let panel = s.panel();
             let head = &panel.rows[0].spans;
             assert_eq!(head[0].text, "160");
             assert_eq!(head.last().unwrap().text, "6.2 ms");
 
             // At startup only the available intervals contribute.
-            s.minute = VecDeque::from([20.0, 30.0]);
-            s.times.clone_from(&s.minute);
+            let mut s = Sampler::new(Size::Simple as u32, Instant::now());
+            s.record(Duration::from_millis(20));
+            s.record(Duration::from_millis(30));
             let panel = s.panel();
             assert_eq!(panel.rows[0].spans[0].text, "40");
+        }
+
+        #[test]
+        fn expired_hitch_stays_out_at_exact_second_and_minute_boundaries() {
+            let mut s = Sampler::new(Size::Simple as u32, Instant::now());
+            s.record(Duration::from_millis(500));
+            // Exactly four 250 ms groups, 30 frames. Summing f32 ms included the old hitch.
+            let second = [
+                35738, 35666, 35726, 35677, 35679, 35686, 35828,
+                31201, 31259, 31277, 31263, 31291, 31255, 31204, 31250,
+                35746, 35738, 35725, 35697, 35716, 35713, 35665,
+                31272, 31263, 31224, 31236, 31241, 31231, 31259, 31274,
+            ];
+            for _ in 0..60 {
+                for us in second {
+                    s.record(Duration::from_micros(us));
+                }
+                assert_eq!(s.recent(), (30, 1000.0));
+            }
+            assert_eq!(s.minute.len(), 1800);
+            assert_eq!(s.minute_ns, LOWS_NS);
+            assert!((s.lows().unwrap()[2] - 35.828).abs() < 0.0001);
+
+            // Keep the entire crossing interval, including a long pause.
+            s.record(Duration::from_millis(1500));
+            for _ in 0..99 {
+                s.record(Duration::from_millis(10));
+            }
+            assert_eq!(s.recent(), (100, 2490.0));
+            s.record(Duration::from_millis(10));
+            assert_eq!(s.recent(), (100, 1000.0));
         }
 
         #[test]
