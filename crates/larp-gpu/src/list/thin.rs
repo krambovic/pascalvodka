@@ -1113,9 +1113,13 @@ fn promote_pending(
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
+    // Split hitches without allocating RecordingTrace for every list.
+    let breakdown = crate::cardzones::times() && crate::host::hitch_threshold_us() != 0;
+    let timed = threshold != 0 || breakdown;
     let mut priority = None;
     let mut inline_us = 0u64;
     let mut sleep_us = 0u64;
+    let mut block_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
@@ -1143,11 +1147,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             slots.push(Some(recording));
         }
     }
-    let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
+    let closed_us = if timed { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
     if !pending.is_empty() {
         let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
+            let start = timed.then(std::time::Instant::now);
             rec.run_guarded();
             if let Some(start) = start {
                 inline_us += start.elapsed().as_micros() as u64;
@@ -1183,6 +1187,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             // All remaining recordings are actively running on `larp-list-*`
             // threads; wait briefly on the first one.
             let target = &pending[0];
+            // Count acquiring the recording lock and the condition wait,
+            // including reacquisition. Both can block the submitter.
+            let blocking = breakdown.then(std::time::Instant::now);
             let inner = held(&target.inner);
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
@@ -1191,6 +1198,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                     sleep_us += start.elapsed().as_micros() as u64;
                     waits += 1;
                 }
+            }
+            if let Some(start) = blocking {
+                block_us += start.elapsed().as_micros() as u64;
             }
         }
     }
@@ -1218,6 +1228,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+    if breakdown {
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_CLOSE, closed_us);
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline_us);
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_BLOCK, block_us);
+    }
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
