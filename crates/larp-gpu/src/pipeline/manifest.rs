@@ -147,6 +147,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_SDL",
+    // larpcity/larp #6794, tasoby, 729379e1e6a448d57002817f374b4225b2bf895c (GPL-3.0-or-later).
+    // Only the window decoration and controller gain, not the output size or shader settings.
+    "LARP_DISPLAY_MODE",
+    "LARP_HAPTICS_GAIN_DB",
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
@@ -760,6 +764,7 @@ mod tests {
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB",
+            "LARP_DISPLAY_MODE", "Larp_Haptics_Gain_Db",
             "LARP_RESIDENCY_PRIORITY", "LARP_PACE_FPS", "LARP_DYN_LOD",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
@@ -772,6 +777,7 @@ mod tests {
         for key in [
             "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
             "LARP_GAME_DIR", "LARP_CAPTURE_WORLD", "LARP_DLSS_PATH_2",
+            "LARP_DISPLAY_MODE_TEST", "LARP_HAPTICS_GAIN_DB_2", "LARP_RESOLUTION", "LARP_HDR",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
