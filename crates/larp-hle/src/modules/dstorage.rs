@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -35,6 +34,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod inflate_cache;
+mod scratch;
 mod stats;
 mod store;
 
@@ -1323,14 +1323,15 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<scratch::Source, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed)
+        let mut packed = scratch::Slot::Packed.take(request.intermediate_size as usize)
+            .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating intermediate", Some(source.len())))?;
+        let n = inflate(&source, packed.output())
             .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(scratch::Source::Owned(packed));
     }
     Ok(source)
 }
@@ -1480,10 +1481,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<scratch::Buffer, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return scratch::Slot::Read.take(0).map_err(|_| E_OUTOFMEMORY);
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1502,26 +1503,23 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
+    let mut bytes = scratch::Slot::Read.take(size)
         .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
-    bytes.resize(size, 0);
-    read_into(request, &mut bytes)?;
+    read_into(request, bytes.output())?;
     Ok(bytes)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<scratch::Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(scratch::Source::Memory(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    Ok(scratch::Source::Owned(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1933,7 +1931,7 @@ mod queue_tests {
             offset: 2,
             ..test_req(u32::MAX, 0)
         };
-        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
+        assert_eq!(read_file_bytes(&request).unwrap_err(), END_OF_FILE);
         assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
         let overflow = Request {
             offset: u64::MAX,

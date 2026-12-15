@@ -2,7 +2,6 @@
 //! repeatedly request the same compressed blocks, even when the file data is
 //! already in the OS cache. BCPack uses the separate persistent store.
 use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -137,7 +136,7 @@ fn count(hit: bool, size: usize, memory: bool) {
 
 pub(super) enum Entry {
     Decoded(Arc<Vec<u8>>),
-    Replay(Cow<'static, [u8]>),
+    Replay(super::scratch::Source),
 }
 
 impl Entry {
@@ -394,6 +393,27 @@ pub(super) mod tests {
             size: size as u32,
         };
         (request, key)
+    }
+
+    #[test]
+    fn zlib_before_bcpack_reuses_only_the_completed_prefix_after_an_error() {
+        use super::super::{scratch::Slot, unpacked_source};
+        let mut previous = Slot::Packed.take(16384).unwrap();
+        previous.output().fill(0xa5);
+        let ptr = previous.as_ptr();
+        drop(previous);
+        let stream = compressed(733);
+        let (mut request, _) = memory_request(&stream, 8192);
+        request.intermediate_size = 8192;
+        request.source_size -= 2;
+        assert_eq!(unpacked_source(&request, 1).unwrap_err(), INVALID_DATA);
+        request.source_size += 2;
+        let packed = unpacked_source(&request, 1).unwrap();
+        assert_eq!(packed.as_ptr(), ptr);
+        assert_eq!(&*packed, &[0x33; 733]);
+        let raw = unpacked_source(&request, 0).unwrap();
+        assert_eq!(raw.as_ptr(), stream.as_ptr());
+        assert_eq!(&*raw, stream.as_slice());
     }
 
     fn archive(
