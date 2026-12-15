@@ -1942,16 +1942,15 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-#[cfg(feature = "diagnostics")]
 pub(crate) const RECORDING_SHARDS: usize = 32;
 
 /// Recording threads use separate counter shards while the report drains them.
-#[cfg(feature = "diagnostics")]
+#[inline]
 pub(crate) fn recording_shard() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! { static SHARD: usize = NEXT.fetch_add(1, Relaxed) % RECORDING_SHARDS; }
-    SHARD.with(|&shard| shard)
+    thread_local! { static THREAD: usize = NEXT.fetch_add(1, Relaxed); }
+    THREAD.with(|&thread| thread % RECORDING_SHARDS)
 }
 
 /// `DispatchX` counts for the title's thread-dimension and wave-size flags,
@@ -2502,8 +2501,26 @@ mod state {
     }
 }
 
+// Count attempted calls, including ones dropped before they reach the host.
+// The counters are read only at power-of-two presents. Keep recording workers
+// off one shared cache line, but keep atomics for collisions and concurrent drains.
+#[repr(align(128))]
+#[derive(Default)]
+struct RecordedCalls {
+    draws: std::sync::atomic::AtomicU64,
+    dispatches: std::sync::atomic::AtomicU64,
+}
+
+static RECORDED: [RecordedCalls; RECORDING_SHARDS] = [const {
+    RecordedCalls {
+        draws: std::sync::atomic::AtomicU64::new(0),
+        dispatches: std::sync::atomic::AtomicU64::new(0),
+    }
+}; RECORDING_SHARDS];
+
+#[inline]
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    RECORDED[recording_shard()].draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2587,17 +2604,61 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    RECORDED[recording_shard()].dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
+    drain_counts(&RECORDED)
+}
+
+fn drain_counts(shards: &[RecordedCalls]) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    let (mut draws, mut dispatches) = (0u64, 0u64);
+    for shard in shards {
+        draws = draws.wrapping_add(shard.draws.swap(0, Relaxed));
+        dispatches = dispatches.wrapping_add(shard.dispatches.swap(0, Relaxed));
+    }
+    (draws, dispatches)
+}
+
+#[test]
+fn attempted_calls_survive_collisions_and_concurrent_drains() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for workers in [1u64, 5, 8] {
+        // Force collisions without touching the totals reported by other tests.
+        let shards = [RecordedCalls::default(), RecordedCalls::default()];
+        let mut total = (0, 0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let shards = &shards;
+                scope.spawn(move || {
+                    let slot = recording_shard();
+                    let shard = &shards[slot % shards.len()];
+                    for i in 0..4096 {
+                        shard.draws.fetch_add(1, Relaxed);
+                        if i % 4 == 0 {
+                            shard.dispatches.fetch_add(1, Relaxed);
+                        }
+                    }
+                    assert_eq!(recording_shard(), slot);
+                });
+            }
+            for _ in 0..128 {
+                let (draws, dispatches) = drain_counts(&shards);
+                total.0 += draws;
+                total.1 += dispatches;
+                std::thread::yield_now();
+            }
+        });
+        let (draws, dispatches) = drain_counts(&shards);
+        assert_eq!((total.0 + draws, total.1 + dispatches), (workers * 4096, workers * 1024));
+        assert_eq!(drain_counts(&shards), (0, 0));
+    }
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
