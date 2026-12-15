@@ -6211,6 +6211,14 @@ impl Module {
                 let Op::Select(cond, t, f) = self.insts[s_id as usize].op else {
                     continue;
                 };
+                // Narrowing requires a second live select with this exact condition.
+                // With a single use, the current select is the only one. The walk
+                // cannot reach itself: it stops at phis and other non-passthroughs.
+                if let V::Inst(c) = cond
+                    && uses[c as usize] == 1
+                {
+                    continue;
+                }
                 let mut stack = vec![(t, true), (f, false)];
                 let mut seen = HashSet::new();
                 while let Some((val, want)) = stack.pop() {
