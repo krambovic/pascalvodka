@@ -835,6 +835,34 @@ impl Layout {
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// In a standard BC tail, adding a local coordinate to an aligned
+    /// origin sets disjoint address bits. The existing whole-block strip
+    /// copier can then OR in both origins just as it does a Z offset.
+    fn bc_tail_origin(&self, m: &Mip, tail: Tail) -> Option<(&SwizzleTable, usize)> {
+        if self.desc.swizzle != Swizzle::SW_64KB_S
+            || self.desc.dimension != Dimension::Tex2d
+            || self.desc.samples != 1
+            || self.desc.block != 4
+            || !matches!(self.desc.element_bytes, 8 | 16)
+            || self.slices != 1
+            || self.thick
+            || m.depth != 1
+            || m.offset != 0
+            || tail.z != 0
+        {
+            return None;
+        }
+        let fits = |at: u32, len: u32, side: u32| {
+            len <= side && at <= side - len && at.is_multiple_of(len.next_power_of_two())
+        };
+        if !fits(tail.x, m.width, self.block[0]) || !fits(tail.y, m.height, self.block[1]) {
+            return None;
+        }
+        let table = self.table?.0;
+        let origin = (*table.axes[0].get(tail.x as usize)? | *table.axes[1].get(tail.y as usize)?) as usize;
+        origin.is_multiple_of(table.run_bytes).then_some((table, origin))
+    }
+
     /// Copies contiguous runs in one direction between the two layouts.
     #[allow(clippy::too_many_arguments)]
     fn walk<const DETILE: bool>(
@@ -897,7 +925,26 @@ impl Layout {
         }
 
         let slice_stride = self.slice_stride(m);
-        if m.tail.is_some() {
+        if let Some(tail) = m.tail {
+            if DETILE
+                && m.width >= 4
+                && m.height >= 4
+                && self.alignment == 1 << 16
+                && tiled_len >= self.alignment as usize
+                && let Some((table, origin)) = self.bc_tail_origin(m, tail)
+            {
+                let block = BlockCopy {
+                    block_start: 0,
+                    block_bytes: self.alignment as usize,
+                    lin_base: 0,
+                    row_pitch,
+                    elem_bytes: n,
+                    z_off: origin,
+                    table,
+                };
+                copy_block::<true>(src, dst, &block, m.width as usize, m.height as usize, self.alignment.trailing_zeros());
+                return Ok(());
+            }
             // Use the same coordinates as offset() for mips sharing the tail block.
             for z in 0..depth {
                 let (s, inner) = self.split(first + z);
@@ -1967,6 +2014,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bc_tail_strips_match_individual_offsets_in_complete_and_short_chains() {
+        let mut tiled = vec![0; 1 << 16];
+        fill_pattern(&mut tiled, 913);
+        for n in [8u32, 16] {
+            let mut covered = 0;
+            for (w, h) in [(1024, 1024), (512, 512), (993, 533), (291, 467), (129, 62), (71, 17)] {
+                let levels = (w as u32).max(h).ilog2() + 1;
+                for count in [levels, levels - 3] {
+                    let d = desc(Dimension::Tex2d, [w, h, 1], count, n, 4, Swizzle::SW_64KB_S);
+                    let layout = Layout::new(&d).unwrap();
+                    for level in layout.first_tail_mip..count {
+                        let m = &layout.mips[level as usize];
+                        assert_eq!(layout.bytes_from(level), tiled.len() as u64);
+                        if m.width >= 4 && m.height >= 4 && layout.bc_tail_origin(m, m.tail.unwrap()).is_some() {
+                            covered += 1;
+                        }
+                        let bytes = (m.width * n) as usize;
+                        for pitch in [bytes, bytes + 7, bytes.next_multiple_of(256)] {
+                            let need = (m.height as usize - 1) * pitch + bytes;
+                            let mut expected = vec![0xcd; need + 19];
+                            let mut actual = expected.clone();
+                            for y in 0..m.height {
+                                for x in 0..m.width {
+                                    let at = layout.offset(level, x, y, 0).unwrap() as usize;
+                                    let to = 3 + y as usize * pitch + (x * n) as usize;
+                                    expected[to..to + n as usize].copy_from_slice(&tiled[at..at + n as usize]);
+                                }
+                            }
+                            layout.detile(&tiled, level, 0, &mut actual[3..3 + need], pitch, 0).unwrap();
+                            assert_eq!(actual, expected, "{n}B {w}x{h} mip {level} pitch {pitch}");
+                        }
+                    }
+                }
+            }
+            assert!(covered >= 8, "only {covered} strip candidates with {n} byte elements");
+        }
+    }
+
+    #[test]
+    fn bc_tail_validation_precedes_the_strip_copy() {
+        let d = desc(Dimension::Tex2d, [1024, 1024, 1], 11, 8, 4, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        let level = layout.first_tail_mip;
+        let m = &layout.mips[level as usize];
+        let tail = m.tail.unwrap();
+        assert!(layout.bc_tail_origin(m, tail).is_some());
+        assert!(layout.bc_tail_origin(m, Tail { x: tail.x + 1, ..tail }).is_none());
+        assert!(layout.bc_tail_origin(m, Tail { y: tail.y + 1, ..tail }).is_none());
+        let pitch = (m.width * d.element_bytes) as usize;
+        let len = pitch * m.height as usize;
+        let mut output = vec![0xa5; len];
+        let input = vec![0; 1 << 16];
+        assert_eq!(layout.detile(&input[1..], level, 0, &mut output, pitch, 0), Err(Error::TooSmall));
+        assert_eq!(layout.detile(&input, level, 0, &mut output[1..], pitch, 0), Err(Error::TooSmall));
+        assert_eq!(layout.detile(&input, level, 0, &mut output, pitch - 1, 0), Err(Error::TooSmall));
+        assert_eq!(layout.detile(&input, level, 0, &mut output, usize::MAX, 0), Err(Error::TooSmall));
+        assert_eq!(layout.detile(&input, level, 1, &mut output, pitch, 0), Err(Error::Invalid));
+        assert!(output.iter().all(|&b| b == 0xa5));
     }
 
     #[test]
