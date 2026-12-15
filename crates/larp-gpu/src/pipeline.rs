@@ -238,6 +238,17 @@ impl Translated {
 }
 
 impl Shader {
+    /// Called only when a timed compute pipeline first needs a label.
+    /// Ignore arbitrary debug strings that are not bounded CS identifiers.
+    pub(crate) fn compute_label(&self) -> Option<&str> {
+        if self.stage != "compute" {
+            return None;
+        }
+        let name = crate::cullfirst::bare(crate::cullfirst::program_name(&self.container)?);
+        let rest = name.strip_prefix("CS_")?;
+        (name.len() <= 128 && rest.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)).then_some(name)
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -1504,6 +1515,19 @@ mod shed_tests {
         let _ = quad_lock.set(quad);
         Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, ambient: None }
     }
+    #[test]
+    fn compute_labels_only_use_short_container_identifiers() {
+        let bytes = b"\0group:CS_BatchCull_Shadow_ffeedd00_Wrapped\0";
+        let cs = shader("compute", bytes, None, None);
+        assert_eq!(cs.compute_label(), Some("CS_BatchCull_Shadow"));
+        assert_eq!(shader("pixel", bytes, None, None).compute_label(), None);
+        for invalid in ["PS_Light_Wrapped", "CS__Wrapped", "CS_A;bad_Wrapped", "CS_Light"] {
+            assert_eq!(shader("compute", invalid.as_bytes(), None, None).compute_label(), None);
+        }
+        let long = format!("CS_{}_Wrapped", "x".repeat(126));
+        assert_eq!(shader("compute", long.as_bytes(), None, None).compute_label(), None);
+    }
+
     #[test]
     fn startup_skip_honors_the_cull_exception_across_stages() {
         let pixel = Arc::new(shader("pixel", &[], None, None));

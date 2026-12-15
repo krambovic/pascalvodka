@@ -872,6 +872,69 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
+// program() emits a bare stage and 16-digit hash when the name is missing.
+fn bare(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix)
+        .is_some_and(|hash| hash.len() == 16 && hash.as_bytes().iter().all(u8::is_ascii_hexdigit))
+}
+
+fn dispatch(name: &str) -> bool {
+    name.contains("[compute ") || name.starts_with("dispatches") || bare(name, "compute ")
+}
+
+// A lexical prefix, not a guess at the pass's purpose. Only trust a single
+// CS_<stem>[_variant...] with the exact stage suffix emitted by program().
+fn compute_stem(name: &str) -> Option<&str> {
+    let (label, stage) = name.strip_suffix(']')?.rsplit_once(" [")?;
+    let stem = label.strip_prefix("CS_")?.split('_').next()?;
+    (bare(stage, "compute ")
+        && (1..=64).contains(&stem.len())
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(stem)
+}
+
+// One queue only, before adding gaps and last-stage views or cutting off
+// individual marks. Stretches can include barriers and multiple dispatches.
+fn dispatch_families(sums: &std::collections::HashMap<String, Sum>, hz: u64, frames: f64) -> String {
+    const LIMIT: usize = 16;
+    let mut families = std::collections::HashMap::<&str, (u128, u128)>::new();
+    let mut unknown = (0, 0);
+    for (name, s) in sums {
+        if name.starts_with(BETWEEN) || name.starts_with(DRAWS) || !dispatch(name) {
+            continue;
+        }
+        let group = match compute_stem(name) {
+            Some(stem) => families.entry(stem).or_default(),
+            None => &mut unknown,
+        };
+        group.0 += u128::from(s.ticks);
+        group.1 += u128::from(s.stretches);
+    }
+
+    let mut ranked: Vec<_> = families.into_iter().collect();
+    ranked.sort_unstable_by_key(|&(stem, (ticks, _))| (std::cmp::Reverse(ticks), stem));
+    let metric = |(ticks, count): (u128, u128)| {
+        format!("{:.4} ({:.2})", ticks as f64 * 1e3 / hz as f64 / frames, count as f64 / frames)
+    };
+    let mut parts = Vec::new();
+    let mut tail = (0, 0);
+    for (i, (stem, pair)) in ranked.iter().copied().enumerate() {
+        if i < LIMIT {
+            parts.push(format!("CS_{stem} {}", metric(pair)));
+        } else {
+            tail.0 += pair.0;
+            tail.1 += pair.1;
+        }
+    }
+    parts.push(format!(
+        "other_named {} in {} families",
+        metric(tail),
+        ranked.len().saturating_sub(LIMIT)
+    ));
+    parts.push(format!("unknown {}", metric(unknown)));
+    parts.join("; ")
+}
+
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
@@ -887,6 +950,11 @@ pub(crate) fn report() {
     if !times() {
         return;
     }
+    // How many kinds the line names: `LARP_CARD_TIMES=<n>` with n above 40 (test builds), else forty.
+    static SHOWN: OnceLock<usize> = OnceLock::new();
+    let shown = *SHOWN.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 40).unwrap_or(40)
+    });
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
@@ -911,6 +979,16 @@ pub(crate) fn report() {
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+        // Aggregate before applying the detail limit, including the default
+        // forty-row report selected in the launcher.
+        if sums.keys().any(|name| dispatch(name) && !name.starts_with(DRAWS) && !name.starts_with(BETWEEN)) {
+            let families = dispatch_families(&sums, hz, frames);
+            tracing::info!(
+                "GPU dispatch families (LARP_CARD_TIMES), {} queue over {frames:.0} frames, \
+                 ms/frame (stretches/frame): {families}",
+                ["graphics", "compute"][queue]
+            );
+        }
         let tag = ["", COMPUTE_TAG][queue];
         for (name, s) in &sums {
             if name == MESH_CONVERSION {
@@ -968,16 +1046,7 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    // How many kinds the line names: `LARP_CARD_TIMES=<n>` with n above 40 (test builds), else forty.
-    static SHOWN: OnceLock<usize> = OnceLock::new();
-    let shown = *SHOWN.get_or_init(|| {
-        std::env::var("LARP_CARD_TIMES").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 40).unwrap_or(40)
-    });
     // The card's time by kind of work, over every kind (not only the heaviest).
-    // Without a shader-name entry, program() emits a bare stage and 16-digit hash.
-    let bare = |text: &str, prefix: &str| {
-        text.strip_prefix(prefix).is_some_and(|hash| hash.len() == 16 && hash.as_bytes().iter().all(u8::is_ascii_hexdigit))
-    };
     let mut kinds = [0.0f64; 6];
     for (ms, _, _, name) in &all {
         if name.starts_with(BETWEEN) {
@@ -987,7 +1056,7 @@ pub(crate) fn report() {
         let i = if let Some(rest) = programs.strip_prefix(DRAWS) {
             let first = rest.split_once(" + ").map_or(rest, |(first, _)| first);
             if rest.contains("[mesh ") || (bare(first, "mesh ") && !rest.contains("[vertex ")) { 0 } else { 1 }
-        } else if name.contains("[compute ") || name.starts_with("dispatches") || bare(programs, "compute ") {
+        } else if dispatch(programs) {
             2
         } else if name.starts_with("layer") {
             3
@@ -1057,7 +1126,7 @@ const DRAWS: &str = "draws: ";
 /// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
-        let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
+        let programs: Vec<_> = p.stages.iter().map(|s| program(&s.shader)).collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
             (true, false) => programs.join(" + "),
@@ -1070,9 +1139,9 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
 
 /// A program's name in a mark: the name the names file gives its hash
 /// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
-/// else its stage and hash. With the sums on, the stage and hash follow a
-/// name: the sums are read to find a program by.
-pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
+/// then the timed compute program's embedded name, else its stage and hash.
+/// Keep the stage and hash in every timed label for exact lookup.
+fn program(shader: &crate::pipeline::Shader) -> String {
     static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
         let text = std::env::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
@@ -1085,9 +1154,81 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             })
             .collect()
     });
-    match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
-        Some(name) => Cow::Owned(name.clone()),
-        None => Cow::Owned(format!("{stage} {hash}")),
+    program_label(shader.stage, &shader.hash, names.get(&shader.hash).map(String::as_str), times(), || shader.compute_label())
+}
+
+fn program_label<'a>(
+    stage: &str,
+    hash: &str,
+    supplied: Option<&'a str>,
+    timed: bool,
+    embedded: impl FnOnce() -> Option<&'a str>,
+) -> String {
+    let label = supplied.or_else(|| if timed && stage == "compute" { embedded() } else { None });
+    match label {
+        Some(name) if timed => format!("{name} [{stage} {hash}]"),
+        Some(name) => name.to_owned(),
+        None => format!("{stage} {hash}"),
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+
+    fn mark(ticks: u64, stretches: u64) -> Sum {
+        Sum { ticks, stretches, longest: 0 }
+    }
+
+    #[test]
+    fn timed_compute_uses_embedded_names_only_as_a_fallback() {
+        let hash = "0123456789abcdef";
+        let unavailable = || panic!("unexpected container scan");
+        let label = program_label("compute", hash, None, true, || Some("CS_Light_Shadow"));
+        assert_eq!(compute_stem(&label), Some("Light"));
+        assert_eq!(program_label("compute", hash, Some("CS_Custom"), true, unavailable), "CS_Custom [compute 0123456789abcdef]");
+        assert_eq!(program_label("compute", hash, None, false, unavailable), "compute 0123456789abcdef");
+        assert_eq!(program_label("compute", hash, None, true, || None), "compute 0123456789abcdef");
+        assert_eq!(program_label("mesh", hash, None, true, unavailable), "mesh 0123456789abcdef");
+    }
+
+    #[test]
+    fn dispatch_groups_are_per_queue_not_per_last_stage_or_gap() {
+        let graphics = std::collections::HashMap::from([
+            ("CS_Light_A [compute 0123456789abcdef]".into(), mark(7, 2)),
+            ("CS_Light_B [compute 0123456789abcde0]".into(), mark(5, 1)),
+            ("compute 0123456789ABCDEF".into(), mark(6, 2)),
+            ("dispatches".into(), mark(2, 1)),
+            ("draws: CS_Light_A [compute 0123456789abcdef]".into(), mark(99, 1)),
+            ("between lists: after CS_Light_A [compute 0123456789abcdef]".into(), mark(99, 1)),
+            (MESH_CONVERSION.into(), mark(99, 1)),
+        ]);
+        assert_eq!(
+            dispatch_families(&graphics, 1000, 2.0),
+            "CS_Light 6.0000 (1.50); other_named 0.0000 (0.00) in 0 families; unknown 4.0000 (1.50)"
+        );
+        let compute = std::collections::HashMap::from([
+            ("CS_Light [compute 0123456789abcdef]".into(), mark(8, 1)),
+            ("CS_Fake;bad [compute 0123456789abcdef]".into(), mark(4, 2)),
+        ]);
+        assert_eq!(
+            dispatch_families(&compute, 2000, 2.0),
+            "CS_Light 2.0000 (0.50); other_named 0.0000 (0.00) in 0 families; unknown 1.0000 (1.00)"
+        );
+    }
+
+    #[test]
+    fn light_variants_can_win_before_cutoff_and_the_tail_is_counted() {
+        let mut sums = std::collections::HashMap::new();
+        for n in 0..50 {
+            sums.insert(format!("CS_Set{n:02} [compute {n:016x}]"), mark(2, 1));
+        }
+        for n in 50..55 {
+            sums.insert(format!("CS_Group_{n} [compute {n:016x}]"), mark(1, 1));
+        }
+        let summary = dispatch_families(&sums, 1000, 1.0);
+        assert!(summary.starts_with("CS_Group 5.0000 (5.00); CS_Set00 2.0000 (1.00); "));
+        assert_eq!(summary.matches("CS_Set").count(), 15);
+        assert!(summary.ends_with("other_named 70.0000 (35.00) in 35 families; unknown 0.0000 (0.00)"));
     }
 }
