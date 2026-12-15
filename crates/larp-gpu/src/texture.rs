@@ -329,7 +329,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
             crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+            list.note_op(|| "direct alias copy".to_owned());
             // SAFETY: an open list and live compatible resources (`from` is in
             // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
             unsafe { list.list.CopyResource(to, from) };
@@ -364,7 +364,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     );
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    list.note_op(|| "staged alias copy".to_owned());
     // The timing run's slowest programs: what this copy moves.
     #[cfg(feature = "diagnostics")]
     if crate::host::timing_run()
@@ -388,13 +388,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::copystat::where_note(
             key,
             format!(
-                "from {source:?} ({}) through a buffer of {bytes:#x} bytes ({}) into {placed:?} ({}): two texture copies \
-                 of {} parts, {}",
+                "from {} through a buffer of {bytes:#x} bytes ({}) into {}, two texture copies of {} parts",
                 side(from),
                 crate::host::heap_kind(&through.buffer),
                 side(to),
                 through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
             ),
         );
     }
