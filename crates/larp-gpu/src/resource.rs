@@ -745,6 +745,8 @@ const _: () = assert!(size_of::<PlacedFootprint>() == 32);
 
 #[cfg(test)]
 mod staged_rgba8_tests;
+#[cfg(test)]
+mod alias_tests;
 
 #[test]
 fn readback_footprint_spans_are_checked_before_recording() {

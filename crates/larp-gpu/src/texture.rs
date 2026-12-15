@@ -31,7 +31,7 @@ macro_rules! once {
 /// aliased textures directly GPU-to-GPU via `CopyResource` instead of staging
 /// through an intermediate buffer (half the VRAM bandwidth, zero staging
 /// allocation, zero staging barriers).
-fn alias_direct_enabled() -> bool {
+pub(crate) fn alias_direct_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = !std::env::var("LARP_ALIAS_DIRECT")
@@ -44,6 +44,20 @@ fn alias_direct_enabled() -> bool {
 /// Counts of direct vs staged alias copies for diagnostics.
 static ALIAS_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
 static ALIAS_STAGED_HITS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn alias_line(frames: f64) {
+    let direct = ALIAS_DIRECT_HITS.swap(0, Ordering::Relaxed);
+    let staged = ALIAS_STAGED_HITS.swap(0, Ordering::Relaxed);
+    if (direct | staged) != 0 {
+        let n = frames.max(1.0);
+        tracing::info!("texture alias copies per frame: direct {:.2}, staged {:.2}", direct as f64 / n, staged as f64 / n);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn alias_counts() -> [u64; 2] {
+    [ALIAS_DIRECT_HITS.load(Ordering::Relaxed), ALIAS_STAGED_HITS.load(Ordering::Relaxed)]
+}
 
 /// Returns a typeless format-family tag for DXGI formats that D3D12 allows
 /// direct `CopyResource` between (same family => bit-compatible direct copy).
@@ -160,8 +174,15 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy plans of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+/// Recheck the source when memory is reused by a different render target.
+/// Weak identities prevent address reuse without keeping GPU memory alive.
+struct CachedPlan {
+    source: std::sync::Weak<crate::resource::HostTexture>,
+    target: std::sync::Weak<crate::resource::HostTexture>,
+    plan: Arc<AliasPlan>,
+}
+
+static THROUGH: Mutex<Option<HashMap<usize, CachedPlan>>> = Mutex::new(None);
 
 /// Two failed GetCopyableFootprints queries can agree on UINT64_MAX.
 /// Check the totals before reading either layout or sizing the buffer.
@@ -172,32 +193,39 @@ fn staged_alias_bytes([from, to]: [u64; 2]) -> Option<u64> {
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
-/// the list reads the view
-/// and again whenever the list used `source` in another way since (wrote
-/// it).
+/// layer are copied directly within a compatible format family, through
+/// a buffer otherwise. Refresh after a write even if another view already
+/// read the source. See larpcity/larp#6697.
 /// False if the copy cannot be made: the view shows what `placed`'s own
 /// host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(target), Some(origin)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    if Arc::ptr_eq(&target, &origin) {
+        return false;
+    }
+    list.uses(source, &origin, COPY_SOURCE);
+    let Some(capture) = list.alias_needed(&target, &origin) else {
+        return true;
+    };
+    let (to, from) = (&target.texture, &origin.texture);
     let Some(host) = host() else { return false };
     let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(plan) => plan.clone(),
-            None => {
+            Some(entry) if entry.source.as_ptr() == Arc::as_ptr(&origin)
+                && entry.target.as_ptr() == Arc::as_ptr(&target) => entry.plan.clone(),
+            _ => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
+                let plan = if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
                     tracing::debug!(
                         view = ?placed,
                         texture = ?source,
@@ -207,9 +235,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         read_as = of_to.Format.0,
                         "alias copies: using direct CopyResource (LARP_ALIAS_DIRECT)"
                     );
-                    let plan = Arc::new(AliasPlan::Direct);
-                    map.insert(placed as usize, plan.clone());
-                    plan
+                    Arc::new(AliasPlan::Direct)
                 } else {
                     // Levels times layers (a volume's slices are one part).
                     let count = |d: &D3D12_RESOURCE_DESC| {
@@ -281,28 +307,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
                     );
                     let [of_written, of_read] = rows;
-                    let plan = Arc::new(AliasPlan::Through(Through {
+                    Arc::new(AliasPlan::Through(Through {
                         buffer,
                         parts: of_written.into_iter().zip(of_read).collect(),
-                    }));
-                    map.insert(placed as usize, plan.clone());
-                    plan
-                }
+                    }))
+                };
+                map.insert(placed as usize, CachedPlan {
+                    source: Arc::downgrade(&origin),
+                    target: Arc::downgrade(&target),
+                    plan: plan.clone(),
+                });
+                plan
             }
         }
     };
-    let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
-    // a layout shaders read it in, which holds a copy's read
-    // (`crate::barriers`); the view's own texture is one the title does
-    // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
-        return true;
-    }
-    crate::list::uses(list, placed, COPY_DEST);
+    // The source layout admits a copy read. The alias is in COMMON, which
+    // promotes to COPY_DEST. Only publish a generation after recording it.
+    list.uses(placed, &target, COPY_DEST);
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
@@ -312,6 +333,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             // SAFETY: an open list and live compatible resources (`from` is in
             // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
             unsafe { list.list.CopyResource(to, from) };
+            list.alias_recorded(capture);
             return true;
         }
         AliasPlan::Through(through) => {
@@ -395,6 +417,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    list.alias_recorded(capture);
     true
 }
 

@@ -2663,14 +2663,76 @@ struct Named {
     /// together.
     last: u32,
     seen: u32,
-    /// A command of the list writes it, or a barrier of the title's in the
-    /// list takes it to a layout the title writes it in.
-    write: bool,
+    /// Zero until a write or a barrier into a writable layout. A read can
+    /// change `last` without erasing the write that an alias needs to see.
+    writes: TextureWrites,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, writes: TextureWrites::default() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TextureWrites(u64);
+
+impl TextureWrites {
+    fn after(self, write: bool) -> Self {
+        if write { Self(self.0.wrapping_add(1).max(1)) } else { self }
+    }
+}
+
+/// The list's named copies pin these identities through the last use.
+/// Only aliases pay for an extra entry, not every texture in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AliasCopy {
+    target: usize,
+    source: usize,
+    source_writes: TextureWrites,
+    target_writes: TextureWrites,
+}
+
+impl AliasCopy {
+    fn recorded(mut self) -> Self {
+        // Recording the copy itself writes the destination exactly once.
+        self.target_writes = self.target_writes.after(true);
+        self
+    }
+}
+
+#[cfg(test)]
+mod alias_generation_tests {
+    use super::*;
+
+    #[test]
+    fn reads_preserve_writes_and_recording_accounts_for_one_destination_write() {
+        let before = AliasCopy {
+            source: 1,
+            target: 2,
+            source_writes: TextureWrites(7),
+            target_writes: TextureWrites(0),
+        };
+        let applied = before.recorded();
+        assert_eq!(applied.target_writes, TextureWrites(1));
+        assert_eq!(applied.source_writes, before.source_writes.after(false));
+        assert_ne!(applied, AliasCopy { source: 3, ..applied });
+        assert_ne!(applied, AliasCopy { source_writes: applied.source_writes.after(true).after(false), ..applied });
+        assert_ne!(applied, AliasCopy { target_writes: applied.target_writes.after(true), ..applied });
+        assert_ne!(TextureWrites(u64::MAX).after(true), TextureWrites::default());
+    }
+
+    #[test]
+    fn list_reset_drops_alias_history() {
+        let mut deferred = Deferred::default();
+        deferred.aliases.insert(2, AliasCopy {
+            source: 1,
+            target: 2,
+            source_writes: TextureWrites(3),
+            target_writes: TextureWrites(5),
+        });
+        deferred.clear();
+        assert!(deferred.aliases.is_empty());
     }
 }
 
@@ -4350,6 +4412,8 @@ struct Deferred {
     refreshed: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
+    /// The last copy actually recorded into each format alias of this list.
+    aliases: FastMap<usize, AliasCopy>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -4467,6 +4531,7 @@ impl Deferred {
             held,
             refreshed,
             textures,
+            aliases,
             writes,
             backs,
             wrote,
@@ -4495,6 +4560,7 @@ impl Deferred {
         held.reuse();
         refreshed.reuse();
         textures.reuse();
+        aliases.reuse();
         writes.reuse();
         backs.reuse();
         wrote.reuse();
@@ -5186,7 +5252,7 @@ impl Touch {
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             if list.has_dirty(DIRTY_NAMED) {
                 for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.writes.0 != 0;
                 }
             }
             {
@@ -12839,13 +12905,34 @@ impl HostList {
         self.indirect_epoch.load(Ordering::Relaxed)
     }
 
+    /// Called after noting the source read. Remember its generation even
+    /// when a normal shader read or a different alias already saw the write.
+    pub(crate) fn alias_needed(
+        &self,
+        target: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Option<AliasCopy> {
+        let target = std::sync::Arc::as_ptr(target) as usize;
+        let source = std::sync::Arc::as_ptr(source) as usize;
+        let capture = {
+            let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let writes = |key| named.get(&key).map(|n| n.writes).unwrap_or_default();
+            AliasCopy { target, source, source_writes: writes(source), target_writes: writes(target) }
+        };
+        (self.deferred().aliases.get(&target) != Some(&capture)).then_some(capture)
+    }
+
+    pub(crate) fn alias_recorded(&self, capture: AliasCopy) {
+        self.deferred().aliases.insert(capture.target, capture.recorded());
+    }
+
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
         self.note_gpu_commands(|| !write);
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
-        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
+        let cacheable = !write && !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
         let slot = used_lately_slot(copy_ptr);
         if cacheable
             && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
@@ -12876,7 +12963,7 @@ impl HostList {
             }
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
-            n.write |= write;
+            n.writes = n.writes.after(write);
             if cacheable {
                 self.used_lately_wanted[slot].store(wanted, Ordering::Relaxed);
                 self.used_lately_copy[slot].store(copy_ptr, Ordering::Relaxed);
@@ -12954,7 +13041,8 @@ impl HostList {
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            n.writes = n.writes.after(written);
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
@@ -13112,7 +13200,8 @@ impl HostList {
         if !colour {
             self.mark_dirty(DIRTY_NAMED);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            let n = named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth));
+            n.writes = n.writes.after(true);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
@@ -13302,6 +13391,7 @@ impl HostList {
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
+                && deferred.aliases.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
                 && deferred.at_close.is_empty())
@@ -15915,6 +16005,9 @@ impl Meter {
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
+        if crate::cardzones::times() {
+            crate::texture::alias_line(frames);
+        }
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
