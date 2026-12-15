@@ -113,7 +113,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_SHADER_NAMES",
     "LARP_AMBIENT_1070",
+    // Selects an already-built host pass without changing translated shaders.
+    "LARP_AMBIENT_SPECULAR_BOUND",
     "LARP_MVFG_PREWARM",
     "LARP_MVFG_FAST",
     "LARP_TRACY_FINE",
@@ -764,6 +767,7 @@ mod tests {
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB",
+            "LARP_SHADER_NAMES", "LARP_AMBIENT_SPECULAR_BOUND", "LARP_AMBIENT_1070",
             "LARP_DISPLAY_MODE", "Larp_Haptics_Gain_Db",
             "LARP_RESIDENCY_PRIORITY", "LARP_PACE_FPS", "LARP_DYN_LOD",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
@@ -778,6 +782,7 @@ mod tests {
             "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
             "LARP_GAME_DIR", "LARP_CAPTURE_WORLD", "LARP_DLSS_PATH_2",
             "LARP_DISPLAY_MODE_TEST", "LARP_HAPTICS_GAIN_DB_2", "LARP_RESOLUTION", "LARP_HDR",
+            "LARP_SHADER_NAMES_EXTRA", "LARP_AMBIENT_SPECULAR_BOUND_ALT",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
