@@ -308,6 +308,11 @@ fn configure_pascal(child: &mut Command, root: &Path, launch: &config::LaunchOpt
             })
             .env("LARP_HOST_RAM_FLOOR_MB", "2048")
             .env("LARP_MVFG_PREWARM", "1");
+        // Some miss passes bind the rays' image without a usable depth.
+        // Keep the user's explicit override, including the opt-out (0).
+        if std::env::var_os("LARP_AMBIENT_SPECULAR_BOUND").is_none() {
+            child.env("LARP_AMBIENT_SPECULAR_BOUND", "1");
+        }
         let light = root.join("ambient-live.txt");
         if light.is_file() {
             child.env("LARP_AMBIENT_LIVE", light);
@@ -1151,6 +1156,12 @@ mod tests {
         launch.pascal_tuning = true;
         launch.pipeline_limit = "1".into();
         let env = environment(&launch);
+        if std::env::var_os("LARP_AMBIENT_SPECULAR_BOUND").is_some() {
+            assert!(!env.contains_key("LARP_AMBIENT_SPECULAR_BOUND"));
+        } else {
+            assert_eq!(env["LARP_AMBIENT_SPECULAR_BOUND"], "1");
+        }
+        assert!(!env.contains_key("LARP_RAYMISS_REPLACED"));
         assert_eq!(env["LARP_IN_WORLD_PIPELINE_WORKERS"], "1");
         assert_eq!(env["LARP_SKIP_SHADOW_MESH"], "far");
         for (distance, expected) in [("three", "keep=3"), ("full", "off")] {
@@ -1376,6 +1387,7 @@ mod tests {
     #[test]
     fn unmanaged_larp_overrides_pass_through() {
         for key in [
+            "LARP_AMBIENT_SPECULAR_BOUND",
             "LARP_CARD_TIMES",
             "LARP_PIPELINE_WORKERS",
             "LARP_SL_BUFFERS",
