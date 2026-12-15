@@ -55,6 +55,7 @@ These projects are credited in VODKA's own credit list; their code, fixes or ref
 - **Universal MFG-Unlocker**, by dashdogy — native DLSS Frame Generation unlock on RTX 20/30/40.
 - **OceanDrive**, by SpaYco and contributors — async PSO compilation and shader-heap setup.
 - **Upstream `larpcity/larp`** contributors — the CPU/GPU/DXR/shader improvements integrated into VODKA.
+  - FSR stack-based dispatch bookkeeping from Altroo, [larpcity/larp#3756](https://github.com/larpcity/larp/pull/3756), commit 14bcf808d3e81e4eb0da2dfe0dd5f7355bad2424 (GPL-3.0-or-later).
 - **GIMZZY** — audio crackling fixes, RAM/VRAM leak cures and GPU overlap improvements.
 - **DropItLikeItsHot** (`RicerBoy/DropItLikeItsHot`), **MiniXS** (`Androtim/MiniXS`) and **Boxon** (`CaullenOmdahl/Boxon`) — descriptor, watch and worker fixes.
 
