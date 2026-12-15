@@ -125,6 +125,14 @@ try {
     $copy = Fixture 'copy' @($w1 | ForEach-Object { "[10:12:34] [stderr] $_" })
     Reject { & $Bench -AnalyzeLog $copy -Run 1 -FirstWindow 1 -WindowCount 1 } 'Launcher Copy' 'Copy guard still active'
     $fg = @('XeSS frame generation: its swap chain presents', 'frame generation: off')
+    $xe = @($fg[0], 'XeSS frame generation: generating shown=2')
+    $oldIntel = Fixture 'old-intel' ($meta + $xe + $w1)
+    $newIntel = Fixture 'new-intel' ($meta + $xe + @($w1[0].Replace(' intervals_us=', ' shown_complete=true intervals_us='), $w1[1], $w1[2]))
+    $oldRate = & $Bench -AnalyzeLog $oldIntel -Run 1 -FirstWindow 1 -WindowCount 1
+    $newRate = & $Bench -AnalyzeLog $newIntel -Run 1 -FirstWindow 1 -WindowCount 1
+    Check $oldRate.shownFps $null 'old XeSS sample has no measured output'
+    Check $oldRate.baseFps $newRate.baseFps 'exact base independent of XeSS reporting'
+    Check ($newRate.shownFps -gt 0) $true 'exact XeSS output available'
     $fgIn = Fixture 'fg-in' ($meta + $s1 + $fg + $s2)
     $fgOut = Fixture 'fg-out' ($meta + $fg + $s1 + $s2)
     $fgCross = Fixture 'fg-cross' ($meta + @($fg[0]) + $s1 + @($fg[1]) + $s2)

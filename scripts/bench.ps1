@@ -333,6 +333,12 @@ try {
         } elseif ($line -match '\bframe sample ') {
             if ($pending.Count) { throw 'Duplicate or out-of-order frame sample before host line.' }
             $pending.sample = $true
+            # Older XeSS proxies only advanced shown for the base Present.
+            # Keep the raw field for validation even when output is unknown.
+            if ($generation -like 'XeSS *' -or $line -cmatch '\bshown_complete=') {
+                $pending.shownIncomplete = $line -cnotmatch '\bshown_complete=true(?=\s|,|$)' -or
+                    [regex]::Matches($line, '\bshown_complete=').Count -ne 1
+            }
             if ($line -cmatch '\bintervals_us=\[([0-9]{1,10}(?:, *[0-9]{1,10})*)\]') {
                 $samples = [long[]]($Matches[1] -split ', *')
                 $stats = $samples | Measure-Object -Minimum -Maximum -Sum
@@ -419,7 +425,7 @@ try {
                         if (!$selected.ContainsKey($entry.Key)) { $selected[$entry.Key] = $entry.Value }
                         elseif ($selected[$entry.Key] -ne $entry.Value) { $selected[$entry.Key] = 'mixed' }
                     }
-                    if ($pending.ContainsKey('shown')) { $shown += $pending.shown }
+                    if ($pending.ContainsKey('shown') -and !$pending['shownIncomplete']) { $shown += $pending.shown }
                     else { $allShown = $false }
 
                     # dt_ms is rounded to tenths of a millisecond. Sparse threshold

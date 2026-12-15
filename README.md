@@ -261,8 +261,10 @@ Compare `timed_windows` and `raw_windows` with `windows`. Base FPS needs timing 
 every accepted window. P50, P95, P99 and the longest interval need complete raw
 intervals; 1% lows also require at least 100 frames. CPU utilization and draw counts
 are snapshots. GPU queue activity estimates work submitted by this process.
-`generation` is the configured mode; `shown_fps` counts host presents, which can differ
-from the pictures actually displayed by an XeSS swap chain.
+`generation` names the configured mode. `shown_fps` counts accepted presentations
+and extra pictures reported by the provider. It does not measure monitor scanout.
+An incomplete XeSS report or a legacy XeSS sample without `shown_complete=true`
+leaves output FPS blank. Base timing is still available.
 
 
 The CSV reports `mesh_fill_pct` across retired CPU batches, counting duplicate jobs once

@@ -4,8 +4,8 @@ host_snapshot_*_fps and draw counts sample the final short host interval, not a 
 *_window_fps use frames divided by duration for each full window. On older logs
 without complete timing coverage these three columns are blank; use the explicit
 host snapshot columns for the previous short-interval readings.
-Generation is the configured provider, not proof of output. shown_fps counts
-host presents; XeSS may present extra pictures internally.
+Generation names the configured provider. shown_fps includes reported extra
+pictures. Older XeSS windows and incomplete reports leave this field blank.
 Base FPS requires timings for every window; tails require every raw interval.
 """
 
@@ -137,7 +137,10 @@ def parse(lines, min_draws):
             continue
         if match := re.search(r"max_render=(\d+x\d+) max_upscale=(\d+x\d+)", line):
             render, output = match.groups()
-        if match := re.search(r"XeSS frame generation: its swap chain presents\b.*?\bmultiplier=([1-9]\d*)\b", line):
+        if "XeSS frame generation: its swap chain presents" in line:
+            match = re.search(r"\bmultiplier=([2-4])\b", line)
+            generator = f"XeSS {match[1]}x" if match else "XeSS pending"
+        elif match := re.search(r"XeSS frame generation: generating\s+shown=([2-4])\b", line):
             generator = f"XeSS {match[1]}x"
         elif match := re.search(r"(\w+) frame generation: on, .*?\((\d+x)\)", line):
             generator = " ".join(match.groups())
@@ -156,6 +159,9 @@ def parse(lines, min_draws):
                         pending[key] = number
                 elif key in COUNTER_FIELDS and value.isdigit() and int(value) < 2**64:
                     pending[key] = int(value)
+            markers = re.findall(r"\bshown_complete=([^\s,]*)", line)
+            if (markers or generator.startswith("XeSS ")) and markers != ["true"]:
+                pending.pop("shown", None)
             # Bound each token before conversion: intervals are u32 microseconds.
             if match := re.search(r"\bintervals_us=\[([0-9]{1,10}(?:, *[0-9]{1,10})*)\]", line):
                 intervals = list(map(int, match[1].split(",")))

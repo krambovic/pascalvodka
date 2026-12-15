@@ -38,6 +38,19 @@ try {
     Check $legacy.baseFps 10 'legacy raw-only rate'
     Check $legacy.shownFps 10 'legacy shown rate'
     Check $legacy.p95ms 100 'legacy distribution'
+    $intel = 'XeSS frame generation: its swap chain presents multiplier=2'
+    $gen = 'XeSS frame generation: generating shown=2'
+    $mixed = 'frame sample shown=3 shown_complete=true intervals_us=[100000, 100000]'
+    Check (Analyze @($intel, $raw, $timing, $headline)).shownFps $null 'legacy XeSS pending'
+    Check (Analyze @($intel, $gen, $raw, $timing, $headline)).shownFps $null 'legacy XeSS active'
+    $row = Analyze @($intel, $gen, $mixed, $timing, $headline)
+    Check $row.shownFps 15 'XeSS reported pictures'
+    Check $row.baseFps 10 'XeSS base unchanged'
+    foreach ($marker in 'false', 'truex', 'true shown_complete=true') {
+        $row = Analyze @($intel, $gen, $mixed, $timing, $headline, $mixed.Replace('true', $marker), $timing, $headline)
+        Check $row.shownFps $null 'incomplete XeSS window excludes output'
+        Check $row.baseFps 10 'incomplete XeSS window retains base'
+    }
     $tail = Analyze @($timing, $headline, $raw, $timing.Replace('200000 us', '0 us'))
     Check $tail.windows 1 'truncated final interval has no host line'
 

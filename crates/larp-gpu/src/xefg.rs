@@ -184,6 +184,15 @@ static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 /// capped multiplier (`> 0`) so the overlay and logs can explain why.
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
+static MISSING_REPORTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn missing_reports() -> u64 {
+    MISSING_REPORTS.load(Relaxed)
+}
+
+pub(crate) fn generating() -> bool {
+    SHOWN_EACH.load(Relaxed) > 1
+}
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
 pub(crate) fn status() -> Option<(String, u32)> {
@@ -298,6 +307,7 @@ struct Running {
     xell: Handle,
     id: u32,
     flags: u32,
+    multiplier: u32,
     enabled: bool,
     tagged: bool,
     /// The frame id last given to `xellSleep`.
@@ -312,6 +322,7 @@ struct Meter {
     last: Option<std::time::Instant>,
     presents: u32,
     shown: u64,
+    missing: u32,
     longest_ms: f32,
     over_50: u32,
     over_100: u32,
@@ -328,6 +339,7 @@ impl Meter {
             last: None,
             presents: 0,
             shown: 0,
+            missing: 0,
             longest_ms: 0.0,
             over_50: 0,
             over_100: 0,
@@ -338,7 +350,7 @@ impl Meter {
         }
     }
 
-    fn presented(&mut self, shown: u32) {
+    fn presented(&mut self, shown: Option<u32>) {
         let now = std::time::Instant::now();
         if let Some(last) = self.last {
             let ms = now.duration_since(last).as_secs_f32() * 1000.0;
@@ -348,13 +360,15 @@ impl Meter {
         }
         self.last = Some(now);
         self.presents += 1;
-        self.shown += u64::from(shown.max(1));
+        self.shown += u64::from(shown.unwrap_or(0));
+        self.missing += u32::from(shown.is_none());
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
+                missing_reports = self.missing,
                 "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
-                self.shown as f64 / secs,
+                if self.missing == 0 { self.shown as f64 / secs } else { f64::NAN },
                 self.longest_ms,
                 self.over_50,
                 self.over_100,
@@ -473,7 +487,9 @@ pub(crate) fn swap_chain(
         multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg, xell, id: 0, flags, multiplier: actual, enabled: false, tagged: false, slept: None, meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -626,22 +642,43 @@ pub(crate) fn before_present() {
     }
 }
 
-/// Right after the present call: what the present showed.
-pub(crate) fn after_present() {
+// DXGI has counted the accepted base present already. A failed call can
+// leave last_status referring to the preceding frame.
+fn reported_frames(accepted: bool, enabled: bool, multiplier: u32, code: i32, status: &PresentStatus) -> Option<u32> {
+    if !accepted {
+        return Some(0);
+    }
+    if !enabled {
+        return Some(1);
+    }
+    if code != SUCCESS || status.frame_gen_result < 0 || !(1..=multiplier).contains(&status.frames_presented)
+        || (status.frames_presented > 1 && status.is_frame_gen_enabled == 0)
+    {
+        return None;
+    }
+    Some(status.frames_presented)
+}
+
+/// Read Intel's report once per call, even when DXGI refused the present.
+pub(crate) fn after_present(accepted: bool) {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let code = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
     r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
+    let shown = reported_frames(accepted, r.enabled, r.multiplier, code, &status);
+    r.meter.presented(shown);
+    if shown.is_none() {
+        MISSING_REPORTS.fetch_add(1, Relaxed);
+    }
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
-    if r.enabled && status.frame_gen_result < 0 {
+    if r.enabled && code == SUCCESS && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
         static SAID: AtomicU32 = AtomicU32::new(0);
@@ -651,10 +688,36 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+    if let Some(n) = shown.filter(|&n| n > 1) {
+        let extra = u64::from(n - 1);
+        crate::overlay::perf::presented_more(extra);
+        if GENERATED.fetch_add(extra, Relaxed) == 0 {
+            tracing::info!(shown = n, "XeSS frame generation: generating");
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+        SHOWN_EACH.store(n, Relaxed);
+    }
+}
+
+#[test]
+fn accepted_xess_reports_count_only_valid_extras() {
+    let mut status = PresentStatus { frames_presented: 2, frame_gen_result: 0, is_frame_gen_enabled: 1 };
+    assert_eq!(reported_frames(false, true, 2, SUCCESS, &status), Some(0));
+    assert_eq!(reported_frames(true, false, 2, SUCCESS, &status), Some(1));
+    assert_eq!(reported_frames(true, true, 2, -1, &status), None);
+    status.frame_gen_result = -1;
+    assert_eq!(reported_frames(true, true, 2, SUCCESS, &status), None);
+    status.frame_gen_result = 0;
+    status.is_frame_gen_enabled = 0;
+    assert_eq!(reported_frames(true, true, 2, SUCCESS, &status), None);
+    status.is_frame_gen_enabled = 1;
+    for n in [0, 3, u32::MAX] {
+        status.frames_presented = n;
+        assert_eq!(reported_frames(true, true, 2, SUCCESS, &status), None);
+    }
+    for multiplier in 2..=4 {
+        for n in 1..=multiplier {
+            status.frames_presented = n;
+            assert_eq!(reported_frames(true, true, multiplier, SUCCESS, &status), Some(n));
+        }
     }
 }

@@ -14,6 +14,18 @@ def summaries(*lines):
 
 
 class ReportTest(unittest.TestCase):
+    def test_xess_output_requires_complete_presentation_reports(self):
+        intel = "XeSS frame generation: its swap chain presents multiplier=2"
+        generated = "XeSS frame generation: generating shown=2"
+        sample = "frame sample shown=3 shown_complete=true intervals_us=[100000, 100000]"
+        row, = summaries(intel, generated, sample, FRAME)
+        self.assertEqual((row["base_fps"], row["shown_fps"]), (10, 15))
+        for marker in ("", "shown_complete=false", "shown_complete=truex", "shown_complete=true shown_complete=true"):
+            bad = sample.replace("shown_complete=true", marker)
+            row, = summaries(intel, generated, sample, FRAME, bad, FRAME)
+            self.assertEqual(row["base_fps"], 10)
+            self.assertNotIn("shown_fps", row)
+
     def test_active_xess_multiplier_not_request_or_startup_default(self):
         xess, fsr, off = summaries(
             "frame generation off at the start",

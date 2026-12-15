@@ -15725,7 +15725,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
-    shown_at_start: Option<u64>,
+    shown_at_start: Option<(u64, u64)>,
     /// Sum over recording workers, including frames below the hitch threshold.
     pso_wait_us: u64,
     /// [`hitch_read`]'s counters at the present before (`LARP_HITCH_MS`).
@@ -15766,7 +15766,8 @@ impl Meter {
         use crate::overlay::perf;
         let pso_wait = std::mem::take(&mut self.pso_wait_us);
         let shown = perf::present_count();
-        let Some(before) = self.shown_at_start.replace(shown) else { return };
+        let missing = crate::xefg::missing_reports();
+        let Some((before, missed)) = self.shown_at_start.replace((shown, missing)) else { return };
         if self.intervals.is_empty() {
             return;
         }
@@ -15774,6 +15775,7 @@ impl Meter {
         let video = host().and_then(|h| h.video_memory_groups());
         tracing::info!(
             shown = shown.saturating_sub(before),
+            shown_complete = missing == missed,
             pso_wait_us = ?(hitch_threshold_us() != 0).then_some(pso_wait),
             gpu_busy = format_args!("{gpu_busy:.1}"),
             cpu = ?cpu.map(|v| v.0),
@@ -15840,7 +15842,7 @@ impl Meter {
             [[0; 2]; 2]
         };
         if self.presented.is_none() && crate::cardzones::times() {
-            self.shown_at_start = Some(crate::overlay::perf::present_count());
+            self.shown_at_start = Some((crate::overlay::perf::present_count(), crate::xefg::missing_reports()));
         }
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
@@ -16565,10 +16567,10 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                let accepted = presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
-                    crate::xefg::after_present();
+                    crate::xefg::after_present(accepted);
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());

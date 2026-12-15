@@ -94,8 +94,7 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Frames shown by a present beyond the one it was given: those Streamline's
-/// frame generation adds to it.
+/// Extras reported by Streamline or the Intel swap chain.
 pub(crate) fn presented_more(n: u64) {
     PRESENTS.fetch_add(n, Ordering::Relaxed);
 }
@@ -374,7 +373,7 @@ mod sampler {
         minute_ns: u128,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        presents: VecDeque<(Instant, u64, u64)>,
     }
 
     impl Sampler {
@@ -592,7 +591,7 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed), crate::xefg::missing_reports()));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -801,21 +800,20 @@ mod sampler {
     }
 
     impl Sampler {
+        fn output_rate(&self) -> Option<f64> {
+            let &(t0, c0, m0) = self.presents.front()?;
+            let &(t1, c1, m1) = self.presents.back()?;
+            (t1 > t0 && m1 == m0).then(|| (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+        }
+
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
-            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
-                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    Some(match xess {
-                        Some(shown_each) => rate * f64::from(shown_each),
-                        None => rate,
-                    })
-                }
-                _ => None,
+            let shown = if crate::dlssfg::generated_each() > 0 || crate::xefg::generating() {
+                self.output_rate()
+            } else {
+                None
             };
             let (n, sum) = self.recent();
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
@@ -992,6 +990,19 @@ mod sampler {
                 sorted.sort_by(f32::total_cmp);
                 assert_eq!(graph_median(&times), sorted[sorted.len() / 2]);
             }
+        }
+
+        #[test]
+        fn output_rate_tracks_single_and_generated_presents_without_extrapolation() {
+            let now = Instant::now();
+            let mut s = Sampler::new(Size::Simple as u32, now);
+            s.presents.push_back((now, 20, 4));
+            assert_eq!(s.output_rate(), None);
+            // Three accepted calls, one with a single picture and two with two.
+            s.presents.push_back((now + Duration::from_millis(250), 25, 4));
+            assert_eq!(s.output_rate(), Some(20.0));
+            s.presents.push_back((now + Duration::from_millis(500), 29, 5));
+            assert_eq!(s.output_rate(), None);
         }
 
         #[test]
