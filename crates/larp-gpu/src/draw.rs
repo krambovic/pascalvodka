@@ -3489,10 +3489,8 @@ impl State {
         }
     }
 
-    /// Where the draw record of the mesh record at `offset` of the host
-    /// copy `args`, drawn as `vertices` vertices a group, is once converted
-    /// (`crate::meshemu::Batch`): the offset in the open batch's scratch
-    /// buffer. `None` if it cannot be converted.
+    /// Test entry point for explicit source buffers.
+    #[cfg(test)]
     fn corner_place(
         &mut self,
         list: &HostList,
@@ -3500,20 +3498,36 @@ impl State {
         offset: u64,
         vertices: u32,
     ) -> Option<u64> {
-        // A cut changes lists and a reset gives the same list a fresh ID.
-        // Check before touching the previous recording's upload pointer.
-        if let Some(b) = &mut self.corner
+        Self::place_in_batch(
+            &mut self.corner, (&mut self.host_pipeline, &mut self.host_roots[1]),
+            list, args, offset, vertices,
+        )
+    }
+
+    /// Only borrow the batch and bindings. The source can then stay
+    /// borrowed from the memo until refresh and placement have finished.
+    #[inline]
+    fn place_in_batch(
+        corner: &mut Option<crate::meshemu::Batch>,
+        (pipeline, root): (&mut usize, &mut usize),
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        offset: u64,
+        vertices: u32,
+    ) -> Option<u64> {
+        // Check the list ID before touching an upload pointer from a cut or reset.
+        if let Some(b) = corner
             && b.list_id == list.id()
             && let Some(at) = b.place(args.id(), offset, vertices)
         {
             return Some(at);
         }
-        self.corner = None;
+        *corner = None;
         let mut b = crate::meshemu::Batch::open(list, args)?;
-        self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        *pipeline = 0;
+        *root = 0;
         let at = b.place(args.id(), offset, vertices);
-        self.corner = Some(b);
+        *corner = Some(b);
         at
     }
 
@@ -8943,25 +8957,37 @@ impl State {
             return Err(SkyPolicy);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return Err(Arguments);
         };
-        let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
-                None => {
-                    why("count outside title buffers");
-                    return Err(Counter);
-                }
-            },
-            None => None,
-        };
-        if kind == MESH && self.far_shadow_mesh() {
+        // A count lookup can evict the argument entry. Pending shadow targets
+        // are resolved only after both buffers have passed validation.
+        if kind == MESH && count.is_none() && self.mesh_shadow == MeshShadow::Skip {
+            my_counter_shard().shadows_left_out.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let pending = kind == MESH && matches!(self.mesh_shadow, MeshShadow::Pending(_));
+        let (args, counter) = if count.is_some() || pending {
+            let owned = args.clone();
+            let counter = match count {
+                Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+                    Some(s) => Some((s, at)),
+                    None => {
+                        why("count outside title buffers");
+                        return Err(Counter);
+                    }
+                },
+                None => None,
+            };
+            if kind == MESH && self.far_shadow_mesh() {
+                return Ok(());
+            }
+            (std::borrow::Cow::Owned(owned), counter)
+        } else {
+            (std::borrow::Cow::Borrowed(args), None)
+        };
         let offset = args.offset(arguments);
-        // What may write arguments ends the open batch of corner records.
         if kind == DISPATCH || p.stores || p.stores_by_address {
             self.corner = None;
         }
@@ -8976,7 +9002,10 @@ impl State {
                 && let Some(draw) = corner_signature()
             {
                 args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-                if let Some(at) = self.corner_place(list, &args, offset, vertices) {
+                if let Some(at) = Self::place_in_batch(
+                    &mut self.corner, (&mut self.host_pipeline, &mut self.host_roots[1]),
+                    list, &args, offset, vertices,
+                ) {
                     // The indirect path has already validated this mesh pipeline.
                     if !self.prepare_with(list, p, false) {
                         why("prepare failed");
@@ -8986,7 +9015,7 @@ impl State {
                     list.note_program(|| self.program_text("indirect corner"));
                     // SAFETY: an open list with everything set; the scratch
                     // buffer is the list's, the signature cached.
-                    let batch = self.corner.as_ref().expect("corner_place opened the batch");
+                    let batch = self.corner.as_ref().expect("corner batch is live");
                     list.note_gpu_work();
                     unsafe { list.list.ExecuteIndirect(draw, 1, &batch.scratch, at, None, 0) };
                     my_counter_shard().corner();
@@ -8994,6 +9023,8 @@ impl State {
                 }
             }
         }
+        // The general path binds more resources and can overwrite the memo.
+        let args = args.into_owned();
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
