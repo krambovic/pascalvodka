@@ -3179,6 +3179,56 @@ fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
     rects.checked_mul(factor)?.checked_mul(stride)
 }
 
+/// Draw-side decisions seen between resolve reports, not frames or GPU timings.
+/// A failed replacement can be retried after the original miss dispatch.
+#[derive(Debug, PartialEq, Eq)]
+enum ReflectionSkip {
+    SkyPolicy,
+    Layer,
+    DisabledOrEmpty,
+    NoImage,
+    ImageMismatch,
+    NoMatchingDepth,
+    NotRecorded,
+}
+
+static REFLECTION_SKIPS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn reflection_skip(reason: ReflectionSkip) {
+    if crate::cardzones::times() {
+        REFLECTION_SKIPS[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// Only called after a missing input and an unsuccessful depthless fallback.
+// A mismatched fixed-slot image must not be blamed on the depth search.
+fn missing_reflection_input(image: Option<&D3D12_RESOURCE_DESC>) -> ReflectionSkip {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    match image {
+        None => ReflectionSkip::NoImage,
+        Some(d) if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Format != DXGI_FORMAT_R11G11B10_FLOAT => {
+            ReflectionSkip::ImageMismatch
+        }
+        Some(_) => ReflectionSkip::NoMatchingDepth,
+    }
+}
+
+fn report_reflection_skips() {
+    use ReflectionSkip::*;
+    if !crate::cardzones::times() {
+        return;
+    }
+    let counts = [SkyPolicy, Layer, DisabledOrEmpty, NoImage, ImageMismatch, NoMatchingDepth, NotRecorded]
+        .map(|reason| REFLECTION_SKIPS[reason as usize].swap(0, Ordering::Relaxed));
+    if counts != [0; 7] {
+        let [sky_policy, layer, disabled_or_empty, no_image, image_mismatch, no_matching_depth, not_recorded] = counts;
+        tracing::info!(
+            sky_policy, layer, disabled_or_empty, no_image, image_mismatch, no_matching_depth, not_recorded,
+            "reflections: skip decisions since the last resolve report (including retries)"
+        );
+    }
+}
+
 /// The stand-in's counts (larp port): the resolve's direct and indirect
 /// dispatches, the stand-ins recorded after them and those that found no
 /// image; logged every 5 s.
@@ -3195,6 +3245,7 @@ fn ambient_count(which: usize) {
             *last = Some(now);
             let [direct, indirect, ran, failed] = [0, 1, 2, 3].map(|i| AMBIENT_COUNTS[i].swap(0, Ordering::Relaxed));
             tracing::info!(direct, indirect, ran, failed, "stand-in: the resolve's dispatches over 5 s");
+            report_reflection_skips();
         }
         None => *last = Some(now),
     }
@@ -5521,6 +5572,8 @@ impl State {
                 } else if resolve {
                     ambient_count(3);
                 }
+            } else if role == crate::ambient::Role::Miss {
+                reflection_skip(ReflectionSkip::DisabledOrEmpty);
             }
         }
     }
@@ -5548,9 +5601,13 @@ impl State {
     /// (Jason's house). Left out, those rays keep what the screen-space passes found. Water's
     /// are kept.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        crate::ambient::skip_sky_miss()
+        let skipped = crate::ambient::skip_sky_miss()
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA);
+        if skipped {
+            reflection_skip(ReflectionSkip::SkyPolicy);
+        }
+        skipped
     }
 
     /// A kept miss program (`raymiss=1`) of opaque or transparent surfaces,
@@ -5601,6 +5658,7 @@ impl State {
             && !(layer == crate::ambient::MISS_OPAQUE
                 || (crate::ambient::specular_alpha() && layer == crate::ambient::MISS_ALPHA))
         {
+            reflection_skip(ReflectionSkip::Layer);
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }
@@ -5744,6 +5802,7 @@ impl State {
             let bound = image.is_some_and(|(of, image, _)| without_depth(&of, image));
             crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
             if !bound {
+                reflection_skip(missing_reflection_input(image.as_ref().map(|(of, ..)| of)));
                 // Once per program (16 at most): what its tables hold.
                 static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -5809,6 +5868,7 @@ impl State {
                 return true;
             }
             if role == Role::Miss {
+                reflection_skip(ReflectionSkip::ImageMismatch);
                 crate::ambient::note_miss(MissNote::NotReady);
             }
             return false;
@@ -5826,6 +5886,9 @@ impl State {
         }
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
+        } else if role == Role::Miss {
+            // The input checks passed. Only ambient::after knows the internal reason.
+            reflection_skip(ReflectionSkip::NotRecorded);
         }
         ran
     }
@@ -9078,6 +9141,8 @@ impl State {
                 } else if resolve {
                     ambient_count(3);
                 }
+            } else if role == crate::ambient::Role::Miss {
+                reflection_skip(ReflectionSkip::DisabledOrEmpty);
             }
         }
         if kind == DISPATCH {
@@ -9886,6 +9951,23 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_reflection_input_distinguishes_image_from_depth() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        let mut image = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            ..Default::default()
+        };
+        assert_eq!(missing_reflection_input(None), ReflectionSkip::NoImage);
+        assert_eq!(missing_reflection_input(Some(&image)), ReflectionSkip::NoMatchingDepth);
+        image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert_eq!(missing_reflection_input(Some(&image)), ReflectionSkip::ImageMismatch);
+        image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        image.Format = DXGI_FORMAT(42);
+        assert_eq!(missing_reflection_input(Some(&image)), ReflectionSkip::ImageMismatch);
+    }
 
     #[test]
     fn ambient_location_requires_a_whole_slot_in_the_table_heap() {
