@@ -1464,14 +1464,7 @@ fn listed() {
         let mut containers = super::created::containers();
         let with_variant = super::created::quads();
         let drawn_keys = prior_draws();
-        let target_sets: HashSet<String> = if with_variant.is_empty() {
-            HashSet::new()
-        } else {
-            list.iter()
-                .filter(|listed| with_variant.contains(&listed.key()))
-                .filter_map(|listed| Some(listed.graphics()?.target_set()))
-                .collect()
-        };
+        let target_sets = super::created::quad_targets(&list, &with_variant);
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed

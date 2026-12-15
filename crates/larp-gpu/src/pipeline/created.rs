@@ -878,6 +878,56 @@ fn record_key(shaders: &[(&str, String)], graphics: Option<&GraphicsState>) -> S
     super::make::key_of(shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
 }
 
+/// Only target discovery is memoized. The list owns all interned streams
+/// throughout this scan, so their identities cannot be reused. Identical
+/// stream bytes imply identical decoded state, not identical shader keys.
+pub(super) fn quad_targets(list: &[Listed], keys: &HashSet<String>) -> HashSet<String> {
+    if keys.is_empty() {
+        return HashSet::new();
+    }
+    if list.len() < 64 {
+        return list.iter()
+            .filter(|item| keys.contains(&item.key()))
+            .filter_map(|item| Some(item.graphics()?.target_set()))
+            .collect();
+    }
+    quad_targets_with(list, |key| keys.contains(key), Stream::decode)
+}
+
+fn quad_targets_with(
+    list: &[Listed],
+    mut selected: impl FnMut(&str) -> bool,
+    mut decode: impl FnMut(&[u8]) -> Option<GraphicsState>,
+) -> HashSet<String> {
+    // Drop decoded states every window. Large input layouts and one-offs
+    // use transient storage; don't populate the replay index's weak links.
+    let mut recent = HashMap::new();
+    let mut targets = HashSet::new();
+    for window in list.chunks(1024) {
+        recent.clear();
+        for item in window {
+            let Some(stream) = &item.state else { continue };
+            let id = Rc::as_ptr(stream);
+            let single;
+            let g: &GraphicsState = if let Some(state) = recent.get(&id) {
+                state
+            } else {
+                let Some(state) = decode(&stream.bytes) else { continue };
+                if recent.len() < 64 && stream.bytes.len() <= 4096 && Rc::strong_count(stream) > 1 {
+                    recent.entry(id).or_insert(state)
+                } else {
+                    single = state;
+                    &single
+                }
+            };
+            if selected(&record_key(&item.shaders, Some(g))) {
+                targets.insert(g.target_set());
+            }
+        }
+    }
+    targets
+}
+
 /// The save index reuses the record buffer. Decode directly from that borrow.
 fn indexed_key(body: &[u8]) -> Option<String> {
     let (shaders, bytes) = header(body)?;
@@ -945,6 +995,64 @@ mod stream_tests {
         out
     }
 
+    #[test]
+    fn quad_targets_reuse_only_decoded_state_and_leave_replay_unpinned() {
+        let mut file = TAG.to_vec();
+        let depth = subobject(16, &40u32.to_le_bytes());
+        let large = subobject(9, &[0; 4097]);
+        for (i, state) in [
+            Some(depth.as_slice()), None, Some(&[][..]), Some(depth.as_slice()),
+            Some(large.as_slice()), Some(large.as_slice()),
+        ].into_iter().enumerate() {
+            push(&mut file, i as u64, state);
+        }
+        for i in 6..1024 {
+            push(&mut file, i, None);
+        }
+        push(&mut file, 1024, Some(&depth));
+        let (list, whole) = parse(&file);
+        assert_eq!(whole, file.len() as u64);
+        // Only the second key sharing the depth state qualifies.
+        let keys = HashSet::from([list[1].key(), list[3].key()]);
+        let expected = HashSet::from([Stream::decode(&depth).unwrap().target_set()]);
+        let mut visited = Vec::new();
+        let mut decodes = 0;
+        let actual = quad_targets_with(
+            &list,
+            |key| {
+                visited.push(key.to_owned());
+                keys.contains(key)
+            },
+            |bytes| {
+                decodes += 1;
+                Stream::decode(bytes)
+            },
+        );
+        assert_eq!(visited, [0, 2, 3, 4, 5, 1024].map(|i| list[i].key()));
+        assert_eq!(decodes, 5); // depth once per window, empty once, oversized twice
+        assert_eq!(actual, expected);
+        assert_eq!(quad_targets(&list, &keys), expected);
+        assert!(quad_targets(&list, &HashSet::new()).is_empty());
+        assert!(list.iter().filter_map(|l| l.state.as_ref()).all(|s| s.decoded.borrow().ptr_eq(&Weak::new())));
+
+        // A failed decode must not supply a default target or poison a later hit.
+        let mut attempts = 0;
+        let retried = quad_targets_with(
+            &list,
+            |key| keys.contains(key),
+            |bytes| {
+                if bytes == depth.as_slice() {
+                    attempts += 1;
+                    if attempts == 1 { return None }
+                }
+                Stream::decode(bytes)
+            },
+        );
+        assert_eq!(attempts, 3);
+        assert_eq!(retried, expected);
+        assert_eq!(quad_targets(&list[..6], &keys), expected);
+    }
+
     // Only the serial target discovery in make::listed, not file I/O, PSO creation or queueing.
     #[test]
     #[ignore = "CPU-only quad-target discovery A/B; run separately with --nocapture"]
@@ -952,39 +1060,6 @@ mod stream_tests {
         use std::time::Instant;
 
         const COUNT: u32 = 8192;
-
-        fn candidate(
-            list: &[Listed],
-            mut selected: impl FnMut(&str) -> bool,
-            mut decode: impl FnMut(&[u8]) -> Option<GraphicsState>,
-        ) -> HashSet<String> {
-            // Keep at most 32 shared states per window. The list owns the interned
-            // streams for this scan; never pin an Arc through the replay index.
-            let mut recent = HashMap::new();
-            let mut targets = HashSet::new();
-            for window in list.chunks(1024) {
-                recent.clear();
-                for item in window {
-                    let Some(stream) = &item.state else { continue };
-                    let id = Rc::as_ptr(stream);
-                    let single;
-                    let graphics: &Option<GraphicsState> = if Rc::strong_count(stream) == 1
-                        || (recent.len() == 32 && !recent.contains_key(&id))
-                    {
-                        single = decode(&stream.bytes);
-                        &single
-                    } else {
-                        recent.entry(id).or_insert_with(|| decode(&stream.bytes))
-                    };
-                    if let Some(g) = graphics
-                        && selected(&record_key(&item.shaders, Some(g)))
-                    {
-                        targets.insert(g.target_set());
-                    }
-                }
-            }
-            targets
-        }
 
         let mut layout = 1u32.to_le_bytes().to_vec();
         layout.extend_from_slice(&8u32.to_le_bytes());
@@ -994,21 +1069,21 @@ mod stream_tests {
         }
         let base = subobject(INPUT_LAYOUT, &layout);
         // High reuse, more interleaved streams than cache entries, and all unique.
-        // Per 1024 records, the 40-shape case decodes 32 cached plus 25 * 8 uncached.
-        for (shapes, expected_decodes) in [(8, 64), (40, 1856), (COUNT, COUNT)] {
+        // Each 1024-record window with 80 shapes has 64 cached plus 12 * 16 uncached.
+        for (shapes, expected_decodes) in [(8, 64), (40, 320), (80, 2048), (COUNT, COUNT)] {
             let mut file = TAG.to_vec();
             for i in 0..COUNT {
                 let shape = i % shapes;
                 let mut state = base.clone();
                 state.extend(subobject(9, &shape.to_le_bytes()));
-                state.extend(subobject(16, &[40u32, 45][shape as usize % 2].to_le_bytes()));
+                state.extend(subobject(16, &[20u32, 40, 45, 55][shape as usize % 4].to_le_bytes()));
                 push(&mut file, u64::from(i), Some(&state));
             }
             push(&mut file, u64::from(COUNT), None);
             let (list, whole) = parse(&file);
             assert_eq!(whole, file.len() as u64);
             let graphics = &list[..COUNT as usize];
-            let keys: HashSet<_> = graphics.iter().step_by(182).map(Listed::key).collect();
+            let keys: HashSet<_> = graphics.iter().step_by(181).map(Listed::key).collect();
             let legacy = || -> HashSet<String> {
                 list.iter()
                     .filter(|item| keys.contains(&item.key()))
@@ -1016,10 +1091,10 @@ mod stream_tests {
                     .collect()
             };
             let expected = legacy();
-            assert_eq!(expected.len(), 1);
+            assert_eq!(expected.len(), 4);
             let mut ordered = graphics.iter().map(Listed::key);
             let mut decoded = 0;
-            let actual = candidate(
+            let actual = quad_targets_with(
                 &list,
                 |key| {
                     assert_eq!(Some(key), ordered.next().as_deref());
@@ -1042,7 +1117,7 @@ mod stream_tests {
                 let targets = if mode == 0 {
                     legacy()
                 } else {
-                    candidate(&list, |key| keys.contains(key), Stream::decode)
+                    quad_targets(&list, &keys)
                 };
                 let us = start.elapsed().as_micros();
                 assert_eq!(targets, expected);
