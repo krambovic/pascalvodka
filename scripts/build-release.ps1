@@ -366,6 +366,7 @@ $copies = [ordered]@{
     'scripts/frame-report.py' = 'scripts\frame-report.py'
     'scripts/check-install.ps1' = 'scripts\check-install.ps1'
     'scripts/import-game.ps1' = 'scripts\import-game.ps1'
+    'scripts/bench.ps1' = 'scripts\bench.ps1'
     'Run-Pascal.cmd' = 'Run-Pascal.cmd'
     'Install.cmd' = 'Install.cmd'
     'ambient-live.txt' = 'ambient-live.txt'

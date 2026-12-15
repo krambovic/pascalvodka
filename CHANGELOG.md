@@ -2,6 +2,12 @@
 
 ### Candidate changes after Preview 1
 
+- Compare two saved benchmark runs with `scripts/bench.ps1`, now packaged alongside
+  `scripts/frame-report.py`. Adapted from PascalVODKA (CheatoOfficial/pascalvodka
+  `75b0f2e`, `43e042c`); the PowerShell tool reads logs without starting the title.
+- Report the median and longest frame time plus draw-count snapshots in the CSV.
+  Omit whole-run frame-time statistics if any selected window lacks raw intervals.
+
 - Reuse the warm pipeline manifest across harmless runtime location changes.
 - Apply XeSS F10 Off to a live chain and respect explicit software RT off values.
 - Diagnose only the matching Play child's crash record, with sanitized build context.

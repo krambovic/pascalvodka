@@ -39,6 +39,9 @@ try {
         'third-party/meshemu/d3d12.dll', 'third-party/agility/README.md')) {
         Set-FixtureFile $file 'fixture'
     }
+    $bench = 'scripts/bench.ps1'
+    Set-FixtureFile $bench 'saved-log benchmark'
+    Set-FixtureFile 'scripts/local-report.json' 'not for distribution'
     # Equal lengths, different final bytes: names and sizes alone cannot detect a mix-up.
     $agility = [ordered]@{
         'D3D12Core.dll' = 'agility-C'
@@ -190,6 +193,14 @@ try {
                 if ($stream.ReadByte() -ne -1) { throw "Trailing bytes for D3D12/$name in ZIP." }
             } finally { $stream.Dispose() }
         }
+        if (@($archive.Entries.FullName -ceq $bench).Count -ne 1 -or
+            -not $archive.GetEntry('scripts/frame-report.py') -or $archive.GetEntry('scripts/local-report.json')) {
+            throw 'Expected both reporting tools and no local report in ZIP.'
+        }
+        $reader = [IO.StreamReader]::new($archive.GetEntry($bench).Open())
+        try {
+            if ($reader.ReadToEnd() -cne 'saved-log benchmark') { throw 'Wrong benchmark in ZIP.' }
+        } finally { $reader.Dispose() }
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')

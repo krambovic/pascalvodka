@@ -209,12 +209,62 @@ multiplier still requires a restart.
 
 ## Measuring a change
 
+### Compare two saved runs in PowerShell
+
+Record the same route manually with the same renderer, resolution, settings and cache state.
+Turn frame generation off to compare base FPS. Keep the two logs separate. The benchmark
+reads saved logs only: it does not start the title, send input or change settings.
+
+From the checkout or a portable package containing the script, inspect a saved log
+without writing any files. This example selects the first Play run:
+
+```powershell
+.\scripts\bench.ps1 -AnalyzeLog .\A.log -Run 1 -Warmup 20 -Seconds 45
+```
+
+For a direct run with separate stdout, add `-CompanionStdout .\A-out.log` only if
+it belongs to that same run. This records frame generation at startup, not the
+active mode. If the latter is unknown, the comparison warns you.
+
+For a comparison, first create an empty `reports` directory. Use two distinct tags:
+
+```powershell
+.\scripts\bench.ps1 -AnalyzeLog .\A.log -Tag A -ReportDir .\reports
+.\scripts\bench.ps1 -AnalyzeLog .\B.log -Tag B -ReportDir .\reports
+.\scripts\bench.ps1 -Compare A,B -ReportDir .\reports
+```
+
+By default the tool selects the last Play run. Warmup starts at the first window
+with at least 500 draws per frame. The tool skips at least 20 seconds, then measures
+at least 45 seconds, both in whole windows. Use `-MinDraws 0 -Warmup 0 -Seconds 0`
+for the whole run. Check the draw counts
+before interpreting the change: a different scene can look like a performance gain.
+Occasional hitch lines alone cannot establish whole-run frame-time percentiles.
+
+**For a scored route, use the same independently identified first and last complete
+windows in both runs.** Use `-MinDraws 0` for explicitly matched route excerpts;
+use draws to check comparability, not to drop any selected window. Report P99
+and 1% low alongside base FPS only when their interval coverage is complete.
+
+Adapted from PascalVODKA's [benchmark](https://github.com/CheatoOfficial/pascalvodka/commit/75b0f2e417ea0f0820ca7ca9b30b4c6bc0279ba4)
+and [portable packaging](https://github.com/CheatoOfficial/pascalvodka/commit/43e042c8213afa8d4db0cc1baf669b5d58f8e673)
+(GPL-3.0-or-later). This fork uses manual playback instead of automated controls.
+
+### Inspect a log as CSV
+
 Enable GPU timing log in Advanced for detailed measurements. Read the resulting log with
 `python scripts/frame-report.py path/to/launcher.log` (Python 3.9+). Use `--min-draws 0` to include
 menus. The default 2500-draw filter is a heuristic based on the last second of each window.
-Historical logs support window FPS summaries. New samples also give interval-weighted base FPS,
-swap-chain presents per second, P95/P99, and 1% lows over at least 100 frames. CPU and queue
-utilization are snapshots. GPU queue activity estimates work submitted by this process.
+This default filtered CSV is for diagnosis, not scoring a route: a change in draw count
+can remove an entire window. Use --min-draws 0 for both independently matched excerpts.
+Compare `timed_windows` and `raw_windows` with `windows`. Base FPS needs timing for
+every accepted window. P50, P95, P99 and the longest interval need complete raw
+intervals; 1% lows also require at least 100 frames. CPU utilization and draw counts
+are snapshots. GPU queue activity estimates work submitted by this process.
+`generation` is the configured mode; `shown_fps` counts host presents, which can differ
+from the pictures actually displayed by an XeSS swap chain.
+
+
 The CSV reports `mesh_fill_pct` across retired CPU batches, counting duplicate jobs once
 per batch. `median_mesh_conversion_ms` measures GPU time per frame from conversion through
 the following barrier up to the next recorded zone. This time is included in the layer total.

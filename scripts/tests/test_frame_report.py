@@ -9,11 +9,61 @@ SAMPLE = "mesh batch sample batches=2 jobs=128 slots=512 full=0 conversions=2 mi
 
 
 def summaries(*lines):
-    rows = MODULE["parse"](["[launcher] Play synthetic", *lines], 2500)
+    rows = MODULE["parse"](["[launcher] Play \u2022 synthetic.exe", *lines], 2500)
     return list(MODULE["report"](rows))
 
 
 class ReportTest(unittest.TestCase):
+    def test_active_xess_multiplier_not_request_or_startup_default(self):
+        xess, fsr, off = summaries(
+            "frame generation off at the start",
+            "XeSS frame generation: its swap chain presents version=1.3.1 asked=4 most=2 multiplier=2",
+            "XeSS frame generation: 12.0 presents a second, 23.8 pictures shown", FRAME,
+            "FSR frame generation: on, 1 generated to each frame of the title (2x)", FRAME,
+            "[launcher] Play finished", "[launcher] Play \u2022 synthetic.exe", "frame generation off at the start",
+            "XeSS frame generation: requested 4x, running at 2x", FRAME,
+        )
+        self.assertEqual([xess["generation"], fsr["generation"], off["generation"]], ["XeSS 2x", "FSR 2x", "off"])
+
+    def test_raw_percentiles_draw_snapshots_and_worst_interval(self):
+        row, = summaries(
+            "frame sample shown=2 intervals_us=[10000, 30000]",
+            "times between presents over 2 frames: median 30.0; total interval 40000 us", FRAME,
+            "frame sample shown=1 intervals_us=[800000]", FRAME.replace("4000", "5"),
+            "frame sample shown=2 intervals_us=[20000, 100000]", FRAME.replace("4000", "3000"),
+        )
+        self.assertEqual((row["windows"], row["raw_windows"], row["timed_windows"]), (2, 2, 2))
+        self.assertEqual((row["p50_ms"], row["max_ms"]), (30, 100))  # Rust takes upper middle.
+        self.assertEqual((row["frames"], row["base_fps"], row["shown_fps"]), (4, 25, 25))
+        self.assertEqual([row[k + "_draws_snapshot"] for k in ("min", "median", "max")], [3000, 3500, 4000])
+        self.assertNotIn("low_1pct_fps", row)
+
+    def test_low_is_inverse_of_mean_of_slowest_ceil_one_percent(self):
+        intervals = [10000] * 99 + [20000, 80000]
+        row, = summaries(f"frame sample shown=101 intervals_us={intervals}", FRAME)
+        self.assertEqual(row["low_1pct_fps"], 20)
+
+    def test_mixed_coverage_weights_exact_totals_without_inventing_tails(self):
+        row, = summaries(
+            "frame sample shown=100 intervals_us=" + str([10000] * 100), FRAME,
+            "times between presents over 2 frames: median 500.0; total interval 1000000 us", FRAME,
+        )
+        self.assertEqual((row["raw_windows"], row["timed_windows"]), (1, 2))
+        self.assertEqual((row["frames"], row["base_fps"]), (102, 51))
+        for key in ("p50_ms", "p95_ms", "p99_ms", "max_ms", "low_1pct_fps", "shown_fps", "over_100ms"):
+            self.assertNotIn(key, row)
+
+    def test_missing_or_inconsistent_sample_is_not_pooled(self):
+        row, = summaries("frame sample shown=2 intervals_us=[10000, 20000]", FRAME, FRAME)
+        self.assertEqual((row["raw_windows"], row["timed_windows"]), (1, 1))
+        self.assertNotIn("base_fps", row)
+        self.assertNotIn("max_ms", row)
+        row, = summaries("frame sample shown=1 intervals_us=[10000]",
+                         "times between presents over 2 frames: median 30.0; total interval 40000 us", FRAME)
+        self.assertEqual((row["raw_windows"], row["base_fps"]), (0, 50))
+        self.assertNotIn("p95_ms", row)
+        self.assertNotIn("shown_fps", row)
+
     def test_p95_half_index_matches_host(self):
         intervals = [40000] * 105 + [200000] * 6
         row, = summaries(f"frame sample shown=111 intervals_us={intervals}", FRAME)
@@ -48,7 +98,7 @@ class ReportTest(unittest.TestCase):
 
     def test_filtered_menu_and_legacy_runs_stay_separate(self):
         first, second = summaries(FRAME, FRAME.replace("4000", "5"), SAMPLE,
-                                  "[launcher] Play finished", "[launcher] Play synthetic",
+                                  "[launcher] Play finished", "[launcher] Play \u2022 synthetic.exe",
                                   "frame sample shown=1 pso_wait_us=None intervals_us=[87000]", FRAME,
                                   "mesh batch sample batches=2 jobs=128")
         for row in (first, second):
