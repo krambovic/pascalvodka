@@ -1018,6 +1018,64 @@ fn slot_lookup_matches_a_linear_search_and_a_division() {
 }
 
 #[test]
+fn bc1_byte_lanes_wrap_without_crossing_component_boundaries() {
+    for (i, width) in [5, 6, 5, 5, 6, 5].into_iter().enumerate() {
+        let mask = (1u8 << width) - 1;
+        for value in 0..=mask {
+            for symbol in 0..=u8::MAX {
+                let mut base = BC1_MASK.to_le_bytes();
+                // Zigzag code 1 subtracts one in every neighbouring lane.
+                let mut residual = [1; 8];
+                base[i] = value;
+                residual[i] = symbol;
+                let out = bc1_endpoints(u64::from_le_bytes(residual), u64::from_le_bytes(base));
+                let mut expected = BC1_MASK.to_le_bytes();
+                for other in &mut expected[..6] {
+                    *other -= 1;
+                }
+                expected[i] = value.wrapping_add(zz(symbol, width)) & mask;
+                assert_eq!(out.to_le_bytes(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn bc1_packed_history_matches_scalar_with_arbitrary_ranks_and_dictionary_bytes() {
+    let mut rng = Rng(0x482f_31dd_958c_8016);
+    for custom in [false, true] {
+        let mut bytes = BUILTIN.to_vec();
+        if custom {
+            for byte in &mut bytes[MODELS * BUCKETS * 2..] {
+                *byte = rng.u32() as u8;
+            }
+        }
+        let t = Tables::parse_with(&bytes, false).unwrap();
+        let mut records = vec![0u8; 12 * 4097];
+        for (i, record) in records.chunks_exact_mut(12).enumerate() {
+            for byte in &mut *record {
+                *byte = rng.u32() as u8;
+            }
+            if i < 256 {
+                record[0] = 0;
+                record[1] = 255;
+            }
+        }
+        let mut reference = vec![0u8; 8 * 4097];
+        let mut actual = vec![0x71; reference.len() + 2];
+        plain(
+            records.chunks_exact(12), reference.chunks_exact_mut(8), &t.bc1, &BC1,
+            |s| bc1_residual(&t, s), bc1_pack,
+        ).unwrap();
+        bc1_blocks(records.chunks_exact(12), actual[1..=reference.len()].chunks_exact_mut(8), &t).unwrap();
+        assert_eq!((actual[0], actual[reference.len() + 1]), (0x71, 0x71));
+        for (index, (a, b)) in actual[1..].chunks_exact(8).zip(reference.chunks_exact(8)).enumerate() {
+            assert_eq!(a, b, "custom={custom}, block={index}");
+        }
+    }
+}
+
+#[test]
 fn references_reach_history_then_the_dictionary() {
     // One symbol each: the endpoint reference is a zigzag step from the
     // index reference, modulo 256.

@@ -118,6 +118,7 @@ pub struct Tables {
     rank5: [u8; 64],
     ctrl7: [u16; 512],
     bc1: Vec<Plain>,
+    bc1_packed: Vec<Bc1Block>,
     bc3: Vec<Plain>,
     bc4: Vec<Plain>,
     bc5: Vec<Plain>,
@@ -313,6 +314,7 @@ impl Tables {
             rank4,
             rank5,
             ctrl7,
+            bc1_packed: bc1.iter().map(Bc1Block::from).collect(),
             bc1,
             bc3,
             bc4,
@@ -383,6 +385,7 @@ fn decode_impl(
             let out = dst.chunks_exact_mut(block);
             let t = tables;
             match bc {
+                1 if simd && blocks >= 4 => bc1_blocks(records, out, t),
                 1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
                 3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
                 4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
@@ -1294,6 +1297,71 @@ fn pairs(rank: &[u8; 64], s: &[u8], ix: &mut [u8]) {
         ix[2 * k] = v & 7;
         ix[2 * k + 1] = v >> 4 & 7;
     }
+}
+
+/// Store BC1 components in independent byte lanes and the sixteen indices
+/// in raster order. The dictionary uses the same representation as history.
+#[derive(Clone, Copy, Default)]
+struct Bc1Block {
+    ep: u64,
+    ix: u32,
+}
+
+const BC1_MASK: u64 = 0x1f3f_1f1f_3f1f;
+const BC1_LOW: u32 = 0x5555_5555;
+
+impl From<&Plain> for Bc1Block {
+    fn from(p: &Plain) -> Self {
+        let ep = u64::from_le_bytes(p.ep) & BC1_MASK;
+        let ix = (0..16).fold(0, |bits, i| bits | u32::from(p.ix[i] & 3) << (i * 2));
+        Self { ep, ix }
+    }
+}
+
+/// Eight-bit zigzag residuals fit in the six 5/6/5 endpoint lanes. Mask
+/// before addition so a negative residual cannot carry into its neighbour.
+#[inline]
+fn bc1_endpoints(symbols: u64, base: u64) -> u64 {
+    let sign = (symbols & 0x0101_0101_0101) * 255;
+    let residual = ((symbols >> 1) ^ sign) & BC1_MASK;
+    (base + residual) & BC1_MASK
+}
+
+/// Two quads at a time, exchange the middle nibbles of each 16-bit pair.
+/// Addition mod 4 only carries from the low bit of each index to its high bit.
+#[inline]
+fn bc1_indices(quads: u32, base: u32) -> u32 {
+    let raster = (quads & 0xf00f_f00f) | ((quads & 0x00f0_00f0) << 4) | ((quads & 0x0f00_0f00) >> 4);
+    (raster ^ base) ^ ((raster & base & BC1_LOW) << 1)
+}
+
+fn bc1_blocks<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+) -> Result<(), Error> {
+    let mut history = [Bc1Block::default(); HISTORY];
+    let zero = Bc1Block::default();
+    for (i, (s, block)) in records.zip(out).enumerate() {
+        let (ep_ref, ix_ref) = references(s, false);
+        let ep = pick(i, ep_ref, &history, &t.bc1_packed, &zero).ep;
+        let ix = pick(i, ix_ref, &history, &t.bc1_packed, &zero).ix;
+        let symbols = u64::from_le_bytes(s[..8].try_into().unwrap()) >> 16;
+        let ep = bc1_endpoints(symbols, ep);
+        let quads = u32::from_le_bytes([s[8], s[9], s[10], s[11]].map(|q| t.rank1[usize::from(q)]));
+        let ix = bc1_indices(quads, ix);
+        history[i % HISTORY] = Bc1Block { ep, ix };
+
+        let [r, g, b, r1, g1, b1, _, _] = ep.to_le_bytes().map(u16::from);
+        let c0 = (r << 11) | (g << 5) | b;
+        let c1 = (r1 << 11) | (g1 << 5) | b1;
+        // [0, 2, 3, 1] maps each (high, low) to (high XOR low, high).
+        let codes = ((ix >> 1) & BC1_LOW) | ((ix ^ (ix << 1)) & !BC1_LOW);
+        block[..2].copy_from_slice(&c0.to_le_bytes());
+        block[2..4].copy_from_slice(&c1.to_le_bytes());
+        block[4..].copy_from_slice(&codes.to_le_bytes());
+    }
+    Ok(())
 }
 
 fn bc1_residual(t: &Tables, s: &[u8]) -> Plain {
