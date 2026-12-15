@@ -696,23 +696,14 @@ fn translate(
     quad_masked: bool,
     builder_spilled: Option<&OnceLock<bool>>,
 ) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
+    let decoded = larp_shader::emit::DecodedPrograms::parse(container).map_err(|e| e.to_string())?;
     if let Some(cell) = builder_spilled {
-        let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
+        let _ = cell.set(decoded.programs().iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(native_half(host, programs))
+    let host = crate::shader_cache::host_shader_decoded(&decoded, quad_masked)?;
+    Ok(native_half(host, decoded.into_programs()))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.

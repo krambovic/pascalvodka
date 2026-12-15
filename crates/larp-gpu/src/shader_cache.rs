@@ -245,23 +245,37 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, false, || larp_shader::emit::rules_for(container))
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, true, || larp_shader::emit::rules_for(container))
+}
+
+pub(crate) fn host_shader_decoded(
+    decoded: &larp_shader::emit::DecodedPrograms<'_>,
+    quad_masked: bool,
+) -> Result<HostShader, String> {
+    translation(decoded.input(), quad_masked, || decoded.rules())
 }
 
 fn translation(
     container: &[u8],
-    id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    quad_masked: bool,
+    rules: impl FnOnce() -> [u8; 32],
 ) -> Result<HostShader, String> {
+    let id = if quad_masked { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let translate = |c: &[u8]| {
+        if quad_masked {
+            larp_shader::emit::translate_quad_masked(c)
+        } else {
+            larp_shader::emit::translate(c)
+        }
+        .map_err(|e| e.to_string())
+    };
     // The screen effects left out of this program ([`postfx_strips`]): set around the
     // translation itself, so every way to it (a cache miss, the retry of an entry that does
     // not read back, no cache) on whatever thread asks for it (a pipeline worker, the prewarm
@@ -276,7 +290,7 @@ fn translation(
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &postfx_key(larp_shader::emit::rules_for(container), strips),
+            &postfx_key(rules(), strips),
             container,
             translate,
         ),

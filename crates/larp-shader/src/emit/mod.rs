@@ -472,6 +472,49 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     })
 }
 
+/// The pipeline already needs the native metadata. Keep it attached to the
+/// input it came from so a cache lookup need not inflate the same program
+/// again or risk combining one input with another program's rule digest.
+pub struct DecodedPrograms<'a> {
+    input: &'a [u8],
+    parsed: Container<'a>,
+    programs: Vec<NativeProgram>,
+}
+
+impl<'a> DecodedPrograms<'a> {
+    pub fn parse(input: &'a [u8]) -> Result<Self, ShaderError> {
+        let parsed = Container::parse(input)?;
+        let programs = match parsed.part(FourCC::DXIL) {
+            Some(part) => crate::native_programs(part.data)?,
+            None => Vec::new(),
+        };
+        Ok(Self { input, parsed, programs })
+    }
+
+    /// The original cache input, including any bytes after the declared container.
+    pub fn input(&self) -> &'a [u8] {
+        self.input
+    }
+
+    pub fn programs(&self) -> &[NativeProgram] {
+        &self.programs
+    }
+
+    pub fn into_programs(self) -> Vec<NativeProgram> {
+        self.programs
+    }
+
+    /// The same host-dependent rules as [`rules_for`], evaluated at lookup time.
+    pub fn rules(&self) -> [u8; 32] {
+        let selected = self.programs.iter().find(|p| translated_stage(p.stage));
+        by_hash::program_rules(&self.parsed, selected)
+    }
+}
+
+fn translated_stage(stage: HwStage) -> bool {
+    matches!(stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+}
+
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
 /// program.
 fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
@@ -480,12 +523,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     crate::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
+        .find(|p| translated_stage(p.stage))
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
