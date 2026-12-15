@@ -409,10 +409,12 @@ pub(crate) struct Batch {
     known: Jobs,
 }
 
-// Keep the original table order. Each bucket links only to earlier slots,
-// with one-based indices so zero means empty even when slot 255 is used.
+// Split each former bucket in two using the next hash bit. Keep a distinct
+// empty head even at capacity: a miss must never follow slot 255's chain
+// in another bucket. These heads are local to CPU command recording.
+const BUCKETS: usize = 128;
 struct Jobs {
-    heads: [u16; 64],
+    heads: [u16; BUCKETS],
     entries: Vec<Job>,
 }
 
@@ -450,23 +452,28 @@ impl Jobs {
         let entries = SPARE_JOBS.try_with(std::cell::Cell::take).ok().flatten().unwrap_or_else(fresh);
         // No links into a previous table: only slot() can publish a link,
         // after pushing all fields of a new entry.
-        Self { heads: [0; 64], entries }
+        Self { heads: [0; BUCKETS], entries }
+    }
+
+    fn bucket(source: u32, word: u32, vertices: u32) -> usize {
+        const { assert!(BUCKETS.is_power_of_two() && JOBS <= u16::MAX as u32) };
+        let hash = (word ^ vertices.rotate_left(13) ^ source).wrapping_mul(0x9e3779b9);
+        (hash >> (u32::BITS - BUCKETS.ilog2())) as usize
     }
 
     /// The slot and whether its upload record still needs to be written.
     fn slot(&mut self, key: (u32, u32, u32)) -> Option<(usize, bool)> {
         let (source, word, vertices) = key;
-        let hash = (word ^ vertices.rotate_left(13) ^ source).wrapping_mul(0x9e3779b9);
+        let head = &mut self.heads[Self::bucket(source, word, vertices)];
         let source = u16::try_from(source).ok()?;
-        let head = &mut self.heads[(hash >> 26) as usize];
-        let mut link = *head;
-        while link != 0 {
-            let index = usize::from(link - 1);
-            let job = self.entries[index];
+        // A one-based null link becomes usize::MAX. The bounds check in
+        // get() also terminates the chain, including on an empty table.
+        let mut index = usize::from(*head).wrapping_sub(1);
+        while let Some(job) = self.entries.get(index) {
             if job.word == word && job.vertices == vertices && job.source == source {
                 return Some((index, false));
             }
-            link = job.next;
+            index = usize::from(job.next).wrapping_sub(1);
         }
         let index = self.entries.len();
         if index == JOBS as usize {
@@ -579,7 +586,7 @@ impl Batch {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOBS, PASCAL_HANGS, SLOT, TABLE};
+    use super::{BUCKETS, JOBS, PASCAL_HANGS, SLOT, TABLE};
 
     #[test]
     fn occupancy_counts_empty_partial_and_full_tables() {
@@ -648,6 +655,56 @@ mod tests {
     }
 
     #[test]
+    fn saturated_chain_does_not_capture_empty_buckets() {
+        use super::Jobs;
+        let mut jobs = Jobs::new();
+        let mut keys = (0..u32::MAX).filter(|&word| Jobs::bucket(0, word, 96) == 0);
+        let mut words = Vec::new();
+        for i in 0..JOBS {
+            let word = keys.next().unwrap();
+            words.push(word);
+            assert_eq!(jobs.slot((0, word, 96)), Some((i as usize, true)));
+        }
+        assert_eq!(jobs.heads[0], JOBS as u16);
+        assert!(jobs.heads[1..].iter().all(|&link| link == 0));
+        let miss = (0..u32::MAX).find(|&word| Jobs::bucket(0, word, 96) != 0).unwrap();
+        assert_eq!(jobs.slot((0, miss, 96)), None);
+        assert_eq!(jobs.slot((0, keys.next().unwrap(), 96)), None);
+        for (i, word) in words.into_iter().enumerate() {
+            assert_eq!(jobs.slot((0, word, 96)), Some((i, false)));
+        }
+    }
+
+    #[test]
+    fn batch_lookup_matches_linear_first_occurrence() {
+        use super::Jobs;
+        for seed in 0..48u32 {
+            let mut jobs = Jobs::new();
+            let mut reference = Vec::new();
+            let mut x = seed;
+            for step in 0..768 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let key = if step > 0 && step % 3 == 0 {
+                    reference[x as usize % reference.len()]
+                } else {
+                    (x % 4, x & !3, x.rotate_left(7))
+                };
+                let expected = if let Some(i) = reference.iter().position(|v| *v == key) {
+                    Some((i, false))
+                } else if reference.len() == JOBS as usize {
+                    None
+                } else {
+                    reference.push(key);
+                    Some((reference.len() - 1, true))
+                };
+                assert_eq!(jobs.slot(key), expected);
+            }
+            assert_eq!(jobs.entries.len(), JOBS as usize);
+            assert_eq!(jobs.slot((65536, 0, 1)), None);
+        }
+    }
+
+    #[test]
     fn job_spare_is_empty_and_exclusive_in_both_retirement_orders() {
         use super::{Jobs, recycle_entries};
         for outer_first in [false, true] {
@@ -663,7 +720,7 @@ mod tests {
             let mut next = Jobs::new_or(|| panic!("spare lost"));
             assert_eq!(next.entries.as_ptr(), ptr);
             assert!(next.entries.is_empty());
-            assert_eq!(next.heads, [0; 64]);
+            assert_eq!(next.heads, [0; BUCKETS]);
             assert_eq!(next.slot(key), Some((0, true)));
             assert_eq!(live.slot(key), Some((0, false)));
             recycle_entries(next.entries);
@@ -698,7 +755,7 @@ mod tests {
             let mut jobs = if REUSE {
                 Jobs::new_or(make)
             } else {
-                Jobs { heads: [0; 64], entries: make() }
+                Jobs { heads: [0; BUCKETS], entries: make() }
             };
             for i in 0..n {
                 let cap = jobs.entries.capacity();
@@ -731,7 +788,7 @@ mod tests {
             let mut jobs = if REUSE {
                 Jobs::new()
             } else {
-                Jobs { heads: [0; 64], entries: Vec::with_capacity(32) }
+                Jobs { heads: [0; BUCKETS], entries: Vec::with_capacity(32) }
             };
             for i in 0..n {
                 sum += jobs.slot((i % 4, 3 * i, 64)).unwrap().0;
