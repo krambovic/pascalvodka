@@ -12,8 +12,19 @@ $remember = Join-Path $root 'game-path.txt'
 $exeName = 'game_scarlett_master.exe'
 
 if (-not $GameFolder) {
-    if ((Test-Path $remember) -and -not $Force) {
-        $GameFolder = (Get-Content $remember -Raw).Trim()
+    if ((Test-Path -LiteralPath $remember -PathType Leaf) -and -not $Force) {
+        try {
+            $savedJson = (Get-Content -LiteralPath $remember -Raw -ErrorAction Stop).Trim()
+            if (-not $savedJson.StartsWith('{')) { throw 'Expected a JSON object.' }
+            $saved = ConvertFrom-Json -InputObject $savedJson -ErrorAction Stop
+            if ($saved -is [array] -or $saved.folder -isnot [string] -or [string]::IsNullOrWhiteSpace($saved.folder)) {
+                throw 'Expected a non-empty folder string.'
+            }
+            $GameFolder = $saved.folder
+        } catch {
+            Write-Host 'Could not read the remembered game folder. Run import-game.ps1 again with -GameFolder.' -ForegroundColor Red
+            exit 1
+        }
         Write-Host ("Using the folder already imported: " + $GameFolder) -ForegroundColor Cyan
     } else {
         $GameFolder = (Read-Host 'Path to the game folder (the one holding game_scarlett_master.exe)').Trim('"')
@@ -64,3 +75,4 @@ Write-Host 'Next:'
 Write-Host '  .\scripts\check-install.ps1     (no arguments needed now)'
 Write-Host '  .\Run-Pascal.cmd                (no arguments needed now)'
 Write-Host ''
+exit 0

@@ -77,12 +77,14 @@ if (-not (Test-Path $import)) {
         Write-Host '  Where is the game? It is the folder holding game_scarlett_master.exe.'
         & $import
     }
-    # Trust the result, not $LASTEXITCODE (a script's exit does not set it here).
+    # The importer explicitly exits on both success and failure. Do not
+    # accept an older remembered folder after the requested import failed.
+    $importExit = $LASTEXITCODE
     $remembered = Join-Path $root 'game-path.txt'
     $imported = $false
-    if (Test-Path $remembered) {
-        $folder = (Get-Content $remembered -Raw | ConvertFrom-Json).folder
-        $imported = Test-Path (Join-Path $folder 'game_scarlett_master.exe')
+    if ($importExit -eq 0 -and (Test-Path -LiteralPath $remembered -PathType Leaf)) {
+        $folder = (Get-Content -LiteralPath $remembered -Raw | ConvertFrom-Json).folder
+        $imported = Test-Path -LiteralPath (Join-Path $folder 'game_scarlett_master.exe') -PathType Leaf
     }
     if (-not $imported) { $fail++ }
 }
