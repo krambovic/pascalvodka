@@ -2524,6 +2524,9 @@ fn count_draw() {
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
+mod indirect_drops;
+pub(crate) use indirect_drops::IndirectDrop;
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2547,9 +2550,10 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, _)| (p as u64).checked_add(offset));
+    let counter = crate::resource::buffer_bytes(count).and_then(|(p, _)| (p as u64).checked_add(count_offset));
+    let mut outcome = Err(IndirectDrop::NoList);
+    let mut program = None;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2557,12 +2561,26 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if let Err(reason) = outcome
+                && crate::cardzones::times()
+            {
+                let (hash, refused) = s.indirect_failure();
+                program = hash;
+                outcome = Err(reason.classify(hash, refused));
+            }
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, outcome.is_ok());
             }
         });
     } else {
+        outcome = Err(if args.len() != 1 {
+            IndirectDrop::Signature
+        } else if address.is_none() {
+            IndirectDrop::Arguments
+        } else {
+            IndirectDrop::Counter
+        });
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2570,10 +2588,11 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
-        return;
-    }
+    let Err(reason) = outcome else { return };
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if crate::cardzones::times() {
+        indirect_drops::note(args, reason, program);
+    }
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
@@ -2590,9 +2609,11 @@ extern "system" fn execute_indirect(
     if first {
         tracing::warn!(
             stride,
-            ?args,
+            argument_count = args.len(),
+            first_kind = ?args.first().map(|a| a[0]),
+            ?reason,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            has_arguments = address.is_some(),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );
@@ -2601,7 +2622,11 @@ extern "system" fn execute_indirect(
 
 /// Indirect executions dropped since the last call.
 pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+    let dropped = INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if crate::cardzones::times() {
+        indirect_drops::report();
+    }
+    dropped
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

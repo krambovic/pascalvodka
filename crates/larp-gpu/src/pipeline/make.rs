@@ -780,6 +780,12 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+/// A missing pipeline may still finish between the failed lookup and this
+/// diagnostic. Only a permanent negative answer counts as a refusal.
+pub(super) fn refused(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {

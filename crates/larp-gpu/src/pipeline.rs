@@ -993,6 +993,20 @@ pub(crate) fn is_skipped(this: This) -> bool {
     p.skip_at_start || live_skip(&p.shaders).is_some()
 }
 
+/// Only inspect existing state for a timed indirect failure. Never start,
+/// wait for or translate a pipeline to label a dropped command.
+pub(crate) fn indirect_failure(this: This) -> (Option<u64>, bool) {
+    if this.is_null() {
+        return (None, false);
+    }
+    let p = pipeline(this);
+    let hash = p.shaders.iter()
+        .find(|s| matches!(s.stage, "mesh" | "compute"))
+        .or_else(|| p.shaders.first())
+        .and_then(|s| u64::from_str_radix(&s.hash, 16).ok());
+    (hash, make::refused(&p.host))
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]

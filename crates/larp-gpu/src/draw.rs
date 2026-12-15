@@ -8810,27 +8810,32 @@ impl State {
         true
     }
 
+    pub(crate) fn indirect_failure(&self) -> (Option<u64>, bool) {
+        crate::pipeline::indirect_failure(self.pipeline as This)
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// written them. An error identifies why it could not run.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
-    ) -> bool {
+    ) -> Result<(), crate::list::IndirectDrop> {
+        use crate::list::IndirectDrop::*;
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err(Excluded);
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return Err(StructureBuilder);
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -8838,7 +8843,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
-            return true;
+            return Ok(());
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
@@ -8847,7 +8852,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err(Unavailable);
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -8879,33 +8884,34 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            #[cfg(feature = "diagnostics")]
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return Err(PipelineMismatch);
         }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (raymiss=1 in LARP_AMBIENT_LIVE runs it)");
-            return false;
+            return Err(SkyPolicy);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
-            return false;
+            return Err(Arguments);
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
-                    return false;
+                    return Err(Counter);
                 }
             },
             None => None,
         };
         if kind == MESH && self.far_shadow_mesh() {
-            return true;
+            return Ok(());
         }
         let offset = args.offset(arguments);
         // What may write arguments ends the open batch of corner records.
@@ -8927,7 +8933,7 @@ impl State {
                     // The indirect path has already validated this mesh pipeline.
                     if !self.prepare_with(list, p, false) {
                         why("prepare failed");
-                        return false;
+                        return Err(CornerPrepare);
                     }
                     #[cfg(not(feature = "diagnostics"))]
                     list.note_program(|| self.program_text("indirect corner"));
@@ -8937,7 +8943,7 @@ impl State {
                     list.note_gpu_work();
                     unsafe { list.list.ExecuteIndirect(draw, 1, &batch.scratch, at, None, 0) };
                     my_counter_shard().corner();
-                    return true;
+                    return Ok(());
                 }
             }
         }
@@ -9029,7 +9035,7 @@ impl State {
             };
             let Some((clamped, at, exec_kind, exec_stride)) = resolved else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                return Err(Clamp);
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -9053,14 +9059,14 @@ impl State {
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
             why("no host signature");
-            return false;
+            return Err(HostSignature);
         }
         let sig_kind = if parts.is_some() { DISPATCH } else { exec_kind };
         let sig_stride = if parts.is_some() { crate::indirect::PART_BYTES as u32 } else { exec_stride };
         if self.last_sig.2.is_none() || self.last_sig.0 != sig_kind || self.last_sig.1 != sig_stride {
             let Some(sig) = host_signature_cloned(sig_kind, sig_stride) else {
                 why("no host signature");
-                return false;
+                return Err(HostSignature);
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
@@ -9072,10 +9078,10 @@ impl State {
         };
         if !ran {
             why("prepare failed");
-            return false;
+            return Err(Prepare);
         }
         if kind == DISPATCH && self.miss_replaced_here(list, p) {
-            return true;
+            return Ok(());
         }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
@@ -9173,7 +9179,7 @@ impl State {
         } else {
             inc_drawn();
         }
-        true
+        Ok(())
     }
 }
 
