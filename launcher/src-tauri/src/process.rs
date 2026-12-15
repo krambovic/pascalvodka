@@ -282,6 +282,14 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+// cardzones uses numbers above 40 to request a longer list of GPU timings.
+fn card_times_value(inherited: Option<&str>) -> &str {
+    inherited
+        .map(str::trim)
+        .filter(|value| value.parse::<usize>().is_ok_and(|n| n > 40))
+        .unwrap_or("1")
+}
+
 // Only override diagnostic environment variables when explicitly requested.
 fn configure_pascal(child: &mut Command, root: &Path, launch: &config::LaunchOptions) {
     if launch.pascal_tuning {
@@ -312,7 +320,10 @@ fn configure_pascal(child: &mut Command, root: &Path, launch: &config::LaunchOpt
         child.env("LARP_MVFG_FAST", "1");
     }
     if launch.card_times {
-        child.env("LARP_CARD_TIMES", "1").env("LARP_HITCH_MS", "65");
+        let inherited = std::env::var("LARP_CARD_TIMES").ok();
+        child
+            .env("LARP_CARD_TIMES", card_times_value(inherited.as_deref()))
+            .env("LARP_HITCH_MS", "65");
     }
 }
 
@@ -1117,6 +1128,15 @@ mod tests {
     }
 
     #[test]
+    fn card_times_preserves_only_extended_limits_when_enabled() {
+        for value in [None, Some(""), Some("0"), Some("1"), Some("40"), Some("-1"), Some("bad"), Some("18446744073709551616")] {
+            assert_eq!(card_times_value(value), "1", "{value:?}");
+        }
+        assert_eq!(card_times_value(Some("41")), "41");
+        assert_eq!(card_times_value(Some(" 512 ")), "512");
+    }
+
+    #[test]
     fn pascal_options_are_independent_and_opt_in() {
         let temp = tempfile::tempdir().unwrap();
         let mut launch = config::LaunchOptions::default();
@@ -1151,7 +1171,9 @@ mod tests {
         launch.mvfg_fast = true;
         let env = environment(&launch);
         assert!(env.contains_key("LARP_AMBIENT_LIVE"));
-        assert_eq!(env["LARP_CARD_TIMES"], "1");
+        let inherited = std::env::var("LARP_CARD_TIMES").ok();
+        assert_eq!(env["LARP_CARD_TIMES"], card_times_value(inherited.as_deref()));
+        assert_eq!(env["LARP_HITCH_MS"], "65");
         assert_eq!(env["LARP_MVFG_FAST"], "1");
     }
 
@@ -1354,6 +1376,7 @@ mod tests {
     #[test]
     fn unmanaged_larp_overrides_pass_through() {
         for key in [
+            "LARP_CARD_TIMES",
             "LARP_PIPELINE_WORKERS",
             "LARP_SL_BUFFERS",
             "LARP_RT_FAST_TRACE",
